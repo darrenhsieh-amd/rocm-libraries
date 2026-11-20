@@ -52,7 +52,7 @@ The unit is "N instructions of a class in between", never cycles (`InsertWaitAlu
 | Wait | Pair | Count | Hidden (no wait) when |
 | --- | --- | --- | --- |
 | `va_vdst` | VALU or WMMA writes a VGPR, a later non-VALU reads it | VA-pipe ops after the producer | 11–13 WMMAs (by form, `HWModel::WaitHide`) follow a plain VALU (CSMACC) or WMMA (XDL) producer with no f64/transcendental op since; or an earlier wait drained it |
-| `vm_vsrc` | ds/VMEM reads a VGPR, a later VALU overwrites it | ops after the reader in the same FIFO (LDS or TEX) | 11 ops in that FIFO follow the reader, a bridge op hid it, or it drained |
+| `vm_vsrc` | ds/VMEM reads a VGPR, a later VALU overwrites it | ops after the reader in the same FIFO (LDS or TEX) | 10 ops in that FIFO follow the reader, a bridge op hid it, or it drained |
 
 Otherwise the wait is the count, capped at 14 (`va_vdst`) or 6 (`vm_vsrc`). A larger count is a
 weaker wait. A VALU or WMMA consumer never gets a `va_vdst` (`computeWaitForInst`), so a VALU

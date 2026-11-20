@@ -127,9 +127,9 @@ constexpr HWModel kGfx1250Model = {
             // matrix ops count nothing (kNoWmma). CSMACC before a latch, TRANS and f64 always.
             .noLatchCsmacc = rules({}, roleHide({}, {0, kSqSpPathCapacity}), RuleSet::kNoWmma),
             .dpmacc = rules({}, roleHide({}, {0, kSqSpPathCapacity}), RuleSet::kNoWmma),
-            .vmVsrcLds = 11,
-            .vmVsrcTex = 11,
-            .vmVsrcBridge = 11,
+            .vmVsrcLds = 10,
+            .vmVsrcTex = 10,
+            .vmVsrcBridge = 10,
         },
 };
 
