@@ -20,6 +20,7 @@ does not fit (weaveOffReason), and a solution asking for it in a configuration v
 rejected (weaveRejectReason).
 """
 
+import re
 from copy import deepcopy
 
 from rocisa import countInstruction
@@ -30,6 +31,7 @@ from rocisa.instruction import SAndB32, SCBranchSCC0, SCmpEQU32
 
 from ..Common.Constants import WEAVE_STORE_IN_NLL
 from ..ExecutionPolicy import isPersistent
+from ..KernelWriterModules import accToArchMapper
 
 WEAVE_KEY = WEAVE_STORE_IN_NLL
 
@@ -156,14 +158,165 @@ def _weaveOkCheck(writer, kernel, skipLabel, isLongBranch):
   return module
 
 
-def _weavePath(writer, kernel, tPA, tPB, lastSubIter):
-  """The weave path: its own copy of the last sub-iteration, then the full-tile beta-0 store.
+_VALU_BLOCK_RE = re.compile(r"Valu([AB])_X(\d+)_I(\d+)")
+_ACC_DST_RE = re.compile(r"^\s*v_wmma\S*\s+v\[vgprValuC\+(\d+):")
 
-  Generated like the OptNLL store, in the GSU == 1 view of the kernel, on copies of the register
-  pools so the ordinary path allocates as if this code did not exist."""
+
+def _valuBlocks(writer, kernel, tc):
+  """{(buffer, innerUnroll): (firstVgpr, numVgpr)} of ValuA or ValuB, or None when the blocks are not laid
+  out back to back (the layouts macroAndSet resets or grows)."""
+  st = writer.states.a if tc == "A" else writer.states.b
+  if st.numVgprValu == 0:
+    return {}
+  if kernel["DirectToVgpr%s" % tc] or kernel["ReuseAcrossPersistent"] or kernel.get("HalfPLR%s" % tc):
+    return None
+  bpe = kernel["ProblemType"]["DataType%s" % tc].numBytes()
+  if getattr(writer.states, "lrvwTile%s" % tc) > 1 and bpe < 4 and not kernel["UnrollMajorLDS%s" % tc]:
+    return None
+  blk = st.numVgprValuPerBlock
+  blocks, ri = {}, 0
+  for bi in range(writer.states.numVgprBuffer):
+    for iui in range(kernel["InnerUnroll"]):
+      blocks[(bi, iui)] = (st.startVgprValu + ri, blk)
+      ri += blk
+  return blocks
+
+
+def _deadVgprRanges(writer, kernel, lastSubIter):
+  """VGPR ranges the last sub-iteration no longer reads: the ValuA / ValuB blocks of the other buffers.
+
+  None when the layout is not known; the store then has to wait for the last WMMA."""
+  text = str(lastSubIter)
+  live = {(m.group(1), int(m.group(2)), int(m.group(3))) for m in _VALU_BLOCK_RE.finditer(text)}
+  ranges = []
+  for tc in ("A", "B"):
+    blocks = _valuBlocks(writer, kernel, tc)
+    if blocks is None:
+      return None
+    ranges += [rng for (bi, iui), rng in sorted(blocks.items()) if (tc, bi, iui) not in live]
+  return ranges
+
+
+def _storeTileOrder(writer, kernel, elements, gwvw):
+  """Reorder the store elements by B tile (the WMMA order of the last sub-iteration is B outer), and the
+  alpha / acc-read queues globalWriteBatch pops in element order with them. Returns (elements, bTiles)."""
+  acc2arch, arch2acc = accToArchMapper(kernel)
+  accsPerTile = kernel["MatrixInstM"] * kernel["MatrixInstN"] * kernel["MatrixInstB"] // kernel["WavefrontSize"]
+  wt0 = kernel["MIWaveTile"][0]
+  bTileOf = []
+  for k in range(len(elements)):
+    tiles = {(arch2acc[k * gwvw + vi] // accsPerTile) // wt0 for vi in range(gwvw)}
+    assert len(tiles) == 1, "%s: a store element spans B tiles %s" % (WEAVE_KEY, sorted(tiles))
+    bTileOf.append(tiles.pop())
+  order = sorted(range(len(elements)), key=lambda k: (bTileOf[k], k))
+  for name in ("mulAlphaOther", "mulAlphaMultipleBuffer", "accVgprRead"):
+    queue = getattr(writer.codes, name, None)
+    if queue is None:
+      continue
+    items = queue.items()
+    per = len(items) // (len(elements) * gwvw)
+    assert per * len(elements) * gwvw == len(items)
+    queue.setItems([items[(k * gwvw + vi) * per + r] for k in order for vi in range(gwvw) for r in range(per)])
+  return [elements[k] for k in order], [bTileOf[k] for k in order]
+
+
+def _isBufferStore(item) -> bool:
+  return str(item).lstrip().startswith("buffer_store")
+
+
+def _writesSrdD(item) -> bool:
+  dst = getattr(item, "dst", None)
+  return dst is not None and str(item).lstrip().startswith("s_") and "sgprSrdD" in str(dst)
+
+
+def _storeUnits(storeModule):
+  """Split the store code at its buffer_stores: (head, units, tail). A unit is (compute, srdStep, store): its
+  VALU / SALU work, the SrdD step in front of its store (with the stride the step adds), and the store."""
+  items = storeModule.flatitems()
+  storeIdx = [i for i, it in enumerate(items) if _isBufferStore(it)]
+  units, prev = [], 0
+  for si in storeIdx:
+    body = items[prev:si]
+    step = []
+    for i, it in enumerate(body):
+      if _writesSrdD(it):
+        # The stride it adds may come from a temp sgpr computed just before.
+        src = str(it.srcs[1]) if len(it.srcs) > 1 else ""
+        if i > 0 and getattr(body[i-1], "dst", None) is not None and str(body[i-1].dst) == src \
+            and body[i-1] not in step:
+          step.append(body[i-1])
+        step.append(it)
+    compute = [it for it in body if it not in step]
+    units.append((compute, step, items[si]))
+    prev = si + 1
+  return units, items[prev:]
+
+
+def _wmmaBTile(kernel, item):
+  """B tile of a WMMA of the last sub-iteration (from its accumulator), or None for other items."""
+  m = _ACC_DST_RE.match(str(item))
+  if m is None:
+    return None
+  accsPerTile = kernel["MatrixInstM"] * kernel["MatrixInstN"] * kernel["MatrixInstB"] // kernel["WavefrontSize"]
+  return (int(m.group(1)) // accsPerTile) // kernel["MIWaveTile"][0]
+
+
+def _weave(kernel, copy, units, bTiles, tail):
+  """Place the store units between the WMMAs of the last sub-iteration.
+
+  A unit stores one element of one B tile and starts one WMMA after the last WMMA of its B tile, one unit
+  per WMMA; what is left goes after the last WMMA. Each SrdD step goes right behind the previous store.
+  With copy None (unknown buffer layout) every unit follows the last WMMA."""
+  module = Module("WeaveNLL woven sub-iteration")
+  items = copy.flatitems() if copy is not None else []
+  wmmaIdx = [i for i, it in enumerate(items) if _wmmaBTile(kernel, it) is not None]
+  lastWmmaOfTile = {}
+  for n, i in enumerate(wmmaIdx):
+    lastWmmaOfTile[_wmmaBTile(kernel, items[i])] = n
+  if copy is not None:
+    assert set(bTiles) <= set(lastWmmaOfTile), "%s: stored B tiles %s, WMMA B tiles %s" \
+      % (WEAVE_KEY, sorted(set(bTiles)), sorted(lastWmmaOfTile))
+
+  def emitUnit(idx):
+    compute, step, store = units[idx]
+    for it in compute + (step if idx == 0 else []):
+      module.add(it)
+    module.add(store)
+    # The next store's SrdD step goes right behind this store (SA_SDST: not right before the next one).
+    for it in (units[idx + 1][1] if idx + 1 < len(units) else []):
+      module.add(it)
+
+  nextUnit, prev = 0, 0
+  for n, i in enumerate(wmmaIdx):
+    for it in items[prev:i + 1]:
+      module.add(it)
+    prev = i + 1
+    if n == len(wmmaIdx) - 1:
+      break
+    if nextUnit < len(units) and lastWmmaOfTile[bTiles[nextUnit]] < n:
+      emitUnit(nextUnit)
+      nextUnit += 1
+  for it in items[prev:]:
+    module.add(it)
+  module.addComment0("%s: %u of %u stores after the last WMMA" % (WEAVE_KEY, len(units) - nextUnit, len(units)))
+  while nextUnit < len(units):
+    emitUnit(nextUnit)
+    nextUnit += 1
+  for it in tail:
+    module.add(it)
+  return module
+
+
+def _weavePath(writer, kernel, tPA, tPB, lastSubIter):
+  """The weave path: store prep, its own copy of the last sub-iteration, then the full-tile beta-0 store.
+
+  Generated like the OptNLL store, in the GSU == 1 view of the kernel, on copies of the register pools so
+  the ordinary path allocates as if this code did not exist. The prep (store sgprs, lane addresses) runs
+  before the copy and only takes registers the copy does not read."""
   module = Module("WeaveNLL path")
   gsuBackup = kernel["GlobalSplitU"]
   accumBackup = kernel["_GlobalAccumulation"]
+  nepbsBackup = kernel["NumElementsPerBatchStore"]
   bpeBackup = writer.states.bpeCexternal
   if gsuBackup != 0:
     kernel["GlobalSplitU"] = 1
@@ -172,20 +325,39 @@ def _weavePath(writer, kernel, tPA, tPB, lastSubIter):
   savedVgprPool = deepcopy(writer.vgprPool)
   savedSgprPool = deepcopy(writer.sgprPool)
   try:
-    module.add(deepcopy(lastSubIter))
-    module.addComment0("%s: store after the last WMMA" % WEAVE_KEY)
-    module.add(writer.endSummation(kernel, tPA, tPB, False, WEAVE_SUMMATION_END_LABEL, isOptNLL=True))
-    module.add(writer.notLocalSplitUGlobalWriteIndices(kernel))
+    copy = deepcopy(lastSubIter)
+    dead = _deadVgprRanges(writer, kernel, lastSubIter)
+    prep = Module("WeaveNLL store prep")
+    if dead is None:
+      # Unknown buffer layout: everything the OptNLL store takes, so the store waits for the last WMMA.
+      module.add(copy)
+      copy = None
+      prep.add(writer.endSummation(kernel, tPA, tPB, False, WEAVE_SUMMATION_END_LABEL, isOptNLL=True))
+    else:
+      for start, size in dead:
+        writer.vgprPool.add(start, size, "WeaveNLL: buffer the last sub-iteration does not read")
+      prep.add(writer.endSummation(kernel, tPA, tPB, False, WEAVE_SUMMATION_END_LABEL, isOptNLL=False))
+    prep.add(writer.notLocalSplitUGlobalWriteIndices(kernel))
+    module.add(prep)
+
     (fullVws, elements, fullVws_1, elements_1) = writer.notLocalFullTileElements(kernel)
-    storeModule, _ = writer.globalWriteElements(kernel, tPA, tPB, [fullVws[0]], [fullVws_1[0]], [elements[0]],
-                                                [elements_1[0]], noGSUBranch=True, applyAlpha=True,
+    gwvw = fullVws_1[0]
+    ordered, bTiles = _storeTileOrder(writer, kernel, elements_1[0], gwvw)
+    # One element per batch, so every store is its own unit (two for 16-bit inputs, which pack pairs).
+    srcType = kernel["ProblemType"]["DataType"]
+    kernel["NumElementsPerBatchStore"] = 2 if (srcType.isHalf() or srcType.isBFloat16()) else 1
+    storeModule, _ = writer.globalWriteElements(kernel, tPA, tPB, [fullVws[0]], [gwvw], [elements[0]],
+                                                [ordered], noGSUBranch=True, applyAlpha=True,
                                                 betas=[False], edge=False)
-    module.add(storeModule)
+    units, tail = _storeUnits(storeModule)
+    assert len(units) == len(bTiles), "%s: %u stores for %u elements" % (WEAVE_KEY, len(units), len(bTiles))
+    module.add(_weave(kernel, copy, units, bTiles, tail))
     writer.cleanupGlobalWrite(kernel)
     module.add(writer.functionEnd(kernel, addLabel=False))
   finally:
     kernel["GlobalSplitU"] = gsuBackup
     kernel["_GlobalAccumulation"] = accumBackup
+    kernel["NumElementsPerBatchStore"] = nepbsBackup
     writer.states.bpeCexternal = bpeBackup
     # Keep the larger pool size, as the OptNLL path does (swapBackGprPool).
     savedVgprPool.appendPool(writer.vgprPool.size())
