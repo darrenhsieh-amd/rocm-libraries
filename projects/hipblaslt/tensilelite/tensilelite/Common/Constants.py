@@ -84,3 +84,7 @@ CHeader = """/******************************************************************
 
 
 """
+
+# Solution key of the gfx1250 weave store (the D store woven into the last sub-iteration of the
+# no-load loop). The name is defined only here; see Components/WeaveStoreInNll.py.
+WEAVE_STORE_IN_NLL: str = "WeaveStoreInNll"

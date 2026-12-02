@@ -22,6 +22,7 @@
 ################################################################################
 
 from functools import lru_cache
+from .Constants import WEAVE_STORE_IN_NLL
 from .ValidParameters import validParameters
 
 
@@ -116,6 +117,7 @@ def getRequiredParametersMin() -> set:
         'NumLoadsCoalescedB',
         'OptNoLoadLoop',
         'PostLoopStoreInNll',
+        WEAVE_STORE_IN_NLL,
         'PrefetchAcrossPersistent',
         'PrefetchGlobalRead',
         'PrefetchGlobalReadA',

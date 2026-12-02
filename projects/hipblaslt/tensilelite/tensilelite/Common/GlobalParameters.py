@@ -35,6 +35,7 @@ from .. import __version__
 from ..Toolchain.Component import get_rocm_version
 
 from .Architectures import isaToGfx
+from .Constants import WEAVE_STORE_IN_NLL
 from .Types import IsaVersion, IsaInfo
 from .Utilities import locateExe, versionIsCompatible, print1, print2, printExit, printWarning, \
      getVerbosity, setVerbosity
@@ -707,6 +708,7 @@ defaultBenchmarkCommonParameters = [
     {"ExtraLatencyForLR": [0]},
     {"TailloopInNll": [False]},
     {"PostLoopStoreInNll": [True]},
+    {WEAVE_STORE_IN_NLL: [False]},
     {"SwapGlobalReadOrder": [0]},
     {"ScheduleGROverBarrier": [-1]},
     {"DtlPlusLdsBuf": [-1]},

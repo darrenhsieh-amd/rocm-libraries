@@ -93,6 +93,7 @@ from ..Toolchain.Component import Assembler
 from ..Components.CustomSchedule import hasCustomSchedule
 
 from ..Component import TensorDataMover
+from ..Components.WeaveStoreInNll import assignWeaveStoreInNll
 from ..Components.TDMStoreInst import tdmStoreLdsBytes, tdmStoreLdsPads, tdmStoreRejectReason, tdmStoreVectorRejectReason
 from ..Components.TensorDataMover import TensorDataMoverLoad
 from .Utilities import TDM_PAD_INTERVAL_LIMIT, isSubtileIterateMode, reject, roundupRatio, pvar
@@ -2583,6 +2584,9 @@ class Solution(collections.abc.Mapping):
           state, splitGSU, True, printIndexAssignmentInfo, isaInfoMap,
           rocmVersion, dcpAutoSkip=attempt)
         state.pop(Solution.DCP_LDS_CAPACITY_REFUSED, None)
+      # After every early return of the derivation: the gate reads the final NLL and store shape.
+      if state.get("Valid", True):
+        assignWeaveStoreInNll(state, reject, printRejectionReason)
       return
 
     isa = tuple(state["ISA"])
