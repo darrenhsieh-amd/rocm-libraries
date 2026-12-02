@@ -100,6 +100,7 @@ from .Components.TDMFuse import TDM_SCALE_TENSORS, tdmFusePaired, tdmGroupPartne
                                 tdmMemberIsLive, tdmPairOnEveryWave, tdmRidesEveryWave, \
                                 tdmStashedMembers, tdmWaveComponents, tdmWaveGuard, \
                                 tdmWavePartition, tdmWaveRangeText, tdmWaveResident
+from .Components.WeaveStoreInNll import WEAVE_SUMMATION_END_LABEL
 from .Components.TDMStoreInst import storeRemapVectorWidth, tdmStoreBlocks, tdmStoreSinglePath
 from .SolutionStructs import isPackedIndex
 from .AsmStoreState import StoreState, VectorDataTypes
@@ -12052,7 +12053,9 @@ class KernelWriterAssembly(KernelWriter):
     # FP32 to FP8 SR without v_prng_b32 needs RNDSeed sgpr preserved
     if kernel["ProblemType"]["DestDataType"].is8bitFloat() and kernel["ProblemType"]["StochasticRounding"] and not self.states.asmCaps["v_prng_b32"]:
       keptSgprs.append("RNDSeed")
-    module.add(self.releasePostLoopSgprs(keptSgprs, emit=(label != "Summation_End_OptNLL")))
+    # The OptNLL and weave copies are not the last: the post-loop copy emits the UNDEFs.
+    module.add(self.releasePostLoopSgprs(keptSgprs, emit=(label not in ("Summation_End_OptNLL",
+                                                                         WEAVE_SUMMATION_END_LABEL))))
 
     if self.db["InitVgpr"] & 0x2:
       module.add(self.vgprPool.initTmps(self.consts.initVgprValue,start=0, stop=100))

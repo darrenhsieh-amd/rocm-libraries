@@ -27,6 +27,7 @@ from functools import lru_cache
 from typing import Any, Union
 
 from .Architectures import SUPPORTED_ISA
+from .Constants import WEAVE_STORE_IN_NLL
 from .LdsPaddingLimits import ldsBlockValues, ldsPadValues
 from .Types import IsaVersion
 
@@ -1292,6 +1293,10 @@ validParameters = { # we need to make sure this matches develop
     # accumulator pairs are stored while the final-K-step MFMAs for later pairs run.
     # Scoped to fp4-input (MXFP4) + UseSubtileImpl on gfx950; auto-disabled otherwise.
     "PostLoopStoreInNll": [False, True],
+    # gfx1250 classic path: weave the D buffer_store into the last sub-iteration of the
+    # No-Load-Loop, taken at run time by full tiles with beta 0 (Components/WeaveStoreInNll.py).
+    # Off by default; turned off where the kernel has no NLL or the store does not fit the weave.
+    WEAVE_STORE_IN_NLL: [False, True],
     # Schedule global read instructions over barrier sync.
     # Only for DirectToLdsA+B + PGR>=2.
     # -1: auto (enable this for PGR>=3)
