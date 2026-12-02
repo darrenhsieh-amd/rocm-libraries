@@ -38,6 +38,11 @@ WEAVE_KEY = WEAVE_STORE_IN_NLL
 # endSummation label of the weave path; endSummation keeps the UNDEFs for the post-loop copy.
 WEAVE_SUMMATION_END_LABEL = "Summation_End_WeaveNLL"
 WEAVE_SKIP_LABEL = "WeaveNLL_End"
+import os  # DEV-ONLY knobs for A/B experiments; remove before review.
+_DEV_INTERLEAVE = os.environ.get("WEAVE_DEV_NO_INTERLEAVE") is None
+_DEV_PREP_AFTER = os.environ.get("WEAVE_DEV_PREP_AFTER") is not None
+# Batches whose data VGPRs stay held, so a store's data is not overwritten while it is in flight.
+_DATA_VGPR_RING = 4
 # s_cbranch reaches +-32K instructions; past this size the skip branch goes long.
 _SHORT_BRANCH_MAX_INSTS = 16384
 
@@ -277,14 +282,32 @@ def _weave(kernel, copy, units, bTiles, tail):
     assert set(bTiles) <= set(lastWmmaOfTile), "%s: stored B tiles %s, WMMA B tiles %s" \
       % (WEAVE_KEY, sorted(set(bTiles)), sorted(lastWmmaOfTile))
 
-  def emitUnit(idx):
-    compute, step, store = units[idx]
+  # Software pipeline: a unit's store waits for the next unit's VALU, so it does not stall on its own cvt
+  # (the data VGPRs of neighbouring units differ, storeDataVgprRing). Each SrdD step goes right behind
+  # the previous store (SA_SDST: not right in front of the next one).
+  pending = [None]
+
+  def emitCompute(idx):
+    compute, step, _ = units[idx]
     for it in compute + (step if idx == 0 else []):
       module.add(it)
-    module.add(store)
-    # The next store's SrdD step goes right behind this store (SA_SDST: not right before the next one).
+
+  def emitPendingStore():
+    idx = pending[0]
+    if idx is None:
+      return
+    module.add(units[idx][2])
     for it in (units[idx + 1][1] if idx + 1 < len(units) else []):
       module.add(it)
+    # A label closes the scheduler's region here, so the SALU step stays right behind the store. With a
+    # WMMA there instead, its s_set_vgpr_msb right after the store costs an s_wait_xcnt (~60 clk a store).
+    module.add(Label("WeaveNLL_S%u" % idx, ""))
+    pending[0] = None
+
+  def emitUnit(idx):
+    emitCompute(idx)
+    emitPendingStore()
+    pending[0] = idx
 
   nextUnit, prev = 0, 0
   for n, i in enumerate(wmmaIdx):
@@ -293,7 +316,7 @@ def _weave(kernel, copy, units, bTiles, tail):
     prev = i + 1
     if n == len(wmmaIdx) - 1:
       break
-    if nextUnit < len(units) and lastWmmaOfTile[bTiles[nextUnit]] < n:
+    if _DEV_INTERLEAVE and nextUnit < len(units) and lastWmmaOfTile[bTiles[nextUnit]] < n:
       emitUnit(nextUnit)
       nextUnit += 1
   for it in items[prev:]:
@@ -302,6 +325,7 @@ def _weave(kernel, copy, units, bTiles, tail):
   while nextUnit < len(units):
     emitUnit(nextUnit)
     nextUnit += 1
+  emitPendingStore()
   for it in tail:
     module.add(it)
   return module
@@ -326,7 +350,7 @@ def _weavePath(writer, kernel, tPA, tPB, lastSubIter):
   savedSgprPool = deepcopy(writer.sgprPool)
   try:
     copy = deepcopy(lastSubIter)
-    dead = _deadVgprRanges(writer, kernel, lastSubIter)
+    dead = _deadVgprRanges(writer, kernel, lastSubIter) if not _DEV_PREP_AFTER else None
     prep = Module("WeaveNLL store prep")
     if dead is None:
       # Unknown buffer layout: everything the OptNLL store takes, so the store waits for the last WMMA.
@@ -346,6 +370,7 @@ def _weavePath(writer, kernel, tPA, tPB, lastSubIter):
     # One element per batch, so every store is its own unit (two for 16-bit inputs, which pack pairs).
     srcType = kernel["ProblemType"]["DataType"]
     kernel["NumElementsPerBatchStore"] = 2 if (srcType.isHalf() or srcType.isBFloat16()) else 1
+    writer.states.storeDataVgprRing = _DATA_VGPR_RING
     storeModule, _ = writer.globalWriteElements(kernel, tPA, tPB, [fullVws[0]], [gwvw], [elements[0]],
                                                 [ordered], noGSUBranch=True, applyAlpha=True,
                                                 betas=[False], edge=False)
@@ -358,6 +383,7 @@ def _weavePath(writer, kernel, tPA, tPB, lastSubIter):
     kernel["GlobalSplitU"] = gsuBackup
     kernel["_GlobalAccumulation"] = accumBackup
     kernel["NumElementsPerBatchStore"] = nepbsBackup
+    writer.states.storeDataVgprRing = 0
     writer.states.bpeCexternal = bpeBackup
     # Keep the larger pool size, as the OptNLL path does (swapBackGprPool).
     savedVgprPool.appendPool(writer.vgprPool.size())
