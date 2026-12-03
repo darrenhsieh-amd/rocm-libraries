@@ -64,7 +64,23 @@ def weaveOffReason(state):
     return "the subtile path has its own NLL store"
   if state["PrefetchGlobalRead"] < 1 or state["SuppressNoLoadLoop"]:
     return "no NLL (PrefetchGlobalRead 0, SuppressNoLoadLoop, HalfPLR or ReuseAcrossPersistent)"
+  if weaveStoresPerWmma(state) > _MAX_STORES_PER_WMMA:
+    return "%u stores per WMMA (StoreVectorWidth %u); weave measured up to %u" \
+      % (weaveStoresPerWmma(state), state["StoreVectorWidth"], _MAX_STORES_PER_WMMA)
   return None
+
+
+# Measured up to 4:1 (StoreVectorWidth 2 at 16x16); 8:1 (StoreVectorWidth 1) is untested.
+_MAX_STORES_PER_WMMA = 4
+
+
+def weaveStoresPerWmma(state) -> int:
+  """buffer_stores a wave issues per WMMA of the last sub-iteration: the elements of one WMMA output per lane
+  divided by StoreVectorWidth, each element taking one store per 16 bytes."""
+  outputs = state["MatrixInstM"] * state["MatrixInstN"] * state["MatrixInstB"] // state["WavefrontSize"]
+  svw = max(1, state["StoreVectorWidth"])
+  elementBytes = svw * state["ProblemType"]["DestDataType"].numBytes()
+  return max(1, outputs // svw) * max(1, -(-int(elementBytes) // 16))
 
 
 def weaveRejectReason(state):
