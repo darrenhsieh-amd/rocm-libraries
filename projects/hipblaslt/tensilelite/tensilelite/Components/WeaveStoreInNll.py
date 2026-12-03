@@ -22,17 +22,21 @@ rejected (weaveRejectReason).
 
 import copy as copy_module
 import re
-from copy import deepcopy
+from contextlib import contextmanager
+from copy import copy as shallowCopy, deepcopy
 
 from rocisa import countInstruction
 from rocisa.code import Label, Module, RegSet, ValueSet
 from rocisa.container import ContinuousRegister, sgpr, vgpr
 from rocisa.functions import scalarStaticDivideAndRemainder
-from rocisa.instruction import Instruction, MFMAInstruction, MUBUFStoreInstruction, SAndB32, SCBranchSCC0, SCBranchSCC1, \
-  SCmpEQU32, SCmpEQU64, SLongBranchPositive
+from rocisa.instruction import Instruction, MFMAInstruction, MUBUFStoreInstruction, SAndB32, SBranch, SCBranchSCC0, \
+  SCBranchSCC1, SCmpEQU32, SCmpEQU64, SLoadB32, SLongBranchPositive, SMovB32, SOrB32, SWaitCnt, VMovB32, VMulF32, \
+  VReadfirstlaneB32
 
+from ..Activation import ActivationType
 from ..Common.Constants import WEAVE_STORE_IN_NLL
-from ..Common import persistentSpatialCluster
+from ..Common import DataDirection, persistentSpatialCluster
+from ..Common.ScaleAlphaVec import scaleAlphaSupportsDeviceScalar
 from ..ExecutionPolicy import hasStaticAssignment, isPersistent, isStreamK
 from ..KernelWriterModules import accToArchMapper
 
@@ -76,13 +80,19 @@ def weaveRejectReason(state):
     return "complex and sparse are not supported"
   if pt["UseScaleAB"] == "Vector":
     return "UseScaleAB Vector is not supported"
-  # TODO(weave): ScaleAB Scalar folds into alpha; the epilogue features below go to the ordinary path at
-  # run time when they are used. Until then the weave path refuses them.
-  if pt["UseScaleAB"] or pt["UseScaleCD"]:
-    return "UseScaleAB / UseScaleCD are not implemented yet"
-  if pt["UseBias"] or pt["ActivationType"] != "none" or pt["UseScaleAlphaVec"] or pt.get("OutputAmaxD", False) \
-      or pt["UseE"] or pt["Gradient"] or pt.get("UseGateResidual", False) or pt.get("OutputPeerD", False):
-    return "bias / activation / ScaleAlphaVec / AmaxD / E / Gradient / gate residual / peer D are not implemented yet"
+  if pt["UseScaleCD"]:
+    return "UseScaleCD is not implemented yet"
+  # Bias, ScaleAlphaVec and a run-time activation are checked at run time (weave_ok): when one is used the
+  # workgroup takes the ordinary path. Features that always apply cannot be checked that way.
+  if pt["UseBias"] and pt["BiasSrc"] != "D":
+    return "bias from A / B is not supported"
+  if pt["ActivationType"] not in ("none", "all", "hipblaslt_all"):
+    return "a compile-time activation always applies"
+  if pt["UseScaleAlphaVec"] and scaleAlphaSupportsDeviceScalar(pt["UseScaleAlphaVec"]):
+    return "device-scalar alpha (read through the ScaleAlphaVec pointer) is not supported"
+  if pt.get("OutputAmaxD", False) or pt["UseE"] or pt["Gradient"] or pt.get("UseGateResidual", False) \
+      or pt.get("OutputPeerD", False):
+    return "AmaxD / E / Gradient / gate residual / peer D are not implemented yet"
   if state["TDMStoreInst"]:
     return "TDMStoreInst is not supported"
   if state["StoreRemapVectorWidth"]:
@@ -125,10 +135,164 @@ def weaveInThisNll(kernel, isOptNLL, isNGLL, NLLindex, NLLnum, useTailloopInNll)
     and NLLindex == NLLnum - 1
 
 
+# Run-time epilogue: features a kernel carries but a call may leave off. The weave path is generated without
+# them; weave_ok sends a workgroup whose call uses one to the ordinary path.
+WEAVE_EPILOGUE_SGPR = "WeaveEpilogueOn"
+WEAVE_SCALE_SGPR = "WeaveScale%s"  # scaleA / scaleB; the weave path turns the first into its alpha
+
+
+def weaveEpilogueTerms(kernel):
+  """Store kernargs that must be 0 for the weave path: the bias / ScaleAlphaVec pointers (null) and the
+  run-time activation type (none)."""
+  if not kernel.get(WEAVE_KEY, False):
+    return []
+  pt = kernel["ProblemType"]
+  terms = []
+  if pt["UseBias"]:
+    terms.append("AddressBias")
+  if pt["UseScaleAlphaVec"]:
+    terms.append("AddressScaleAlphaVec")
+  if pt["ActivationType"] in ("all", "hipblaslt_all") and kernel["ActivationFused"]:
+    terms.append("ActivationType")
+  return terms
+
+
+def weaveScaleAlpha(kernel):
+  """Inputs ("A", "B") whose scalar scale the ordinary store multiplies into alpha. The weave path loads
+  them before the main loop (WeaveScaleA / B) and multiplies them into alpha in its prep."""
+  if not kernel.get(WEAVE_KEY, False):
+    return []
+  pt = kernel["ProblemType"]
+  if pt["UseScaleAB"] != "Scalar":
+    return []
+  return [tc for tc in "AB" if pt["DataType%s" % tc].numRegisters() <= pt["MacDataType%s" % tc].numRegisters()]
+
+
+def weavePreLoop(writer, kernel):
+  """Before the main loop, in the shadow of the global prefetch: load the run-time epilogue kernargs (the
+  ordinary path loads them after the loop) into WeaveEpilogueOn (0: none used) and WeaveScaleA / B. Once
+  per tile, so on a persistent kernel each tile reads the arguments of its own GEMM."""
+  terms = weaveEpilogueTerms(kernel)
+  scales = weaveScaleAlpha(kernel)
+  module = Module("WeaveNLL pre-loop")
+  if not terms and not scales:
+    return module
+  module.addComment1("%s: run-time epilogue (%s) and alpha x scaleA x scaleB for weave_ok / the weave path"
+                     % (WEAVE_KEY, ", ".join(terms + ["Scale%s" % tc for tc in scales])))
+  names = writer.states.numStoreSgprNames
+  sizes = writer.states.numStoreSgprNameSizes
+  loads = [("AddressScale%s" % tc, 2) for tc in scales] + [(t, 1 if t == "ActivationType" else 2) for t in terms]
+  for name, _ in loads:
+    assert name in names, "%s: %s is not a store kernarg" % (WEAVE_KEY, name)
+  normalBase = writer.argLoader.getOffset()
+
+  def normalOffset(name):
+    return normalBase + sum(sizes[:names.index(name)]) * 4
+
+  def extOffset(name):
+    # The ArgType 2 epilogue struct keeps a slot for every feature (loadFusedEpilogueStoreSgprs).
+    ui = writer.states.userArgsInfo
+    sav = ui.scaleASize + ui.scaleBSize + ui.scaleCSize + ui.scaleDSize
+    bias = sav + ui.scaleAlphaVecSize
+    act = bias + ui.biasSize + ui.factorDimSize + ui.eSize
+    return writer.externalArgLoader.getOffset() + {"AddressScaleA": 0, "AddressScaleB": ui.scaleASize,
+      "AddressScaleAlphaVec": sav, "AddressBias": bias, "ActivationType": act + ui.activationSize - 4}[name]
+
+  numTmp = sum(n for _, n in loads)
+  with writer.allocTmpSgpr(numTmp, alignment=2, tag="weavePreLoop") as tmpInfo:
+    regs, r = {}, tmpInfo.idx
+    for name, n in loads:  # pointers first, so each pair stays even-aligned for s_load
+      regs[name] = r
+      r += n
+
+    def loadAll(offsetOf):
+      m = Module("WeaveNLL epilogue kernargs")
+      for name, n in loads:
+        for d in range(n):
+          m.add(writer.argLoader.loadKernArg(regs[name] + d, "KernArgAddress", sgprOffset=hex(offsetOf(name) + 4 * d),
+                                             dword=1))
+      return m
+
+    if kernel["ProblemType"]["SupportUserArgs"]:
+      extLabel = Label(writer.labels.getNameInc("WeaveNLL_EpilogueExt"), "")
+      doneLabel = Label(writer.labels.getNameInc("WeaveNLL_EpilogueLoaded"), "")
+      writer.cmpNamedArgTypeEq(module, 2, "ArgType == 2: epilogue kernargs in the user struct")
+      module.add(SCBranchSCC1(labelName=extLabel.getLabelName(), comment="ArgType == 2"))
+      module.add(loadAll(normalOffset))
+      module.add(SBranch(labelName=doneLabel.getLabelName()))
+      module.add(extLabel)
+      module.add(loadAll(extOffset))
+      module.add(doneLabel)
+    else:
+      module.add(loadAll(normalOffset))
+    module.add(SWaitCnt(kmcnt=0, comment="%s: epilogue kernargs" % WEAVE_KEY))
+    if terms:
+      flag = sgpr(WEAVE_EPILOGUE_SGPR)
+      module.add(SMovB32(dst=flag, src=0, comment="%s = 0: no run-time epilogue" % WEAVE_EPILOGUE_SGPR))
+      for name, n in loads:
+        if name in terms:
+          for d in range(n):
+            module.add(SOrB32(dst=flag, src0=sgpr(regs[name] + d), src1=flag, comment="|= %s[%u]" % (name, d)))
+    if scales:
+      for tc in scales:
+        nullLabel = Label(writer.labels.getNameInc("WeaveNLL_Scale%sNull" % tc), "")
+        scale = sgpr(WEAVE_SCALE_SGPR % tc)
+        module.add(SMovB32(dst=scale, src=1.0, comment="scale%s = 1 when its pointer is null" % tc))
+        module.add(SCmpEQU64(src0=sgpr(regs["AddressScale%s" % tc], 2), src1=0, comment="AddressScale%s == 0 ?" % tc))
+        module.add(SCBranchSCC1(labelName=nullLabel.getLabelName(), comment="null: keep 1"))
+        module.add(SLoadB32(dst=scale, base=sgpr(regs["AddressScale%s" % tc], 2), soffset=0, comment="load scale%s" % tc))
+        module.add(nullLabel)
+      module.add(SWaitCnt(kmcnt=0, comment="%s: scale%s" % (WEAVE_KEY, " / scale".join(scales))))
+  return module
+
+
+def _weaveAlpha(writer, kernel):
+  """alpha x scaleA x scaleB into WeaveScale<first> (VALU, as the ordinary store does it); the stores then
+  read it as sgprAlpha. The symbol is restored after the weave block."""
+  scales = weaveScaleAlpha(kernel)
+  module = Module("WeaveNLL alpha")
+  if not scales:
+    return module
+  tmp = writer.vgprPool.checkOut(1, tag="weaveAlpha")
+  module.add(VMovB32(dst=vgpr(tmp), src=sgpr("Alpha"), comment="alpha"))
+  for tc in scales:
+    module.add(VMulF32(dst=vgpr(tmp), src0=vgpr(tmp), src1=sgpr(WEAVE_SCALE_SGPR % tc), comment="x scale%s" % tc))
+  dst = WEAVE_SCALE_SGPR % scales[0]
+  module.add(VReadfirstlaneB32(dst=sgpr(dst), src=vgpr(tmp), comment="alpha x scale -> %s" % dst))
+  writer.vgprPool.checkIn(tmp)
+  module.add(RegSet("s", "sgprAlpha", writer.sgprs[dst]))
+  return module
+
+
+@contextmanager
+def _withoutRuntimeEpilogue(writer, kernel):
+  """Generate store code as if the kernel had no run-time epilogue: weave_ok has checked that bias and
+  ScaleAlphaVec are null and the activation is none, and sgprAlpha already includes scaleA x scaleB."""
+  pt = kernel["ProblemType"]
+  if not (weaveEpilogueTerms(kernel) or pt["UseScaleAB"]):
+    yield
+    return
+  saved = (pt, writer.states.useBias, kernel["ActivationFuncCall"], writer.states.FactorDim)
+  pure = shallowCopy(pt)
+  pure.state = dict(pt.state)
+  pure["UseBias"] = 0
+  pure["UseScaleAlphaVec"] = 0
+  pure["ActivationType"] = ActivationType("none")
+  pure["UseScaleAB"] = ""
+  kernel["ProblemType"] = pure
+  writer.states.useBias = DataDirection.NONE
+  kernel["ActivationFuncCall"] = False
+  writer.states.FactorDim = 0
+  try:
+    yield
+  finally:
+    kernel["ProblemType"], writer.states.useBias, kernel["ActivationFuncCall"], writer.states.FactorDim = saved
+
+
 def _weaveOkCheck(writer, kernel, skipLabel, isLongBranch):
   """weave_ok: fall through when this workgroup takes the weave path, else branch to skipLabel."""
   module = Module("weave_ok")
-  module.addComment1("%s: weave_ok = GSU == 1, beta == 0, no M / N edge, no K tail" % WEAVE_KEY)
+  module.addComment1("%s: weave_ok = GSU == 1, beta == 0, no M / N edge, no run-time epilogue, no K tail" % WEAVE_KEY)
   with writer.allocTmpSgpr(4, tag="weaveOkCheck") as tmpSgprInfo:
     tmpSgpr = tmpSgprInfo.idx
 
@@ -153,6 +317,9 @@ def _weaveOkCheck(writer, kernel, skipLabel, isLongBranch):
     module.add(writer.checkIsEdge(kernel, tmpSgprInfo, skipLabel, kernel["MacroTile0"], isLongBranch=isLongBranch))
     module.add(writer.checkIsEdge(kernel, tmpSgprInfo, skipLabel, kernel["MacroTile1"], isSize1=True,
                                   isLongBranch=isLongBranch))
+    if weaveEpilogueTerms(kernel):
+      module.add(SCmpEQU32(src0=sgpr(WEAVE_EPILOGUE_SGPR), src1=0, comment="bias / ScaleAlphaVec null, activation none ?"))
+      module.add(branchScc0("the call uses a run-time epilogue"))
     if isPersistent(kernel):
       module.add(_persistentWeaveOk(writer, kernel, tmpSgpr, skipLabel, branchScc0, branchScc1))
     if not kernel["NoTailLoop"]:
@@ -419,6 +586,7 @@ def _weavePath(writer, kernel, tPA, tPB, lastSubIter, oddWave=False):
   gsuBackup = kernel["GlobalSplitU"]
   accumBackup = kernel["_GlobalAccumulation"]
   nepbsBackup = kernel["NumElementsPerBatchStore"]
+  clsBackup = kernel["CompactLoopStore"]
   bpeBackup = writer.states.bpeCexternal
   if gsuBackup != 0:
     kernel["GlobalSplitU"] = 1
@@ -449,20 +617,24 @@ def _weavePath(writer, kernel, tPA, tPB, lastSubIter, oddWave=False):
       # weave_ok holds GSU == 1 and no StreamK parallel reduction, so no multiple / split buffer offset.
       prep.add(writer.globalWriteWorkGroupInit(kernel, skipUndefine=True, channels=["D"],
                                                labelSuffix="_WeaveNLL" + suffix, noMultipleBuffer=True))
-    prep.add(writer.notLocalSplitUGlobalWriteIndices(kernel))
-    module.add(prep)
+    prep.add(_weaveAlpha(writer, kernel))
+    with _withoutRuntimeEpilogue(writer, kernel):
+      prep.add(writer.notLocalSplitUGlobalWriteIndices(kernel))
+      module.add(prep)
 
-    (fullVws, elements, fullVws_1, elements_1) = writer.notLocalFullTileElements(kernel)
-    gwvw = fullVws_1[0]
-    ordered, bTiles = _storeTileOrder(writer, kernel, elements_1[0], gwvw, oddWave)
-    # One element per batch, so every store is its own unit (two for 16-bit inputs, which pack pairs).
-    srcType = kernel["ProblemType"]["DataType"]
-    kernel["NumElementsPerBatchStore"] = 2 if (srcType.isHalf() or srcType.isBFloat16()) else 1
-    writer.states.storeDataVgprRing = _DATA_VGPR_RING
-    writer.states.weaveFullTileStore = True
-    storeModule, _ = writer.globalWriteElements(kernel, tPA, tPB, [fullVws[0]], [gwvw], [elements[0]],
-                                                [ordered], noGSUBranch=True, applyAlpha=True,
-                                                betas=[False], edge=False)
+      (fullVws, elements, fullVws_1, elements_1) = writer.notLocalFullTileElements(kernel)
+      gwvw = fullVws_1[0]
+      ordered, bTiles = _storeTileOrder(writer, kernel, elements_1[0], gwvw, oddWave)
+      # One element per batch, so every store is its own unit (two for 16-bit inputs, which pack pairs).
+      srcType = kernel["ProblemType"]["DataType"]
+      kernel["NumElementsPerBatchStore"] = 2 if (srcType.isHalf() or srcType.isBFloat16()) else 1
+      # Every store is woven on its own, so no CompactLoopStore loop here (the ordinary path keeps it).
+      kernel["CompactLoopStore"] = False
+      writer.states.storeDataVgprRing = _DATA_VGPR_RING
+      writer.states.weaveFullTileStore = True
+      storeModule, _ = writer.globalWriteElements(kernel, tPA, tPB, [fullVws[0]], [gwvw], [elements[0]],
+                                                  [ordered], noGSUBranch=True, applyAlpha=True,
+                                                  betas=[False], edge=False)
     units, tail = _storeUnits(storeModule, len(bTiles))
     module.add(_weave(kernel, copy, units, bTiles, tail, "O" if oddWave else "E"))
     writer.cleanupGlobalWrite(kernel)
@@ -477,6 +649,7 @@ def _weavePath(writer, kernel, tPA, tPB, lastSubIter, oddWave=False):
     kernel["GlobalSplitU"] = gsuBackup
     kernel["_GlobalAccumulation"] = accumBackup
     kernel["NumElementsPerBatchStore"] = nepbsBackup
+    kernel["CompactLoopStore"] = clsBackup
     writer.states.storeDataVgprRing = 0
     writer.states.weaveFullTileStore = False
     writer.states.bpeCexternal = bpeBackup
