@@ -20,14 +20,16 @@ does not fit (weaveOffReason), and a solution asking for it in a configuration v
 rejected (weaveRejectReason).
 """
 
+import copy as copy_module
 import re
 from copy import deepcopy
 
 from rocisa import countInstruction
 from rocisa.code import Label, Module
-from rocisa.container import ContinuousRegister, sgpr
+from rocisa.container import ContinuousRegister, sgpr, vgpr
 from rocisa.functions import scalarStaticDivideAndRemainder
-from rocisa.instruction import Instruction, MFMAInstruction, MUBUFStoreInstruction, SAndB32, SCBranchSCC0, SCmpEQU32
+from rocisa.instruction import Instruction, MFMAInstruction, MUBUFStoreInstruction, SAndB32, SCBranchSCC0, SCBranchSCC1, \
+  SCmpEQU32
 
 from ..Common.Constants import WEAVE_STORE_IN_NLL
 from ..ExecutionPolicy import isPersistent
@@ -93,12 +95,6 @@ def weaveRejectReason(state):
   if isPersistent(state):
     # TODO(weave step 4): StreamK owner tiles.
     return "persistent kernels are not implemented yet"
-  if state.get("LDSSegmentBRotate"):
-    # TODO(weave step 4): even / odd copies of the last sub-iteration.
-    return "LDSSegmentBRotate is not implemented yet"
-  if state["ForceDisableShadowInit"]:
-    # TODO(weave step 4): the weave path computes SrdD itself.
-    return "ForceDisableShadowInit is not implemented yet"
   return None
 
 
@@ -192,22 +188,52 @@ def _deadVgprRanges(writer, kernel, lastSubIter):
   return ranges
 
 
-def _storeTileOrder(writer, kernel, elements, gwvw):
-  """Reorder the store elements by B tile (the WMMA order of the last sub-iteration is B outer), and the
-  alpha / acc-read queues globalWriteBatch pops in element order with them. Returns (elements, bTiles)."""
-  acc2arch, arch2acc = accToArchMapper(kernel)
+def _accTileLayout(kernel):
+  """(accsPerTile, wt0, wt1): accumulator tile (i, j) starts at (j * wt0 + i) * accsPerTile."""
   accsPerTile = kernel["MatrixInstM"] * kernel["MatrixInstN"] * kernel["MatrixInstB"] // kernel["WavefrontSize"]
-  wt0 = kernel["MIWaveTile"][0]
+  return accsPerTile, kernel["MIWaveTile"][0], kernel["MIWaveTile"][1]
+
+
+def _bRotateAcc(kernel, acc):
+  """Accumulator that holds what acc holds after the B-rotate un-swap: on SIMD pair 1, accumulator tile
+  (i, j) holds C(i, (j + wt1 / 2) % wt1), so C(i, J) is in tile (i, (J + wt1 / 2) % wt1)."""
+  accsPerTile, wt0, wt1 = _accTileLayout(kernel)
+  t, r = divmod(acc, accsPerTile)
+  j, i = divmod(t, wt0)
+  return (((j + wt1 // 2) % wt1) * wt0 + i) * accsPerTile + r
+
+
+def _remapAccReads(kernel, queue):
+  """Point every ValuC source of the alpha / acc-read queue at its B-rotated accumulator."""
+  for item in queue.items():
+    for it in (item.flatitems() if isinstance(item, Module) else [item]):
+      for k, src in enumerate(getattr(it, "srcs", []) or []):
+        name = getattr(src, "regName", None)
+        if name is not None and name.name == "ValuC":
+          it.setSrc(k, vgpr("ValuC+%u" % _bRotateAcc(kernel, name.getTotalOffsets()), src.regNum))
+
+
+def _storeTileOrder(writer, kernel, elements, gwvw, oddWave=False):
+  """Reorder the store elements by B tile (the WMMA order of the last sub-iteration is B outer), and the
+  alpha / acc-read queues globalWriteBatch pops in element order with them. Returns (elements, bTiles).
+
+  oddWave (B-rotate, SIMD pair 1): the stores read the rotated accumulators directly (no un-swap), so the
+  B tile of an element is the tile its accumulators sit in, and the other half of the tile is stored first."""
+  acc2arch, arch2acc = accToArchMapper(kernel)
+  accsPerTile, wt0, _ = _accTileLayout(kernel)
+  queues = [q for q in (getattr(writer.codes, n, None) for n in ("mulAlphaOther", "mulAlphaMultipleBuffer",
+                                                                 "accVgprRead")) if q is not None]
+  if oddWave:
+    for q in queues:
+      _remapAccReads(kernel, q)
+  accOf = (lambda a: _bRotateAcc(kernel, a)) if oddWave else (lambda a: a)
   bTileOf = []
   for k in range(len(elements)):
-    tiles = {(arch2acc[k * gwvw + vi] // accsPerTile) // wt0 for vi in range(gwvw)}
+    tiles = {(accOf(arch2acc[k * gwvw + vi]) // accsPerTile) // wt0 for vi in range(gwvw)}
     assert len(tiles) == 1, "%s: a store element spans B tiles %s" % (WEAVE_KEY, sorted(tiles))
     bTileOf.append(tiles.pop())
   order = sorted(range(len(elements)), key=lambda k: (bTileOf[k], k))
-  for name in ("mulAlphaOther", "mulAlphaMultipleBuffer", "accVgprRead"):
-    queue = getattr(writer.codes, name, None)
-    if queue is None:
-      continue
+  for queue in queues:
     items = queue.items()
     per = len(items) // (len(elements) * gwvw)
     assert per * len(elements) * gwvw == len(items)
@@ -265,7 +291,7 @@ def _wmmaBTile(kernel, item):
   return (acc.getTotalOffsets() // accsPerTile) // kernel["MIWaveTile"][0]
 
 
-def _weave(kernel, copy, units, bTiles, tail):
+def _weave(kernel, copy, units, bTiles, tail, tag):
   """Place the store units between the WMMAs of the last sub-iteration.
 
   A unit stores one element of one B tile and starts one WMMA after the last WMMA of its B tile, as many
@@ -301,7 +327,7 @@ def _weave(kernel, copy, units, bTiles, tail):
       module.add(it)
     # A label closes the scheduler's region here, so the SALU step stays right behind the store. With a
     # WMMA there instead, its s_set_vgpr_msb right after the store costs an s_wait_xcnt (~60 clk a store).
-    module.add(Label("WeaveNLL_S%u" % idx, ""))
+    module.add(Label("WeaveNLL_%s_S%u" % (tag, idx), ""))
     pending[0] = None
 
   def emitUnit(idx):
@@ -335,12 +361,13 @@ def _weave(kernel, copy, units, bTiles, tail):
   return module
 
 
-def _weavePath(writer, kernel, tPA, tPB, lastSubIter):
+def _weavePath(writer, kernel, tPA, tPB, lastSubIter, oddWave=False):
   """The weave path: store prep, its own copy of the last sub-iteration, then the full-tile beta-0 store.
 
   Generated like the OptNLL store, in the GSU == 1 view of the kernel, on copies of the register pools so
-  the ordinary path allocates as if this code did not exist. The prep (store sgprs, lane addresses) runs
-  before the copy and only takes registers the copy does not read."""
+  the ordinary path allocates as if this code did not exist. The prep (store sgprs, the SrdD start when the
+  kernel has no shadow init, lane addresses) runs before the copy and only takes registers the copy does
+  not read. oddWave: the B-rotate copy for SIMD pair 1 (no un-swap; see _storeTileOrder)."""
   module = Module("WeaveNLL path")
   gsuBackup = kernel["GlobalSplitU"]
   accumBackup = kernel["_GlobalAccumulation"]
@@ -352,25 +379,34 @@ def _weavePath(writer, kernel, tPA, tPB, lastSubIter):
     writer.states.bpeCexternal = writer.states.bpeCexternalGSU1
   savedVgprPool = deepcopy(writer.vgprPool)
   savedSgprPool = deepcopy(writer.sgprPool)
+  # The names this path defines live in its own pools. Forget them afterwards, or a later copy of
+  # endSummation sees e.g. "SrdD" as defined, skips it, and hands its register to SrdC.
+  savedSgprNames = copy_module.copy(writer.sgprs)
   try:
     copy = deepcopy(lastSubIter)
+    suffix = "_Odd" if oddWave else ""
     dead = _deadVgprRanges(writer, kernel, lastSubIter) if not _DEV_PREP_AFTER else None
     prep = Module("WeaveNLL store prep")
+    endLabel = WEAVE_SUMMATION_END_LABEL + suffix
     if dead is None:
       # Unknown buffer layout: everything the OptNLL store takes, so the store waits for the last WMMA.
       module.add(copy)
       copy = None
-      prep.add(writer.endSummation(kernel, tPA, tPB, False, WEAVE_SUMMATION_END_LABEL, isOptNLL=True))
+      prep.add(writer.endSummation(kernel, tPA, tPB, False, endLabel, isOptNLL=True))
     else:
       for start, size in dead:
         writer.vgprPool.add(start, size, "WeaveNLL: buffer the last sub-iteration does not read")
-      prep.add(writer.endSummation(kernel, tPA, tPB, False, WEAVE_SUMMATION_END_LABEL, isOptNLL=False))
+      prep.add(writer.endSummation(kernel, tPA, tPB, False, endLabel, isOptNLL=False))
+    if not writer.states.doShadowInit:
+      # No shadow init: SrdD is not set up yet. Beta is 0, so only D. The post-loop copy undefines.
+      prep.add(writer.globalWriteWorkGroupInit(kernel, skipUndefine=True, channels=["D"],
+                                               labelSuffix="_WeaveNLL" + suffix))
     prep.add(writer.notLocalSplitUGlobalWriteIndices(kernel))
     module.add(prep)
 
     (fullVws, elements, fullVws_1, elements_1) = writer.notLocalFullTileElements(kernel)
     gwvw = fullVws_1[0]
-    ordered, bTiles = _storeTileOrder(writer, kernel, elements_1[0], gwvw)
+    ordered, bTiles = _storeTileOrder(writer, kernel, elements_1[0], gwvw, oddWave)
     # One element per batch, so every store is its own unit (two for 16-bit inputs, which pack pairs).
     srcType = kernel["ProblemType"]["DataType"]
     kernel["NumElementsPerBatchStore"] = 2 if (srcType.isHalf() or srcType.isBFloat16()) else 1
@@ -379,7 +415,7 @@ def _weavePath(writer, kernel, tPA, tPB, lastSubIter):
                                                 [ordered], noGSUBranch=True, applyAlpha=True,
                                                 betas=[False], edge=False)
     units, tail = _storeUnits(storeModule, len(bTiles))
-    module.add(_weave(kernel, copy, units, bTiles, tail))
+    module.add(_weave(kernel, copy, units, bTiles, tail, "O" if oddWave else "E"))
     writer.cleanupGlobalWrite(kernel)
     module.add(writer.functionEnd(kernel, addLabel=False))
   finally:
@@ -393,6 +429,7 @@ def _weavePath(writer, kernel, tPA, tPB, lastSubIter):
     savedSgprPool.appendPool(writer.sgprPool.size())
     writer.vgprPool = savedVgprPool
     writer.sgprPool = savedSgprPool
+    writer.sgprs = savedSgprNames
   return module
 
 
@@ -403,7 +440,18 @@ def weaveSplit(writer, kernel, tPA, tPB, lastSubIter):
   which the weave path copies."""
   module = Module("WeaveNLL split")
   skipLabel = Label(WEAVE_SKIP_LABEL, "")
-  body = _weavePath(writer, kernel, tPA, tPB, lastSubIter)
+  body = Module("WeaveNLL paths")
+  if kernel.get("LDSSegmentBRotate"):
+    # B-rotate: SIMD pair 1 keeps its accumulators rotated and stores them in another order, so each pair
+    # has its own copy (the WMMAs are the same).
+    oddLabel = Label(WEAVE_SKIP_LABEL + "_Odd", "")
+    writer._emitTdmWaveParitySCCAuto(body, kernel, "%s: B-rotate SIMD pair 1 (odd wave)?" % WEAVE_KEY)
+    body.add(SCBranchSCC1(labelName=oddLabel.getLabelName(), comment="odd wave: rotated accumulators"))
+    body.add(_weavePath(writer, kernel, tPA, tPB, lastSubIter))
+    body.add(oddLabel)
+    body.add(_weavePath(writer, kernel, tPA, tPB, lastSubIter, oddWave=True))
+  else:
+    body.add(_weavePath(writer, kernel, tPA, tPB, lastSubIter))
   isLongBranch = countInstruction(body) > _SHORT_BRANCH_MAX_INSTS
   module.add(_weaveOkCheck(writer, kernel, skipLabel, isLongBranch))
   module.add(body)

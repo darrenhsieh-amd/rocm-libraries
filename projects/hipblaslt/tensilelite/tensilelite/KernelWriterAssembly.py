@@ -12024,7 +12024,9 @@ class KernelWriterAssembly(KernelWriter):
     if kernel["StorePriorityOpt"]:
       module.add(SSetPrior(prior=0, comment="optimization store"))
 
-    if kernel.get("LDSSegmentBRotate"):
+    # The weave path stores the rotated accumulators as they are (WeaveStoreInNll).
+    weaveCopy = label is not None and label.startswith(WEAVE_SUMMATION_END_LABEL)
+    if kernel.get("LDSSegmentBRotate") and not weaveCopy:
       module.add(self._bRotateUnswapAcc(kernel))
 
     if isOptNLL:
@@ -12054,8 +12056,7 @@ class KernelWriterAssembly(KernelWriter):
     if kernel["ProblemType"]["DestDataType"].is8bitFloat() and kernel["ProblemType"]["StochasticRounding"] and not self.states.asmCaps["v_prng_b32"]:
       keptSgprs.append("RNDSeed")
     # The OptNLL and weave copies are not the last: the post-loop copy emits the UNDEFs.
-    module.add(self.releasePostLoopSgprs(keptSgprs, emit=(label not in ("Summation_End_OptNLL",
-                                                                         WEAVE_SUMMATION_END_LABEL))))
+    module.add(self.releasePostLoopSgprs(keptSgprs, emit=(label != "Summation_End_OptNLL" and not weaveCopy)))
 
     if self.db["InitVgpr"] & 0x2:
       module.add(self.vgprPool.initTmps(self.consts.initVgprValue,start=0, stop=100))
