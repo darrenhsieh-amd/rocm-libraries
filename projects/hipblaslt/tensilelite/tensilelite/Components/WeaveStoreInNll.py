@@ -137,8 +137,6 @@ def weaveInThisNll(kernel, isOptNLL, isNGLL, NLLindex, NLLnum, useTailloopInNll)
 
 # Run-time epilogue: features a kernel carries but a call may leave off. The weave path is generated without
 # them; weave_ok sends a workgroup whose call uses one to the ordinary path.
-WEAVE_EPILOGUE_SGPR = "WeaveEpilogueOn"
-WEAVE_SCALE_SGPR = "WeaveScale%s"  # scaleA / scaleB; the weave path turns the first into its alpha
 
 
 def weaveEpilogueTerms(kernel):
@@ -158,8 +156,8 @@ def weaveEpilogueTerms(kernel):
 
 
 def weaveScaleAlpha(kernel):
-  """Inputs ("A", "B") whose scalar scale the ordinary store multiplies into alpha. The weave path loads
-  them before the main loop (WeaveScaleA / B) and multiplies them into alpha in its prep."""
+  """Inputs ("A", "B") whose scalar scale the ordinary store multiplies into alpha; the weave path does the
+  same in its prep."""
   if not kernel.get(WEAVE_KEY, False):
     return []
   pt = kernel["ProblemType"]
@@ -168,99 +166,163 @@ def weaveScaleAlpha(kernel):
   return [tc for tc in "AB" if pt["DataType%s" % tc].numRegisters() <= pt["MacDataType%s" % tc].numRegisters()]
 
 
-def weavePreLoop(writer, kernel):
-  """Before the main loop, in the shadow of the global prefetch: load the run-time epilogue kernargs (the
-  ordinary path loads them after the loop) into WeaveEpilogueOn (0: none used) and WeaveScaleA / B. Once
-  per tile, so on a persistent kernel each tile reads the arguments of its own GEMM."""
-  terms = weaveEpilogueTerms(kernel)
-  scales = weaveScaleAlpha(kernel)
-  module = Module("WeaveNLL pre-loop")
-  if not terms and not scales:
-    return module
-  module.addComment1("%s: run-time epilogue (%s) and alpha x scaleA x scaleB for weave_ok / the weave path"
-                     % (WEAVE_KEY, ", ".join(terms + ["Scale%s" % tc for tc in scales])))
+def _storeArgOffsets(writer, kernel, name):
+  """(normal, ArgType 2) byte offsets of a store kernarg; layout as in loadFusedEpilogueStoreSgprs."""
   names = writer.states.numStoreSgprNames
   sizes = writer.states.numStoreSgprNameSizes
-  loads = [("AddressScale%s" % tc, 2) for tc in scales] + [(t, 1 if t == "ActivationType" else 2) for t in terms]
-  for name, _ in loads:
-    assert name in names, "%s: %s is not a store kernarg" % (WEAVE_KEY, name)
-  normalBase = writer.argLoader.getOffset()
+  assert name in names, "%s: %s is not a store kernarg" % (WEAVE_KEY, name)
+  normal = writer.argLoader.getOffset() + sum(sizes[:names.index(name)]) * 4
+  if not kernel["ProblemType"]["SupportUserArgs"]:
+    return normal, None
+  ui = writer.states.userArgsInfo
+  sav = ui.scaleASize + ui.scaleBSize + ui.scaleCSize + ui.scaleDSize
+  bias = sav + ui.scaleAlphaVecSize
+  act = bias + ui.biasSize + ui.factorDimSize + ui.eSize
+  ext = writer.externalArgLoader.getOffset() + {"AddressScaleAlphaVec": sav, "AddressBias": bias,
+                                                "ActivationType": act + ui.activationSize - 4}[name]
+  return normal, ext
 
-  def normalOffset(name):
-    return normalBase + sum(sizes[:names.index(name)]) * 4
 
-  def extOffset(name):
-    # The ArgType 2 epilogue struct keeps a slot for every feature (loadFusedEpilogueStoreSgprs).
-    ui = writer.states.userArgsInfo
-    sav = ui.scaleASize + ui.scaleBSize + ui.scaleCSize + ui.scaleDSize
-    bias = sav + ui.scaleAlphaVecSize
-    act = bias + ui.biasSize + ui.factorDimSize + ui.eSize
-    return writer.externalArgLoader.getOffset() + {"AddressScaleA": 0, "AddressScaleB": ui.scaleASize,
-      "AddressScaleAlphaVec": sav, "AddressBias": bias, "ActivationType": act + ui.activationSize - 4}[name]
+def weaveSharedStoreSgprs(writer, kernel) -> bool:
+  """Whether the store kernargs can be loaded once, at the NLL start, into the SGPRs endSummation would give
+  them, and be shared by weave_ok and both paths. Needs every main-loop SGPR dead from the NLL start on: no
+  tail loop, other summation loop or next persistent tile after this NLL."""
+  return bool(writer.states.numStoreSgprToLoad) and kernel["NoTailLoop"] and not writer.states.tailloopInNll \
+    and not isPersistent(kernel) and writer.states.otherSummationLoops == 0 \
+    and writer.states.actualSummationLoops == 1 and not writer.states.rapDeferSgprUndef \
+    and not writer._plsinFusedFlagEligible(kernel)
 
-  numTmp = sum(n for _, n in loads)
-  with writer.allocTmpSgpr(numTmp, alignment=2, tag="weavePreLoop") as tmpInfo:
-    regs, r = {}, tmpInfo.idx
-    for name, n in loads:  # pointers first, so each pair stays even-aligned for s_load
-      regs[name] = r
-      r += n
 
-    def loadAll(offsetOf):
-      m = Module("WeaveNLL epilogue kernargs")
-      for name, n in loads:
-        for d in range(n):
-          m.add(writer.argLoader.loadKernArg(regs[name] + d, "KernArgAddress", sgprOffset=hex(offsetOf(name) + 4 * d),
-                                             dword=1))
-      return m
+def weaveEpilogueLoad(writer, kernel):
+  """At the start of the NLL that holds the weave split, issue the kernarg loads weave_ok needs, without
+  waiting; the NLL sub-iterations in front of the split hide the latency.
 
-    if kernel["ProblemType"]["SupportUserArgs"]:
-      extLabel = Label(writer.labels.getNameInc("WeaveNLL_EpilogueExt"), "")
-      doneLabel = Label(writer.labels.getNameInc("WeaveNLL_EpilogueLoaded"), "")
-      writer.cmpNamedArgTypeEq(module, 2, "ArgType == 2: epilogue kernargs in the user struct")
-      module.add(SCBranchSCC1(labelName=extLabel.getLabelName(), comment="ArgType == 2"))
-      module.add(loadAll(normalOffset))
-      module.add(SBranch(labelName=doneLabel.getLabelName()))
-      module.add(extLabel)
-      module.add(loadAll(extOffset))
-      module.add(doneLabel)
-    else:
-      module.add(loadAll(normalOffset))
-    module.add(SWaitCnt(kmcnt=0, comment="%s: epilogue kernargs" % WEAVE_KEY))
-    if terms:
-      flag = sgpr(WEAVE_EPILOGUE_SGPR)
-      module.add(SMovB32(dst=flag, src=0, comment="%s = 0: no run-time epilogue" % WEAVE_EPILOGUE_SGPR))
-      for name, n in loads:
-        if name in terms:
-          for d in range(n):
-            module.add(SOrB32(dst=flag, src0=sgpr(regs[name] + d), src1=flag, comment="|= %s[%u]" % (name, d)))
-    if scales:
-      for tc in scales:
-        nullLabel = Label(writer.labels.getNameInc("WeaveNLL_Scale%sNull" % tc), "")
-        scale = sgpr(WEAVE_SCALE_SGPR % tc)
-        module.add(SMovB32(dst=scale, src=1.0, comment="scale%s = 1 when its pointer is null" % tc))
-        module.add(SCmpEQU64(src0=sgpr(regs["AddressScale%s" % tc], 2), src1=0, comment="AddressScale%s == 0 ?" % tc))
-        module.add(SCBranchSCC1(labelName=nullLabel.getLabelName(), comment="null: keep 1"))
-        module.add(SLoadB32(dst=scale, base=sgpr(regs["AddressScale%s" % tc], 2), soffset=0, comment="load scale%s" % tc))
-        module.add(nullLabel)
-      module.add(SWaitCnt(kmcnt=0, comment="%s: scale%s" % (WEAVE_KEY, " / scale".join(scales))))
+  Shared (weaveSharedStoreSgprs): release the main-loop SGPRs here instead of in endSummation and load all
+  store kernargs into the SGPRs endSummation would have taken; neither endSummation (weave path, ordinary
+  path) loads them again. Otherwise (a tail loop still reads main-loop SGPRs): load only the run-time
+  epilogue kernargs into temporaries that go back to the pool after weave_ok."""
+  writer.states.weaveEpilogueRegs = None
+  if weaveSharedStoreSgprs(writer, kernel):
+    module = Module("WeaveNLL store kernargs")
+    module.addComment1("%s: store kernargs for weave_ok and both paths (no wait here)" % WEAVE_KEY)
+    # The pool moves made between here and endSummation, so the store SGPRs land where they would have.
+    writer.removeSgprVarFromPool("SrdWS")
+    for tc in ("A", "B", "MXSA", "MXSB"):
+      writer.removeSgprVarFromPool("GlobalReadIncs%s" % tc)
+    module.add(writer.releasePostLoopSgprs(writer.postLoopKeptSgprs(kernel)))
+    module.addModuleAsFlatItems(writer.loadStoreSgprs(kernel, noSkipLoad=False))
+    writer.states.weaveStoreSgprsLoaded = True
+    return module
+  terms = weaveEpilogueTerms(kernel)
+  module = Module("WeaveNLL epilogue kernargs")
+  if not terms:
+    return module
+  module.addComment1("%s: load %s for weave_ok (no wait here)" % (WEAVE_KEY, ", ".join(terms)))
+  dwords = [(t, 1 if t == "ActivationType" else 2) for t in terms]
+  total = sum(n for _, n in dwords)
+  base = writer.sgprPool.checkOutAligned(max(total, 4), 2, tag="weaveEpilogueRegs", preventOverflow=False)
+  regs, r = [], base
+  for name, n in dwords:
+    regs.append((name, r, n))
+    r += n
+
+  def loadAll(ext):
+    m = Module("WeaveNLL epilogue loads")
+    for name, reg, n in regs:
+      off = _storeArgOffsets(writer, kernel, name)[1 if ext else 0]
+      for d in range(n):
+        m.add(writer.argLoader.loadKernArg(reg + d, "KernArgAddress", sgprOffset=hex(off + 4 * d), dword=1))
+    return m
+
+  if kernel["ProblemType"]["SupportUserArgs"]:
+    extLabel = Label(writer.labels.getNameInc("WeaveNLL_EpilogueExt"), "")
+    doneLabel = Label(writer.labels.getNameInc("WeaveNLL_EpilogueLoaded"), "")
+    writer.cmpNamedArgTypeEq(module, 2, "ArgType == 2: epilogue kernargs in the user struct")
+    module.add(SCBranchSCC1(labelName=extLabel.getLabelName(), comment="ArgType == 2"))
+    module.add(loadAll(False))
+    module.add(SBranch(labelName=doneLabel.getLabelName()))
+    module.add(extLabel)
+    module.add(loadAll(True))
+    module.add(doneLabel)
+  else:
+    module.add(loadAll(False))
+  writer.states.weaveEpilogueRegs = (base, regs)
   return module
 
 
+def _weaveEpilogueOk(writer, kernel, skipLabel, isLongBranch):
+  """weave_ok term: every run-time epilogue kernarg loaded at the NLL start is 0."""
+  module = Module("weave_ok epilogue")
+  if writer.states.weaveStoreSgprsLoaded:
+    terms = weaveEpilogueTerms(kernel)
+    if not terms:
+      return module
+    words = ["%s+%u" % (t, d) for t in terms for d in range(1 if t == "ActivationType" else 2)]
+    module.add(SWaitCnt(kmcnt=0, comment="%s: store kernargs (issued at the NLL start)" % WEAVE_KEY))
+    with writer.allocTmpSgpr(3 if isLongBranch else 1, tag="weaveEpilogueOk") as tmpSgprInfo:
+      acc = tmpSgprInfo.idx
+      module.add(SOrB32(dst=sgpr(acc), src0=sgpr(words[0]), src1=sgpr(words[1]), comment="%s | %s" % (words[0], words[1])))
+      for w in words[2:]:
+        module.add(SOrB32(dst=sgpr(acc), src0=sgpr(w), src1=sgpr(acc), comment="|= %s" % w))
+      module.add(SCmpEQU32(src0=sgpr(acc), src1=0, comment="bias / ScaleAlphaVec null, activation none ?"))
+      if isLongBranch:
+        module.add(writer.longBranchScc0(skipLabel, posNeg=1, tmpSgprInfo=tmpSgprInfo,
+                                         comment="the call uses a run-time epilogue"))
+      else:
+        module.add(SCBranchSCC0(labelName=skipLabel.getLabelName(), comment="the call uses a run-time epilogue"))
+    return module
+  # Temporaries: works on those registers only (the OR goes to the last one; a long branch borrows the first
+  # three), so it adds none.
+  if not writer.states.weaveEpilogueRegs:
+    return module
+  base, regs = writer.states.weaveEpilogueRegs
+  words = [(name, reg + d, d) for name, reg, n in regs for d in range(n)]
+  acc = words[-1][1]
+  module.add(SWaitCnt(kmcnt=0, comment="%s: epilogue kernargs (issued at the NLL start)" % WEAVE_KEY))
+  for name, reg, d in words[:-1]:
+    module.add(SOrB32(dst=sgpr(acc), src0=sgpr(reg), src1=sgpr(acc), comment="|= %s[%u]" % (name, d)))
+  module.add(SCmpEQU32(src0=sgpr(acc), src1=0, comment="bias / ScaleAlphaVec null, activation none ?"))
+  if isLongBranch:
+    assert len(words) >= 4 and base % 2 == 0
+    module.add(writer.longBranchScc0(skipLabel, posNeg=1, tmpSgprInfo=ContinuousRegister(base, 3),
+                                     comment="the call uses a run-time epilogue"))
+  else:
+    module.add(SCBranchSCC0(labelName=skipLabel.getLabelName(), comment="the call uses a run-time epilogue"))
+  return module
+
+
+def _releaseEpilogueRegs(writer):
+  if writer.states.weaveEpilogueRegs:
+    base, regs = writer.states.weaveEpilogueRegs
+    writer.sgprPool.checkIn(base)
+  writer.states.weaveEpilogueRegs = None
+
+
 def _weaveAlpha(writer, kernel):
-  """alpha x scaleA x scaleB into WeaveScale<first> (VALU, as the ordinary store does it); the stores then
-  read it as sgprAlpha. The symbol is restored after the weave block."""
+  """Weave path prep, after its store kernargs: alpha x scaleA x scaleB (VALU, as the ordinary store does it)
+  into an SGPR the stores read as sgprAlpha. The symbol is restored after the weave block."""
   scales = weaveScaleAlpha(kernel)
   module = Module("WeaveNLL alpha")
   if not scales:
     return module
+  module.add(SWaitCnt(kmcnt=0, comment="%s: store kernargs (scale pointers)" % WEAVE_KEY))
+  sScale = writer.sgprPool.checkOut(len(scales), "weaveScale", preventOverflow=False)
+  for i, tc in enumerate(scales):
+    nullLabel = Label(writer.labels.getNameInc("WeaveNLL_Scale%sNull" % tc), "")
+    module.add(SMovB32(dst=sgpr(sScale + i), src=1.0, comment="scale%s = 1 when its pointer is null" % tc))
+    module.add(SCmpEQU64(src0=sgpr("AddressScale%s" % tc, 2), src1=0, comment="AddressScale%s == 0 ?" % tc))
+    module.add(SCBranchSCC1(labelName=nullLabel.getLabelName(), comment="null: keep 1"))
+    module.add(SLoadB32(dst=sgpr(sScale + i), base=sgpr("AddressScale%s" % tc, 2), soffset=0, comment="load scale%s" % tc))
+    module.add(nullLabel)
+  module.add(SWaitCnt(kmcnt=0, comment="%s: scale%s" % (WEAVE_KEY, " / scale".join(scales))))
   tmp = writer.vgprPool.checkOut(1, tag="weaveAlpha")
   module.add(VMovB32(dst=vgpr(tmp), src=sgpr("Alpha"), comment="alpha"))
-  for tc in scales:
-    module.add(VMulF32(dst=vgpr(tmp), src0=vgpr(tmp), src1=sgpr(WEAVE_SCALE_SGPR % tc), comment="x scale%s" % tc))
-  dst = WEAVE_SCALE_SGPR % scales[0]
-  module.add(VReadfirstlaneB32(dst=sgpr(dst), src=vgpr(tmp), comment="alpha x scale -> %s" % dst))
+  for i, tc in enumerate(scales):  # the ordinary store's order: alpha x scaleA x scaleB
+    module.add(VMulF32(dst=vgpr(tmp), src0=vgpr(tmp), src1=sgpr(sScale + i), comment="x scale%s" % tc))
+  module.add(VReadfirstlaneB32(dst=sgpr(sScale), src=vgpr(tmp), comment="alpha x scale"))
   writer.vgprPool.checkIn(tmp)
-  module.add(RegSet("s", "sgprAlpha", writer.sgprs[dst]))
+  # sScale stays checked out in the weave path's pool copy: the stores read it.
+  module.add(RegSet("s", "sgprAlpha", sScale))
   return module
 
 
@@ -292,7 +354,10 @@ def _withoutRuntimeEpilogue(writer, kernel):
 def _weaveOkCheck(writer, kernel, skipLabel, isLongBranch):
   """weave_ok: fall through when this workgroup takes the weave path, else branch to skipLabel."""
   module = Module("weave_ok")
-  module.addComment1("%s: weave_ok = GSU == 1, beta == 0, no M / N edge, no run-time epilogue, no K tail" % WEAVE_KEY)
+  module.addComment1("%s: weave_ok = no run-time epilogue, GSU == 1, beta == 0, no M / N edge, no K tail" % WEAVE_KEY)
+  # First, on the registers loaded at the NLL start, which go back to the pool before the other terms take theirs.
+  module.add(_weaveEpilogueOk(writer, kernel, skipLabel, isLongBranch))
+  _releaseEpilogueRegs(writer)
   with writer.allocTmpSgpr(4, tag="weaveOkCheck") as tmpSgprInfo:
     tmpSgpr = tmpSgprInfo.idx
 
@@ -317,9 +382,6 @@ def _weaveOkCheck(writer, kernel, skipLabel, isLongBranch):
     module.add(writer.checkIsEdge(kernel, tmpSgprInfo, skipLabel, kernel["MacroTile0"], isLongBranch=isLongBranch))
     module.add(writer.checkIsEdge(kernel, tmpSgprInfo, skipLabel, kernel["MacroTile1"], isSize1=True,
                                   isLongBranch=isLongBranch))
-    if weaveEpilogueTerms(kernel):
-      module.add(SCmpEQU32(src0=sgpr(WEAVE_EPILOGUE_SGPR), src1=0, comment="bias / ScaleAlphaVec null, activation none ?"))
-      module.add(branchScc0("the call uses a run-time epilogue"))
     if isPersistent(kernel):
       module.add(_persistentWeaveOk(writer, kernel, tmpSgpr, skipLabel, branchScc0, branchScc1))
     if not kernel["NoTailLoop"]:

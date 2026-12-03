@@ -58,8 +58,7 @@ from .Components.PersistentLoop import PersistentKernelState
 from .Components.StreamK import StreamKKernelState
 from .Components.CustomSchedule import customMainLoopSchedule
 from .Components.ClusterLoad import ClusterLoadTDM
-from .Components.WeaveStoreInNll import weaveInThisNll, weaveSplit, weavePreLoop, weaveEpilogueTerms, \
-  weaveScaleAlpha, WEAVE_EPILOGUE_SGPR, WEAVE_SCALE_SGPR
+from .Components.WeaveStoreInNll import weaveInThisNll, weaveSplit, weaveEpilogueLoad
 from .Components.Subtile.Kernel import *
 from .Components.Subtile.SubtileLdsLayout import applyLdsLayout
 from .Components.DecouplePGR import decouplePGRBlocks, decoupledSingleBuffered, dcpLdsSide, dcpLateFillIncrements
@@ -547,6 +546,8 @@ class StateValues:
   subtileStoreArmId: int                 = 0       # bumped per StoreState (store arm)
   storeDataVgprRing: int                = 0       # batches whose store data VGPRs StoreState holds (0: none)
   weaveFullTileStore: bool               = False   # WeaveStoreInNll store: StreamK owner tile, no partials / fixup
+  weaveEpilogueRegs: object              = None    # WeaveStoreInNll: (base, [(name, sgpr, dwords)]) loaded at the NLL start
+  weaveStoreSgprsLoaded: bool            = False   # WeaveStoreInNll: store kernargs loaded at the NLL start
   subtileFusedStoreNoActivation: bool    = False   # fused arm emits only the no-activation store body
   subtileM32ValidBlocksSgpr: Optional[int] = None  # SubtileMGuard SGPR
   subtileN16ValidBlocksSgpr: Optional[int] = None  # SubtileNGuard SGPR
@@ -4630,6 +4631,8 @@ class KernelWriter(PersistentKernelState, StreamKKernelState, metaclass=abc.ABCM
 
     # generate no Load Loop Body code
     weave = weaveInThisNll(kernel, isOptNLL, isNGLL, NLLindex, NLLnum, useTailloopInNll)
+    if weave:
+      module.add(weaveEpilogueLoad(self, kernel))
     module.add(self.noLoadLoopBody(kernel, tensorParametersA, tensorParametersB, pack, packPre, isOptNLL, isNGLL, NLLfirst, NLLlast, NLLindex=NLLindex, \
                                    NLLnum=NLLnum, useTailloopInNll=useTailloopInNll, remainPgr=remainPgr, weave=weave))
 
@@ -6100,7 +6103,6 @@ class KernelWriter(PersistentKernelState, StreamKKernelState, metaclass=abc.ABCM
           if kernel["ProblemType"]["Gradient"] and kernel["ProblemType"]["UseBias"] and (kernel["ProblemType"]["BiasSrc"] == "A" or kernel["ProblemType"]["BiasSrc"] == "B"):
             module.add(self.initSumUnroll(kernel))
         module.add(self.closeShadowInit(kernel))
-      module.add(weavePreLoop(self, kernel))
 
       # Wait for PGR code in setupNewTile
       module.add(self.getWaitcntCodeForPGR(kernel, tensorParametersA, tensorParametersB, "wait for global read"))
@@ -10708,12 +10710,6 @@ class KernelWriter(PersistentKernelState, StreamKKernelState, metaclass=abc.ABCM
     # eligible so non-PLSIN / non-fp32-compute kernels are unaffected.
     if kernel["PostLoopStoreInNll"] and kernel["ProblemType"]["ComputeDataType"].isSingle():
       self.defineSgpr("PostLoopFusedStore", 1)
-    # WeaveStoreInNll: run-time epilogue flag and scaleA / scaleB, set before the main loop (weavePreLoop)
-    # and read by weave_ok / the weave path in the NLL.
-    if weaveEpilogueTerms(kernel):
-      self.defineSgpr(WEAVE_EPILOGUE_SGPR, 1)
-    for tc in weaveScaleAlpha(kernel):
-      self.defineSgpr(WEAVE_SCALE_SGPR % tc, 1)
 
 
     if self.debugConfig.debugKernel:
