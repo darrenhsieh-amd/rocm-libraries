@@ -436,6 +436,15 @@ def _tdmStoreLdsAddress(gwb, module: Module, coordOffset0, coordOffset1, span=0,
   high, low = tdmStoreLdsSplit(offset, span)
   if not high:
     return gwb.tdmStoreLdsBase, low, folded
+  # WeaveStoreInNll moves the staging stores between the WMMAs and the VALU of later elements, so a shared fold in
+  # tmpVgpr would not hold: each fold gets its own register, set up with the base in front of the woven sub-iteration.
+  weaveFolds = getattr(gwb.parentWriter.states, "weaveTdmFolds", None)
+  if weaveFolds is not None:
+    if high not in weaveFolds:
+      weaveFolds[high] = gwb.parentWriter.vgprPool.checkOut(1, "weaveTdmFold")
+      gwb.parentWriter.states.weaveTdmSetup.add(VAddU32(dst=vgpr(weaveFolds[high]), src0=hex(high),
+                                                        src1=vgpr(gwb.tdmStoreLdsBase), comment="LDS offset above 64 KiB"))
+    return weaveFolds[high], low, folded
   if high != folded:
     # Expert scheduling turns off the hardware VM_VSRC and VA_VDST checks: the fold must not overwrite tmpVgpr before
     # an earlier DS access has read it as its address, and the next DS access reads the new fold.
