@@ -548,6 +548,8 @@ class StateValues:
   weaveFullTileStore: bool               = False   # WeaveStoreInNll store: StreamK owner tile, no partials / fixup
   weaveEpilogueRegs: object              = None    # WeaveStoreInNll: (base, [(name, sgpr, dwords)]) loaded at the NLL start
   weaveStoreSgprsLoaded: bool            = False   # WeaveStoreInNll: store kernargs loaded at the NLL start
+  weaveTdmSetup: object                  = None    # WeaveStoreInNll + TDMStoreInst: Module that takes the store setup
+  weaveTdmFolds: object                  = None    # WeaveStoreInNll + TDMStoreInst: {64 KiB step: VGPR = staged base + step}
   subtileFusedStoreNoActivation: bool    = False   # fused arm emits only the no-activation store body
   subtileM32ValidBlocksSgpr: Optional[int] = None  # SubtileMGuard SGPR
   subtileN16ValidBlocksSgpr: Optional[int] = None  # SubtileNGuard SGPR

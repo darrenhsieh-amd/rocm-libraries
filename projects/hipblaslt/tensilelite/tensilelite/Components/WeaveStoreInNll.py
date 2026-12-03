@@ -29,7 +29,7 @@ from rocisa import countInstruction
 from rocisa.code import Label, Module, RegSet, ValueSet
 from rocisa.container import ContinuousRegister, sgpr, vgpr
 from rocisa.functions import scalarStaticDivideAndRemainder
-from rocisa.instruction import Instruction, MFMAInstruction, MUBUFStoreInstruction, SAndB32, SBranch, SCBranchSCC0, \
+from rocisa.instruction import DSStoreInstruction, Instruction, MFMAInstruction, MUBUFStoreInstruction, SAndB32, SBranch, SCBranchSCC0, \
   SCBranchSCC1, SCmpEQU32, SCmpEQU64, SLoadB32, SLongBranchPositive, SMovB32, SOrB32, SWaitCnt, VMovB32, VMulF32, \
   VReadfirstlaneB32
 
@@ -109,8 +109,8 @@ def weaveRejectReason(state):
   if pt.get("OutputAmaxD", False) or pt["UseE"] or pt["Gradient"] or pt.get("UseGateResidual", False) \
       or pt.get("OutputPeerD", False):
     return "AmaxD / E / Gradient / gate residual / peer D are not implemented yet"
-  if state["TDMStoreInst"]:
-    return "TDMStoreInst is not supported"
+  if state["TDMStoreInst"] and isPersistent(state):
+    return "TDMStoreInst with a persistent kernel is not implemented yet"
   if state["StoreRemapVectorWidth"]:
     return "StoreRemapVectorWidth is not supported"
   if state["DirectToVgprA"] or state["DirectToVgprB"]:
@@ -520,7 +520,9 @@ def _storeReadyOrder(writer, kernel, elements, gwvw, wmmaPos, oddWave=False):
 # Match instructions by type, not by text: an instruction's text can start with the s_set_vgpr_msb that
 # TensileLite prints in front of it.
 def _isBufferStore(item) -> bool:
-  return isinstance(item, MUBUFStoreInstruction)
+  """A store of a unit: a buffer_store of D, or with TDMStoreInst the ds_store that stages D in LDS (the weave
+  store has no other DS store)."""
+  return isinstance(item, (MUBUFStoreInstruction, DSStoreInstruction))
 
 
 def _writesSrdD(item) -> bool:
@@ -706,6 +708,12 @@ def _weavePath(writer, kernel, tPA, tPB, lastSubIter, oddWave=False):
     with _withoutRuntimeEpilogue(writer, kernel):
       prep.add(writer.notLocalSplitUGlobalWriteIndices(kernel))
       module.add(prep)
+      # TDMStoreInst: the store's setup (the barrier after every wave's last LDS read, the lane's address in the
+      # staged tile) goes here, before the copy, which reads no LDS; GlobalWriteBatch fills it.
+      tdmSetup = Module("WeaveNLL TDM store setup")
+      module.add(tdmSetup)
+      writer.states.weaveTdmSetup = tdmSetup if kernel["TDMStoreInst"] else None
+      writer.states.weaveTdmFolds = {} if kernel["TDMStoreInst"] else None
 
       (fullVws, elements, fullVws_1, elements_1) = writer.notLocalFullTileElements(kernel)
       gwvw = fullVws_1[0]
@@ -741,6 +749,8 @@ def _weavePath(writer, kernel, tPA, tPB, lastSubIter, oddWave=False):
     kernel["CompactLoopStore"] = clsBackup
     writer.states.storeDataVgprRing = 0
     writer.states.weaveFullTileStore = False
+    writer.states.weaveTdmSetup = None
+    writer.states.weaveTdmFolds = None
     writer.states.bpeCexternal = bpeBackup
     # Keep the larger pool size, as the OptNLL path does (swapBackGprPool).
     savedVgprPool.appendPool(writer.vgprPool.size())
