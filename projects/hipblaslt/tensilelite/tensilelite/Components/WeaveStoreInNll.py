@@ -27,7 +27,7 @@ from rocisa import countInstruction
 from rocisa.code import Label, Module
 from rocisa.container import ContinuousRegister, sgpr
 from rocisa.functions import scalarStaticDivideAndRemainder
-from rocisa.instruction import SAndB32, SCBranchSCC0, SCmpEQU32
+from rocisa.instruction import Instruction, MFMAInstruction, MUBUFStoreInstruction, SAndB32, SCBranchSCC0, SCmpEQU32
 
 from ..Common.Constants import WEAVE_STORE_IN_NLL
 from ..ExecutionPolicy import isPersistent
@@ -47,19 +47,6 @@ _DATA_VGPR_RING = 4
 _SHORT_BRANCH_MAX_INSTS = 16384
 
 
-def weaveWmmasPerSubIter(state) -> int:
-  """WMMAs one wave issues in one sub-iteration of the NLL."""
-  miwt = state["MIWaveTile"]
-  return miwt[0] * miwt[1] * state["InnerUnroll"]
-
-
-def weaveStoresPerWave(state) -> int:
-  """buffer_stores one wave issues for its part of the D tile."""
-  miwt = state["MIWaveTile"]
-  outputsPerWmma = state["MatrixInstM"] * state["MatrixInstN"] * state["MatrixInstB"] // state["WavefrontSize"]
-  return miwt[0] * miwt[1] * outputsPerWmma // max(1, state["StoreVectorWidth"])
-
-
 def weaveOffReason(state):
   """Why the weave store cannot exist for this kernel (the key is turned off), or None."""
   if tuple(state["ISA"]) != (12, 5, 0):
@@ -70,9 +57,6 @@ def weaveOffReason(state):
     return "the subtile path has its own NLL store"
   if state["PrefetchGlobalRead"] < 1 or state["SuppressNoLoadLoop"]:
     return "no NLL (PrefetchGlobalRead 0, SuppressNoLoadLoop, HalfPLR or ReuseAcrossPersistent)"
-  if weaveStoresPerWave(state) > weaveWmmasPerSubIter(state):
-    return "%u stores per wave do not fit between the %u WMMAs of the last sub-iteration" \
-      % (weaveStoresPerWave(state), weaveWmmasPerSubIter(state))
   return None
 
 
@@ -171,7 +155,6 @@ def _weaveOkCheck(writer, kernel, skipLabel, isLongBranch):
 
 
 _VALU_BLOCK_RE = re.compile(r"Valu([AB])_X(\d+)_I(\d+)")
-_ACC_DST_RE = re.compile(r"^\s*v_wmma\S*\s+v\[vgprValuC\+(\d+):")
 
 
 def _valuBlocks(writer, kernel, tc):
@@ -232,23 +215,31 @@ def _storeTileOrder(writer, kernel, elements, gwvw):
   return [elements[k] for k in order], [bTileOf[k] for k in order]
 
 
+# Match instructions by type, not by text: an instruction's text can start with the s_set_vgpr_msb that
+# TensileLite prints in front of it.
 def _isBufferStore(item) -> bool:
-  return str(item).lstrip().startswith("buffer_store")
+  return isinstance(item, MUBUFStoreInstruction)
 
 
 def _writesSrdD(item) -> bool:
   dst = getattr(item, "dst", None)
-  return dst is not None and str(item).lstrip().startswith("s_") and "sgprSrdD" in str(dst)
+  return isinstance(item, Instruction) and not isinstance(item, MUBUFStoreInstruction) \
+    and dst is not None and getattr(dst, "regName", None) is not None and dst.regName.name == "SrdD"
 
 
-def _storeUnits(storeModule):
-  """Split the store code at its buffer_stores: (head, units, tail). A unit is (compute, srdStep, store): its
-  VALU / SALU work, the SrdD step in front of its store (with the stride the step adds), and the store."""
+def _storeUnits(storeModule, numElements):
+  """Split the store code into one unit per element: (units, tail). A unit is (compute, srdStep, stores): its
+  VALU / SALU work, the SrdD step in front of its first store (with the stride the step adds), and its
+  buffer_stores. An element wider than one store (e.g. f32 at StoreVectorWidth 8 = 2 x b128) has several."""
   items = storeModule.flatitems()
   storeIdx = [i for i, it in enumerate(items) if _isBufferStore(it)]
+  assert numElements and len(storeIdx) % numElements == 0, \
+    "%s: %u stores for %u elements" % (WEAVE_KEY, len(storeIdx), numElements)
+  perElement = len(storeIdx) // numElements
   units, prev = [], 0
-  for si in storeIdx:
-    body = items[prev:si]
+  for e in range(numElements):
+    first, last = storeIdx[e * perElement], storeIdx[(e + 1) * perElement - 1]
+    body = items[prev:first]
     step = []
     for i, it in enumerate(body):
       if _writesSrdD(it):
@@ -259,25 +250,26 @@ def _storeUnits(storeModule):
           step.append(body[i-1])
         step.append(it)
     compute = [it for it in body if it not in step]
-    units.append((compute, step, items[si]))
-    prev = si + 1
+    units.append((compute, step, items[first:last + 1]))
+    prev = last + 1
   return units, items[prev:]
 
 
 def _wmmaBTile(kernel, item):
   """B tile of a WMMA of the last sub-iteration (from its accumulator), or None for other items."""
-  m = _ACC_DST_RE.match(str(item))
-  if m is None:
+  if not isinstance(item, MFMAInstruction):
     return None
+  acc = item.acc.regName
+  assert acc is not None and acc.name == "ValuC", "%s: WMMA accumulator %s" % (WEAVE_KEY, str(item.acc))
   accsPerTile = kernel["MatrixInstM"] * kernel["MatrixInstN"] * kernel["MatrixInstB"] // kernel["WavefrontSize"]
-  return (int(m.group(1)) // accsPerTile) // kernel["MIWaveTile"][0]
+  return (acc.getTotalOffsets() // accsPerTile) // kernel["MIWaveTile"][0]
 
 
 def _weave(kernel, copy, units, bTiles, tail):
   """Place the store units between the WMMAs of the last sub-iteration.
 
-  A unit stores one element of one B tile and starts one WMMA after the last WMMA of its B tile, one unit
-  per WMMA; what is left goes after the last WMMA. Each SrdD step goes right behind the previous store.
+  A unit stores one element of one B tile and starts one WMMA after the last WMMA of its B tile, as many
+  units per WMMA as there are stores per WMMA (rounded up); what is left goes after the last WMMA. Each SrdD step goes right behind the previous store.
   With copy None (unknown buffer layout) every unit follows the last WMMA."""
   module = Module("WeaveNLL woven sub-iteration")
   items = copy.flatitems() if copy is not None else []
@@ -303,7 +295,8 @@ def _weave(kernel, copy, units, bTiles, tail):
     idx = pending[0]
     if idx is None:
       return
-    module.add(units[idx][2])
+    for it in units[idx][2]:
+      module.add(it)
     for it in (units[idx + 1][1] if idx + 1 < len(units) else []):
       module.add(it)
     # A label closes the scheduler's region here, so the SALU step stays right behind the store. With a
@@ -316,6 +309,8 @@ def _weave(kernel, copy, units, bTiles, tail):
     emitPendingStore()
     pending[0] = idx
 
+  # More stores than WMMAs (StoreVectorWidth < 8 on 16x16 WMMAs): several units behind one WMMA.
+  unitsPerWmma = max(1, -(-len(units) // max(1, len(wmmaIdx))))
   nextUnit, prev = 0, 0
   for n, i in enumerate(wmmaIdx):
     for it in items[prev:i + 1]:
@@ -323,7 +318,9 @@ def _weave(kernel, copy, units, bTiles, tail):
     prev = i + 1
     if n == len(wmmaIdx) - 1:
       break
-    if _DEV_INTERLEAVE and nextUnit < len(units) and lastWmmaOfTile[bTiles[nextUnit]] < n:
+    for _ in range(unitsPerWmma):
+      if not (_DEV_INTERLEAVE and nextUnit < len(units) and lastWmmaOfTile[bTiles[nextUnit]] < n):
+        break
       emitUnit(nextUnit)
       nextUnit += 1
   for it in items[prev:]:
@@ -381,8 +378,7 @@ def _weavePath(writer, kernel, tPA, tPB, lastSubIter):
     storeModule, _ = writer.globalWriteElements(kernel, tPA, tPB, [fullVws[0]], [gwvw], [elements[0]],
                                                 [ordered], noGSUBranch=True, applyAlpha=True,
                                                 betas=[False], edge=False)
-    units, tail = _storeUnits(storeModule)
-    assert len(units) == len(bTiles), "%s: %u stores for %u elements" % (WEAVE_KEY, len(units), len(bTiles))
+    units, tail = _storeUnits(storeModule, len(bTiles))
     module.add(_weave(kernel, copy, units, bTiles, tail))
     writer.cleanupGlobalWrite(kernel)
     module.add(writer.functionEnd(kernel, addLabel=False))
