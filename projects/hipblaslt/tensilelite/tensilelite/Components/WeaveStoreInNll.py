@@ -29,10 +29,11 @@ from rocisa.code import Label, Module
 from rocisa.container import ContinuousRegister, sgpr, vgpr
 from rocisa.functions import scalarStaticDivideAndRemainder
 from rocisa.instruction import Instruction, MFMAInstruction, MUBUFStoreInstruction, SAndB32, SCBranchSCC0, SCBranchSCC1, \
-  SCmpEQU32
+  SCmpEQU32, SCmpEQU64, SLongBranchPositive
 
 from ..Common.Constants import WEAVE_STORE_IN_NLL
-from ..ExecutionPolicy import isPersistent
+from ..Common import persistentSpatialCluster
+from ..ExecutionPolicy import hasStaticAssignment, isPersistent, isStreamK
 from ..KernelWriterModules import accToArchMapper
 
 WEAVE_KEY = WEAVE_STORE_IN_NLL
@@ -93,8 +94,12 @@ def weaveRejectReason(state):
   if pt.get("FusedA2A", "Disabled") != "Disabled":
     return "FusedA2A is not supported"
   if isPersistent(state):
-    # TODO(weave step 4): StreamK owner tiles.
-    return "persistent kernels are not implemented yet"
+    if not isStreamK(state):
+      return "persistent kernels other than StreamK are not implemented"
+    if state["StreamKAtomic"] or not hasStaticAssignment(state):
+      return "StreamK needs StreamKAtomic 0 and the StaticGrid assignment (not SK4 / SK5)"
+    if state.get("PrefetchAcrossPersistent", 0):
+      return "PrefetchAcrossPersistent with StreamK is on hold"
   return None
 
 
@@ -126,6 +131,17 @@ def _weaveOkCheck(writer, kernel, skipLabel, isLongBranch):
   module.addComment1("%s: weave_ok = GSU == 1, beta == 0, no M / N edge, no K tail" % WEAVE_KEY)
   with writer.allocTmpSgpr(4, tag="weaveOkCheck") as tmpSgprInfo:
     tmpSgpr = tmpSgprInfo.idx
+
+    def branchScc0(comment):
+      if isLongBranch:
+        return writer.longBranchScc0(skipLabel, posNeg=1, tmpSgprInfo=tmpSgprInfo, comment=comment)
+      return SCBranchSCC0(labelName=skipLabel.getLabelName(), comment=comment)
+
+    def branchScc1(comment):
+      if isLongBranch:
+        return writer.longBranchScc1(skipLabel, posNeg=1, tmpSgprInfo=tmpSgprInfo, comment=comment)
+      return SCBranchSCC1(labelName=skipLabel.getLabelName(), comment=comment)
+
     if kernel["GlobalSplitU"] != 0:
       module.add(SAndB32(dst=sgpr(tmpSgpr), src0=sgpr("GSU"), src1=writer.gsuMaskHex(kernel), comment="Restore GSU"))
       module.add(SCmpEQU32(src0=sgpr(tmpSgpr), src1=1, comment="GSU == 1 ?"))
@@ -137,6 +153,8 @@ def _weaveOkCheck(writer, kernel, skipLabel, isLongBranch):
     module.add(writer.checkIsEdge(kernel, tmpSgprInfo, skipLabel, kernel["MacroTile0"], isLongBranch=isLongBranch))
     module.add(writer.checkIsEdge(kernel, tmpSgprInfo, skipLabel, kernel["MacroTile1"], isSize1=True,
                                   isLongBranch=isLongBranch))
+    if isPersistent(kernel):
+      module.add(_persistentWeaveOk(writer, kernel, tmpSgpr, skipLabel, branchScc0, branchScc1))
     if not kernel["NoTailLoop"]:
       # Same test as the OptNLL guard: K % DepthU == 0.
       loopChar = writer.states.indexChars[kernel["ProblemType"]["IndicesSummation"][writer.states.unrollIdx]]
@@ -361,6 +379,35 @@ def _weave(kernel, copy, units, bTiles, tail, tag):
   return module
 
 
+def _persistentWeaveOk(writer, kernel, tmpSgpr, skipLabel, branchScc0, branchScc1):
+  """The persistent part of weave_ok: the tile is real, and on StreamK this workgroup owns the whole tile
+  (the post-loop store would take its SK_Store -> beta 0 -> NonEdge path): no parallel reduction, and the
+  workgroup runs the tile from its first iteration to its last. Partials and fix-ups keep their path."""
+  module = Module("weave_ok persistent")
+  if persistentSpatialCluster(kernel):
+    module.add(SCmpEQU32(src0=sgpr("PersistentPhantomTile"), src1=0, comment="phantom tile?"))
+    module.add(branchScc0("phantom tiles skip the store"))
+  if isStreamK(kernel):
+    # Parallel reduction (the GSU0 store) = AddressFlags == 0 and skTiles != 1.
+    notParallel = Label(writer.labels.getNameInc("WeaveNLL_NotParallelReduction"), "")
+    module.add(SCmpEQU64(src0=sgpr("AddressFlags", 2), src1=hex(0), comment="synchronizer?"))
+    module.add(SCBranchSCC0(labelName=notParallel.getLabelName(), comment="AddressFlags != 0: not a parallel reduction"))
+    sSkt = writer.acquirePersistentConstSgpr(kernel, "skTiles")
+    module.add(writer.readbackPersistentConst(kernel, sSkt, "skTiles"))
+    module.add(SCmpEQU32(src0=sgpr(sSkt), src1=1, comment="skTiles == 1 ?"))
+    writer.releasePersistentConstSgpr(sSkt)
+    module.add(branchScc0("parallel reduction: keep its store"))
+    module.add(notParallel)
+    module.add(SCmpEQU32(src0=sgpr("StreamKLocalStart"), src1=0, comment="does wg start tile?"))
+    module.add(branchScc0("not the first part of the tile"))
+    sIpt = writer.acquirePersistentConstSgpr(kernel, "ItersPerTile")
+    module.add(writer.readbackPersistentConst(kernel, sIpt, "ItersPerTile"))
+    module.add(SCmpEQU32(src0=sgpr("StreamKLocalEnd"), src1=sgpr(sIpt), comment="does wg finish tile?"))
+    writer.releasePersistentConstSgpr(sIpt)
+    module.add(branchScc0("not the last part of the tile"))
+  return module
+
+
 def _weavePath(writer, kernel, tPA, tPB, lastSubIter, oddWave=False):
   """The weave path: store prep, its own copy of the last sub-iteration, then the full-tile beta-0 store.
 
@@ -411,18 +458,26 @@ def _weavePath(writer, kernel, tPA, tPB, lastSubIter, oddWave=False):
     srcType = kernel["ProblemType"]["DataType"]
     kernel["NumElementsPerBatchStore"] = 2 if (srcType.isHalf() or srcType.isBFloat16()) else 1
     writer.states.storeDataVgprRing = _DATA_VGPR_RING
+    writer.states.weaveFullTileStore = True
     storeModule, _ = writer.globalWriteElements(kernel, tPA, tPB, [fullVws[0]], [gwvw], [elements[0]],
                                                 [ordered], noGSUBranch=True, applyAlpha=True,
                                                 betas=[False], edge=False)
     units, tail = _storeUnits(storeModule, len(bTiles))
     module.add(_weave(kernel, copy, units, bTiles, tail, "O" if oddWave else "E"))
     writer.cleanupGlobalWrite(kernel)
-    module.add(writer.functionEnd(kernel, addLabel=False))
+    if isPersistent(kernel):
+      # Next tile: the same loop close the post-loop store reaches.
+      with writer.allocTmpSgpr(3, tag="weaveLoopClose") as tmpSgprInfo:
+        module.add(SLongBranchPositive(Label("PersistentLoopClose", ""), tmpSgprInfo,
+                                       comment="%s: next persistent tile" % WEAVE_KEY))
+    else:
+      module.add(writer.functionEnd(kernel, addLabel=False))
   finally:
     kernel["GlobalSplitU"] = gsuBackup
     kernel["_GlobalAccumulation"] = accumBackup
     kernel["NumElementsPerBatchStore"] = nepbsBackup
     writer.states.storeDataVgprRing = 0
+    writer.states.weaveFullTileStore = False
     writer.states.bpeCexternal = bpeBackup
     # Keep the larger pool size, as the OptNLL path does (swapBackGprPool).
     savedVgprPool.appendPool(writer.vgprPool.size())
