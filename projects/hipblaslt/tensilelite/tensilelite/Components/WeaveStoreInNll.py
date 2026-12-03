@@ -48,8 +48,8 @@ WEAVE_SKIP_LABEL = "WeaveNLL_End"
 import os  # DEV-ONLY knobs for A/B experiments; remove before review.
 _DEV_INTERLEAVE = os.environ.get("WEAVE_DEV_NO_INTERLEAVE") is None
 _DEV_PREP_AFTER = os.environ.get("WEAVE_DEV_PREP_AFTER") is not None
-# Batches whose data VGPRs stay held, so a store's data is not overwritten while it is in flight.
-_DATA_VGPR_RING = 4
+# Dev override of the number of batches whose data VGPRs stay held (storeDataVgprRing; default from the window).
+_DEV_RING = int(os.environ.get("WEAVE_DEV_RING", "0"))  # DEV-ONLY env override; remove before review
 # s_cbranch reaches +-32K instructions; past this size the skip branch goes long.
 _SHORT_BRANCH_MAX_INSTS = 16384
 
@@ -460,32 +460,45 @@ def _remapAccReads(kernel, queue):
           it.setSrc(k, vgpr("ValuC+%u" % _bRotateAcc(kernel, name.getTotalOffsets()), src.regNum))
 
 
-def _storeTileOrder(writer, kernel, elements, gwvw, oddWave=False):
-  """Reorder the store elements by B tile (the WMMA order of the last sub-iteration is B outer), and the
-  alpha / acc-read queues globalWriteBatch pops in element order with them. Returns (elements, bTiles).
+def _wmmaAccTilePos(kernel, items):
+  """Accumulator tile -> position (0-based, among the WMMAs) of the last WMMA of items that writes it."""
+  accsPerTile = _accTileLayout(kernel)[0]
+  pos, n = {}, 0
+  for it in items:
+    if isinstance(it, MFMAInstruction):
+      acc = it.acc.regName
+      assert acc is not None and acc.name == "ValuC", "%s: WMMA accumulator %s" % (WEAVE_KEY, str(it.acc))
+      pos[acc.getTotalOffsets() // accsPerTile] = n
+      n += 1
+  return pos
 
-  oddWave (B-rotate, SIMD pair 1): the stores read the rotated accumulators directly (no un-swap), so the
-  B tile of an element is the tile its accumulators sit in, and the other half of the tile is stored first."""
+
+def _storeReadyOrder(writer, kernel, elements, gwvw, wmmaPos, oddWave=False):
+  """Order the store elements by the last WMMA of the last sub-iteration each one reads, and the alpha /
+  acc-read queues globalWriteBatch pops in element order with them. Returns (elements, ready): ready[k] is
+  the position of that WMMA (-1: none of them).
+
+  Nothing assumes a WMMA walk order, SourceSwap or vector width: an element's accumulators come from the
+  acc <-> arch map, and wmmaPos says when the copy of the last sub-iteration writes each accumulator tile.
+  oddWave (B-rotate, SIMD pair 1): the stores read the rotated accumulators directly (no un-swap)."""
   acc2arch, arch2acc = accToArchMapper(kernel)
-  accsPerTile, wt0, _ = _accTileLayout(kernel)
+  accsPerTile = _accTileLayout(kernel)[0]
   queues = [q for q in (getattr(writer.codes, n, None) for n in ("mulAlphaOther", "mulAlphaMultipleBuffer",
                                                                  "accVgprRead")) if q is not None]
   if oddWave:
     for q in queues:
       _remapAccReads(kernel, q)
   accOf = (lambda a: _bRotateAcc(kernel, a)) if oddWave else (lambda a: a)
-  bTileOf = []
-  for k in range(len(elements)):
-    tiles = {(accOf(arch2acc[k * gwvw + vi]) // accsPerTile) // wt0 for vi in range(gwvw)}
-    assert len(tiles) == 1, "%s: a store element spans B tiles %s" % (WEAVE_KEY, sorted(tiles))
-    bTileOf.append(tiles.pop())
-  order = sorted(range(len(elements)), key=lambda k: (bTileOf[k], k))
+  ready = [max(wmmaPos.get(accOf(arch2acc[k * gwvw + vi]) // accsPerTile, -1) for vi in range(gwvw))
+           for k in range(len(elements))]
+  # Ties keep the generated order (rows ascending inside a tile); the SrdD steps follow any order.
+  order = sorted(range(len(elements)), key=lambda k: (ready[k], k))
   for queue in queues:
     items = queue.items()
     per = len(items) // (len(elements) * gwvw)
     assert per * len(elements) * gwvw == len(items)
     queue.setItems([items[(k * gwvw + vi) * per + r] for k in order for vi in range(gwvw) for r in range(per)])
-  return [elements[k] for k in order], [bTileOf[k] for k in order]
+  return [elements[k] for k in order], [ready[k] for k in order]
 
 
 # Match instructions by type, not by text: an instruction's text can start with the s_set_vgpr_msb that
@@ -528,62 +541,54 @@ def _storeUnits(storeModule, numElements):
   return units, items[prev:]
 
 
-def _wmmaBTile(kernel, item):
-  """B tile of a WMMA of the last sub-iteration (from its accumulator), or None for other items."""
-  if not isinstance(item, MFMAInstruction):
-    return None
-  acc = item.acc.regName
-  assert acc is not None and acc.name == "ValuC", "%s: WMMA accumulator %s" % (WEAVE_KEY, str(item.acc))
-  accsPerTile = kernel["MatrixInstM"] * kernel["MatrixInstN"] * kernel["MatrixInstB"] // kernel["WavefrontSize"]
-  return (acc.getTotalOffsets() // accsPerTile) // kernel["MIWaveTile"][0]
+def _weaveWindow(numUnits, numWmmas):
+  """Store units per WMMA: more stores than WMMAs (StoreVectorWidth < 8 on 16x16 WMMAs) puts several behind
+  one WMMA."""
+  return max(1, -(-numUnits // max(1, numWmmas)))
 
 
-def _weave(kernel, copy, units, bTiles, tail, tag):
+def _weave(kernel, copy, units, ready, tail, tag, window):
   """Place the store units between the WMMAs of the last sub-iteration.
 
-  A unit stores one element of one B tile and starts one WMMA after the last WMMA of its B tile, as many
-  units per WMMA as there are stores per WMMA (rounded up); what is left goes after the last WMMA. Each SrdD step goes right behind the previous store.
+  A unit stores one element and starts one WMMA after the last WMMA whose accumulators it reads (ready, from
+  _storeReadyOrder; the units come sorted by it). Behind a WMMA goes a window of up to `window` units (the
+  stores per WMMA, rounded up); what is left goes after the last WMMA, in windows of the same size.
   With copy None (unknown buffer layout) every unit follows the last WMMA."""
   module = Module("WeaveNLL woven sub-iteration")
   items = copy.flatitems() if copy is not None else []
-  wmmaIdx = [i for i, it in enumerate(items) if _wmmaBTile(kernel, it) is not None]
-  lastWmmaOfTile = {}
-  for n, i in enumerate(wmmaIdx):
-    lastWmmaOfTile[_wmmaBTile(kernel, items[i])] = n
-  if copy is not None:
-    assert set(bTiles) <= set(lastWmmaOfTile), "%s: stored B tiles %s, WMMA B tiles %s" \
-      % (WEAVE_KEY, sorted(set(bTiles)), sorted(lastWmmaOfTile))
+  wmmaIdx = [i for i, it in enumerate(items) if isinstance(it, MFMAInstruction)]
+  assert len(ready) == len(units)
 
-  # Software pipeline: a unit's store waits for the next unit's VALU, so it does not stall on its own cvt
-  # (the data VGPRs of neighbouring units differ, storeDataVgprRing). Each SrdD step goes right behind
-  # the previous store (SA_SDST: not right in front of the next one).
-  pending = [None]
+  # A window is the VALU of all its units, then the stores of the previous window back to back: one switch
+  # from stores back to VALU per window (each costs ~40-65 clk after a store), and no store waits for its own
+  # cvt. The data VGPRs of three windows are held (storeDataVgprRing). Each SrdD step goes right behind the
+  # previous store (SA_SDST: not right in front of the next one).
+  pending = []
 
   def emitCompute(idx):
     compute, step, _ = units[idx]
     for it in compute + (step if idx == 0 else []):
       module.add(it)
 
-  def emitPendingStore():
-    idx = pending[0]
-    if idx is None:
+  def flushStores():
+    if not pending:
       return
-    for it in units[idx][2]:
-      module.add(it)
-    for it in (units[idx + 1][1] if idx + 1 < len(units) else []):
-      module.add(it)
+    for idx in pending:
+      for it in units[idx][2]:
+        module.add(it)
+      for it in (units[idx + 1][1] if idx + 1 < len(units) else []):
+        module.add(it)
     # A label closes the scheduler's region here, so the SALU step stays right behind the store. With a
     # WMMA there instead, its s_set_vgpr_msb right after the store costs an s_wait_xcnt (~60 clk a store).
-    module.add(Label("WeaveNLL_%s_S%u" % (tag, idx), ""))
-    pending[0] = None
+    module.add(Label("WeaveNLL_%s_S%u" % (tag, pending[-1]), ""))
+    pending.clear()
 
-  def emitUnit(idx):
-    emitCompute(idx)
-    emitPendingStore()
-    pending[0] = idx
+  def emitWindow(idxs):
+    for idx in idxs:
+      emitCompute(idx)
+    flushStores()
+    pending.extend(idxs)
 
-  # More stores than WMMAs (StoreVectorWidth < 8 on 16x16 WMMAs): several units behind one WMMA.
-  unitsPerWmma = max(1, -(-len(units) // max(1, len(wmmaIdx))))
   nextUnit, prev = 0, 0
   for n, i in enumerate(wmmaIdx):
     for it in items[prev:i + 1]:
@@ -591,18 +596,20 @@ def _weave(kernel, copy, units, bTiles, tail, tag):
     prev = i + 1
     if n == len(wmmaIdx) - 1:
       break
-    for _ in range(unitsPerWmma):
-      if not (_DEV_INTERLEAVE and nextUnit < len(units) and lastWmmaOfTile[bTiles[nextUnit]] < n):
-        break
-      emitUnit(nextUnit)
+    win = []
+    while len(win) < window and _DEV_INTERLEAVE and nextUnit < len(units) and ready[nextUnit] < n:
+      win.append(nextUnit)
       nextUnit += 1
+    if win:
+      emitWindow(win)
   for it in items[prev:]:
     module.add(it)
   module.addComment0("%s: %u of %u stores after the last WMMA" % (WEAVE_KEY, len(units) - nextUnit, len(units)))
   while nextUnit < len(units):
-    emitUnit(nextUnit)
-    nextUnit += 1
-  emitPendingStore()
+    win = list(range(nextUnit, min(len(units), nextUnit + window)))
+    nextUnit += len(win)
+    emitWindow(win)
+  flushStores()
   for it in tail:
     module.add(it)
   return module
@@ -643,7 +650,7 @@ def _weavePath(writer, kernel, tPA, tPB, lastSubIter, oddWave=False):
   Generated like the OptNLL store, in the GSU == 1 view of the kernel, on copies of the register pools so
   the ordinary path allocates as if this code did not exist. The prep (store sgprs, the SrdD start when the
   kernel has no shadow init, lane addresses) runs before the copy and only takes registers the copy does
-  not read. oddWave: the B-rotate copy for SIMD pair 1 (no un-swap; see _storeTileOrder)."""
+  not read. oddWave: the B-rotate copy for SIMD pair 1 (no un-swap; see _storeReadyOrder)."""
   module = Module("WeaveNLL path")
   gsuBackup = kernel["GlobalSplitU"]
   accumBackup = kernel["_GlobalAccumulation"]
@@ -686,19 +693,23 @@ def _weavePath(writer, kernel, tPA, tPB, lastSubIter, oddWave=False):
 
       (fullVws, elements, fullVws_1, elements_1) = writer.notLocalFullTileElements(kernel)
       gwvw = fullVws_1[0]
-      ordered, bTiles = _storeTileOrder(writer, kernel, elements_1[0], gwvw, oddWave)
+      ordered, ready = _storeReadyOrder(writer, kernel, elements_1[0], gwvw,
+                                        _wmmaAccTilePos(kernel, lastSubIter.flatitems()), oddWave)
       # One element per batch, so every store is its own unit (two for 16-bit inputs, which pack pairs).
       srcType = kernel["ProblemType"]["DataType"]
-      kernel["NumElementsPerBatchStore"] = 2 if (srcType.isHalf() or srcType.isBFloat16()) else 1
+      kernel["NumElementsPerBatchStore"] = int(os.environ.get("WEAVE_DEV_NEPBS", "0")) or \
+        (2 if (srcType.isHalf() or srcType.isBFloat16()) else 1)  # DEV-ONLY env override; remove before review
       # Every store is woven on its own, so no CompactLoopStore loop here (the ordinary path keeps it).
       kernel["CompactLoopStore"] = False
-      writer.states.storeDataVgprRing = _DATA_VGPR_RING
+      # Three windows of data VGPRs: one being computed, one waiting to store, one in flight (_weave).
+      window = _weaveWindow(len(ordered), sum(1 for it in lastSubIter.flatitems() if isinstance(it, MFMAInstruction)))
+      writer.states.storeDataVgprRing = _DEV_RING or max(4, 3 * -(-window // kernel["NumElementsPerBatchStore"]))
       writer.states.weaveFullTileStore = True
       storeModule, _ = writer.globalWriteElements(kernel, tPA, tPB, [fullVws[0]], [gwvw], [elements[0]],
                                                   [ordered], noGSUBranch=True, applyAlpha=True,
                                                   betas=[False], edge=False)
-    units, tail = _storeUnits(storeModule, len(bTiles))
-    module.add(_weave(kernel, copy, units, bTiles, tail, "O" if oddWave else "E"))
+    units, tail = _storeUnits(storeModule, len(ready))
+    module.add(_weave(kernel, copy, units, ready, tail, "O" if oddWave else "E", window))
     writer.cleanupGlobalWrite(kernel)
     if isPersistent(kernel):
       # Next tile: the same loop close the post-loop store reaches.
