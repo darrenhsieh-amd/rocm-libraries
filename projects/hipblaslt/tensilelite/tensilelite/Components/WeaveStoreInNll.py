@@ -89,6 +89,13 @@ def weaveRejectReason(state):
     return "complex and sparse are not supported"
   if pt["UseScaleAB"] == "Vector":
     return "UseScaleAB Vector is not supported"
+  # TODO(weave): ScaleAB Scalar folds into alpha; the epilogue features below go to the ordinary path at
+  # run time when they are used. Until then the weave path refuses them.
+  if pt["UseScaleAB"] or pt["UseScaleCD"]:
+    return "UseScaleAB / UseScaleCD are not implemented yet"
+  if pt["UseBias"] or pt["ActivationType"] != "none" or pt["UseScaleAlphaVec"] or pt.get("OutputAmaxD", False) \
+      or pt["UseE"] or pt["Gradient"] or pt.get("UseGateResidual", False) or pt.get("OutputPeerD", False):
+    return "bias / activation / ScaleAlphaVec / AmaxD / E / Gradient / gate residual / peer D are not implemented yet"
   if state["TDMStoreInst"]:
     return "TDMStoreInst is not supported"
   if state["StoreRemapVectorWidth"]:
