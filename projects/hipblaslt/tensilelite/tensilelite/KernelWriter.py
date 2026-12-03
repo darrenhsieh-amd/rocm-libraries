@@ -58,7 +58,8 @@ from .Components.PersistentLoop import PersistentKernelState
 from .Components.StreamK import StreamKKernelState
 from .Components.CustomSchedule import customMainLoopSchedule
 from .Components.ClusterLoad import ClusterLoadTDM
-from .Components.WeaveStoreInNll import weaveInThisNll, weaveSplit
+from .Components.WeaveStoreInNll import weaveInThisNll, weaveSplit, weavePreLoop, weaveEpilogueTerms, \
+  weaveScaleAlpha, WEAVE_EPILOGUE_SGPR, WEAVE_SCALE_SGPR
 from .Components.Subtile.Kernel import *
 from .Components.Subtile.SubtileLdsLayout import applyLdsLayout
 from .Components.DecouplePGR import decouplePGRBlocks, decoupledSingleBuffered, dcpLdsSide, dcpLateFillIncrements
@@ -6122,6 +6123,7 @@ class KernelWriter(PersistentKernelState, StreamKKernelState, metaclass=abc.ABCM
           if kernel["ProblemType"]["Gradient"] and kernel["ProblemType"]["UseBias"] and (kernel["ProblemType"]["BiasSrc"] == "A" or kernel["ProblemType"]["BiasSrc"] == "B"):
             module.add(self.initSumUnroll(kernel))
         module.add(self.closeShadowInit(kernel))
+      module.add(weavePreLoop(self, kernel))
 
       # Wait for PGR code in setupNewTile
       module.add(self.getWaitcntCodeForPGR(kernel, tensorParametersA, tensorParametersB, "wait for global read"))
@@ -10741,6 +10743,12 @@ class KernelWriter(PersistentKernelState, StreamKKernelState, metaclass=abc.ABCM
     # eligible so non-PLSIN / non-fp32-compute kernels are unaffected.
     if kernel["PostLoopStoreInNll"] and kernel["ProblemType"]["ComputeDataType"].isSingle():
       self.defineSgpr("PostLoopFusedStore", 1)
+    # WeaveStoreInNll: run-time epilogue flag and scaleA / scaleB, set before the main loop (weavePreLoop)
+    # and read by weave_ok / the weave path in the NLL.
+    if weaveEpilogueTerms(kernel):
+      self.defineSgpr(WEAVE_EPILOGUE_SGPR, 1)
+    for tc in weaveScaleAlpha(kernel):
+      self.defineSgpr(WEAVE_SCALE_SGPR % tc, 1)
 
 
     if self.debugConfig.debugKernel:
