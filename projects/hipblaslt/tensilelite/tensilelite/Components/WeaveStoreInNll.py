@@ -25,7 +25,7 @@ import re
 from copy import deepcopy
 
 from rocisa import countInstruction
-from rocisa.code import Label, Module
+from rocisa.code import Label, Module, RegSet, ValueSet
 from rocisa.container import ContinuousRegister, sgpr, vgpr
 from rocisa.functions import scalarStaticDivideAndRemainder
 from rocisa.instruction import Instruction, MFMAInstruction, MUBUFStoreInstruction, SAndB32, SCBranchSCC0, SCBranchSCC1, \
@@ -446,8 +446,9 @@ def _weavePath(writer, kernel, tPA, tPB, lastSubIter, oddWave=False):
       prep.add(writer.endSummation(kernel, tPA, tPB, False, endLabel, isOptNLL=False))
     if not writer.states.doShadowInit:
       # No shadow init: SrdD is not set up yet. Beta is 0, so only D. The post-loop copy undefines.
+      # weave_ok holds GSU == 1 and no StreamK parallel reduction, so no multiple / split buffer offset.
       prep.add(writer.globalWriteWorkGroupInit(kernel, skipUndefine=True, channels=["D"],
-                                               labelSuffix="_WeaveNLL" + suffix))
+                                               labelSuffix="_WeaveNLL" + suffix, noMultipleBuffer=True))
     prep.add(writer.notLocalSplitUGlobalWriteIndices(kernel))
     module.add(prep)
 
@@ -488,6 +489,24 @@ def _weavePath(writer, kernel, tPA, tPB, lastSubIter, oddWave=False):
   return module
 
 
+def _restoreSymbols(writer, body):
+  """The weave block is skipped at run time but read in order by the assembler: put every symbol it .set
+  back to its value from before the block, so the code after it assembles as if the block were absent."""
+  module = Module("WeaveNLL symbols")
+  names = []
+  for it in body.flatitems():
+    if isinstance(it, (RegSet, ValueSet)) and it.name not in names:
+      names.append(it.name)
+  for name in names:
+    assert name.startswith("sgpr"), "%s: the weave block sets %s" % (WEAVE_KEY, name)
+    key = name[len("sgpr"):]
+    if key in writer.sgprs:
+      module.add(RegSet("s", name, writer.sgprs[key]))
+    else:
+      module.add(ValueSet(name=name, value="UNDEF", format=-1))
+  return module
+
+
 def weaveSplit(writer, kernel, tPA, tPB, lastSubIter):
   """weave_ok check, the weave path, and the label the ordinary path resumes at.
 
@@ -510,5 +529,6 @@ def weaveSplit(writer, kernel, tPA, tPB, lastSubIter):
   isLongBranch = countInstruction(body) > _SHORT_BRANCH_MAX_INSTS
   module.add(_weaveOkCheck(writer, kernel, skipLabel, isLongBranch))
   module.add(body)
+  module.add(_restoreSymbols(writer, body))
   module.add(skipLabel)
   return module
