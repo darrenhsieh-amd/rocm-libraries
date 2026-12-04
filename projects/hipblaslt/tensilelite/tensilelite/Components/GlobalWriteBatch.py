@@ -2113,7 +2113,7 @@ class GlobalWriteBatchWriter:
       # Compute bpe scale shift once (compile-time constant); used inside
       # _emit16bitSubtilePairedStore to adjust addrDVgpr inline without
       # modifying it in place, so no restore loop is needed after the stores.
-    elif self.kernel["_GlobalAccumulation"] != 'MultipleBuffer':
+    elif self.kernel["_GlobalAccumulation"] != 'MultipleBuffer' and not self._weaveConvertConstsSet():
       if self.kernel["ProblemType"]["DestDataType"].isFloat8_fnuz() and self.kernel["ProblemType"]["HighPrecisionAccumulate"]:
         module.add(VMovB32(vgpr(self.cvtVgprStruct.vgprFp8NanInf), "0x207", comment="Nan and +/- inf" ))
         module.add(VMovB32(vgpr(self.cvtVgprStruct.vgprFp8Max), "0x43700000", comment="Fp8 Max value 240 as float32" ))
@@ -3041,6 +3041,11 @@ class GlobalWriteBatchWriter:
             and bool(self.kernel.get("UseSubtileImpl"))
             and not self.beta
             and not self.loadE)
+
+  def _weaveConvertConstsSet(self):
+    """True in the WeaveStoreInNll store after its first batch: the fp8 / bf8 convert constants batch 0 wrote are still
+    in place (their VGPRs are held for the whole store, nothing else writes them, EXEC does not change)."""
+    return bool(getattr(self.parentWriter.states, "weaveFullTileStore", False)) and self.batchIdx > 0
 
   def _weaveBf16ConstsUnread(self):
     """True in the WeaveStoreInNll store when the bf16 software-rounding constants have no reader: it has no
