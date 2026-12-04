@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <iostream>
 #include <map>
+#include <set>
 #include <string>
 #include <utility>
 #include <vector>
@@ -27,6 +28,11 @@ using namespace stinkytofu;
 
 // LDS token of the copied ds_loads. No writer defines it (see the header).
 constexpr int kCloneLdsToken = 1 << 20;
+
+// ds_loads the scheduler put after the cut that still feed the last sub-iteration are copied right
+// after the copied sub-iterations, all of them. More than this many issue as one burst there, so a
+// warning reports it.
+constexpr size_t kLateLoadsWarn = 9;
 
 const char* mnemonicOf(const StinkyInstruction& inst) {
     const HwInstDesc* desc = inst.getHwInstDesc();
@@ -124,6 +130,7 @@ class WeavePrefixClonePass : public StinkyInstPass {
         std::map<RegUnit, size_t> lastWriter;
         std::map<std::string, int> dropped;
         std::vector<StinkyInstruction*> kept;
+        std::set<size_t> late;  // ds_loads after the cut that a WMMA after the cut reads
         const auto fail = [&](size_t at, const RegUnit& unit, size_t writer, const char* why) {
             report_fatal_error("WeavePrefixClonePass: " + std::string(mnemonicOf(*copy[at])) +
                                " (#" + std::to_string(at) + ") reads " + unitText(unit) +
@@ -140,12 +147,15 @@ class WeavePrefixClonePass : public StinkyInstPass {
                 const bool writerKept = writer < cut && keepInCopy(*copy[writer]);
                 if (inPrefix && keepInCopy(inst) && !writerKept)
                     fail(i, unit, writer, "the copy would drop the writer");
-                // A WMMA after the cut is the woven sub-iteration's; its operands must be loaded
-                // by the copy (or before the loop exit), not after the cut.
+                // A WMMA after the cut is the woven sub-iteration's; an operand loaded after the
+                // cut is copied as a late load (checked below), anything else written there fails.
                 if (!inPrefix && isMatrixInstruction(inst) && writer >= cut &&
-                    !isMatrixInstruction(*copy[writer]))
-                    fail(i, unit, writer,
-                         "the last sub-iteration's operand is loaded after the cut");
+                    !isMatrixInstruction(*copy[writer])) {
+                    if (!isDSRead(*copy[writer]))
+                        fail(i, unit, writer,
+                             "the last sub-iteration's operand is written after the cut");
+                    late.insert(writer);
+                }
                 if (isMatrixInstruction(inst) && writer < cut && !writerKept)
                     fail(i, unit, writer, "a WMMA operand comes from a dropped instruction");
             });
@@ -155,6 +165,48 @@ class WeavePrefixClonePass : public StinkyInstPass {
                 kept.push_back(&inst);
             else
                 ++dropped[mnemonicOf(inst)];
+        }
+
+        // Late loads move up to the cut: their inputs must hold the same value there (not written
+        // after the cut, not by a dropped instruction), and between the cut and the load nothing
+        // may read or write their destination (moving the load would change what it sees).
+        if (late.size() > kLateLoadsWarn) {
+            std::cerr << "Warning: WeavePrefixClonePass: " << late.size()
+                      << " ds_loads after the cut feed the last sub-iteration; copied after WMMA "
+                      << numWmmas_ << " (more than " << kLateLoadsWarn << ")\n";
+            std::cerr.flush();
+        }
+        if (!late.empty()) {
+            std::map<RegUnit, size_t> writerAt;
+            std::set<RegUnit> readAfterCut;
+            const auto lateFail = [&](size_t at, const RegUnit& unit, const std::string& why) {
+                report_fatal_error("WeavePrefixClonePass: late " +
+                                   std::string(mnemonicOf(*copy[at])) + " (#" + std::to_string(at) +
+                                   ") " + unitText(unit) + ": " + why);
+            };
+            for (size_t i = 0; i < copy.size(); ++i) {
+                StinkyInstruction& inst = *copy[i];
+                if (late.count(i)) {
+                    forEachUnit(inst.getSrcRegs(), [&](const RegUnit& unit) {
+                        auto w = writerAt.find(unit);
+                        if (w == writerAt.end()) return;
+                        if (w->second >= cut) lateFail(i, unit, "input written after the cut");
+                        if (!keepInCopy(*copy[w->second]))
+                            lateFail(i, unit, "input written by a dropped instruction");
+                    });
+                    forEachUnit(inst.getDestRegs(), [&](const RegUnit& unit) {
+                        if (readAfterCut.count(unit))
+                            lateFail(i, unit, "read between the cut and the load");
+                        auto w = writerAt.find(unit);
+                        if (w != writerAt.end() && w->second >= cut)
+                            lateFail(i, unit, "written between the cut and the load");
+                    });
+                }
+                if (i >= cut)
+                    forEachUnit(inst.getSrcRegs(),
+                                [&](const RegUnit& unit) { readAfterCut.insert(unit); });
+                forEachUnit(inst.getDestRegs(), [&](const RegUnit& unit) { writerAt[unit] = i; });
+            }
         }
 
         // Copy to the start of the insert block, after its label.
@@ -179,11 +231,29 @@ class WeavePrefixClonePass : public StinkyInstPass {
             }
             insert->insertIR(pos, cloned);
         }
+        // The late loads, in their scheduled order, after the copied sub-iterations.
+        first = true;
+        for (size_t i : late) {
+            StinkyInstruction* cloned = copy[i]->clone();
+            retagLdsReads(*cloned);
+            if (first) {
+                const std::string note =
+                    "WeaveStoreInNll: " + std::to_string(late.size()) +
+                    " ds_loads of the last sub-iteration the schedule put after WMMA " +
+                    std::to_string(numWmmas_);
+                if (auto* comment = cloned->getModifier<CommentData>())
+                    comment->comment = note + "; " + comment->comment;
+                else
+                    cloned->addModifier<CommentData>(CommentData{note});
+                first = false;
+            }
+            insert->insertIR(pos, cloned);
+        }
 
         PASS_DEBUG({
             std::cerr << "[WeavePrefixClone] " << startLabel_ << " -> " << insertLabel_ << ": "
                       << kept.size() << " copied of " << cut << " (cut after WMMA " << numWmmas_
-                      << "); dropped:";
+                      << "), " << late.size() << " late ds_loads; dropped:";
             for (const auto& [name, n] : dropped) std::cerr << " " << name << " " << n;
             std::cerr << "\n";
         });
