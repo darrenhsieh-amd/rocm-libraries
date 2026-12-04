@@ -58,7 +58,8 @@ from .Components.PersistentLoop import PersistentKernelState
 from .Components.StreamK import StreamKKernelState
 from .Components.CustomSchedule import customMainLoopSchedule
 from .Components.ClusterLoad import ClusterLoadTDM
-from .Components.WeaveStoreInNll import weaveInThisNll, weaveSplit, weaveEpilogueLoad
+from .Components.WeaveStoreInNll import weaveInThisNll, weaveSplit, weaveEpilogueLoad, weaveHalfPlr, weaveHplrInit, \
+  weaveHplrCapture, weaveHplrBlock
 from .Components.Subtile.Kernel import *
 from .Components.Subtile.SubtileLdsLayout import applyLdsLayout
 from .Components.DecouplePGR import decouplePGRBlocks, decoupledSingleBuffered, dcpLdsSide, dcpLateFillIncrements
@@ -550,6 +551,10 @@ class StateValues:
   weaveStoreSgprsLoaded: bool            = False   # WeaveStoreInNll: store kernargs loaded at the NLL start
   weaveTdmSetup: object                  = None    # WeaveStoreInNll + TDMStoreInst: Module that takes the store setup
   weaveTdmFolds: object                  = None    # WeaveStoreInNll + TDMStoreInst: {64 KiB step: VGPR = staged base + step}
+  weaveIterSgpr: object                  = None    # WeaveStoreInNll + HalfPLR: SGPR the loop copies compare LoopCounterL with
+  weaveHplrMac: object                   = None    # WeaveStoreInNll + HalfPLR: loop copy 0's last-sub-iteration MAC code
+  weaveHplrCopySgpr: object              = None    # WeaveStoreInNll + HalfPLR: SGPR = loop copy of the last k step
+  weaveHplrSubIters: object              = None    # WeaveStoreInNll + HalfPLR: {u: loop copy 0's sub-iteration u}
   subtileFusedStoreNoActivation: bool    = False   # fused arm emits only the no-activation store body
   subtileM32ValidBlocksSgpr: Optional[int] = None  # SubtileMGuard SGPR
   subtileN16ValidBlocksSgpr: Optional[int] = None  # SubtileNGuard SGPR
@@ -4655,6 +4660,16 @@ class KernelWriter(PersistentKernelState, StreamKKernelState, metaclass=abc.ABCM
   # dsWriteBA is to do ds_write B first.
   # grBA is to do buffer_load B first.
   ##############################################################################
+  def _loopExitSchedMode(self, kernel):
+    """The scheduling-mode setregs at the main loop's exit (WeaveStoreInNll's HalfPLR stubs leave the loop
+    early and run them too)."""
+    module = Module("loop exit scheduling mode")
+    if kernel["ExpertSchedulingMode"] > 0:
+      module.add(SSetRegIMM32B32(dst=HWRegContainer(reg="26", value=[0,2]), src=0x0, comment="enable hardware dependency checking"))
+    if kernel["enableTDMA"] and kernel["enableTDMB"] and kernel["_ScheduleIterAlg"] == 0 and kernel["PrefetchGlobalRead"] == 2:
+      module.add(SSetRegIMM32B32(dst=HWRegContainer(reg="26", value=[0,2]), src=0x0, comment="disable expert scheduling mode = 0"))
+    return module
+
   def _loopBody( self, kernel, tensorParametersA, tensorParametersB, pack, packPre, lc, loopCopies, finalLoop, firstIter=False, dsWriteBA=False, grBA=False, isDTVGRSecondBuf=False, skipClose=False, nta=0, ntb=0, rapKTile=0 ):
     module = Module("loopBody")
     expand = kernel["ExpandPointerSwap"]
@@ -5433,6 +5448,8 @@ class KernelWriter(PersistentKernelState, StreamKKernelState, metaclass=abc.ABCM
       if not kernel["UseCustomMainLoopSchedule"]:
         subIterCode = self._makeSubIterSchedule(kernel, tensorParametersA, tensorParametersB, localReads, \
                       u, pointerLWCode, pointerLRCode, waitCode, macIterCode, waitLWCode, syncCode, pack[packIdx], packPre[packPreIdx], module, localReadsSecondHalf)
+        if self.states.weaveIterSgpr is not None and lc == 0:
+          weaveHplrCapture(self, kernel, u, subIterCode, macIterCode)
         module.add(subIterCode) # add scheduled "other", local reads, local writes
 
       self.states.SubTileIdx = (self.states.SubTileIdx + 1) % kernel["numSubTiles"]
@@ -6470,6 +6487,8 @@ class KernelWriter(PersistentKernelState, StreamKKernelState, metaclass=abc.ABCM
                                      preLoopLocalReadDrainEmitted):
         module.add(SWaitCnt(dscnt=0, vlcnt=-1, vscnt=-1,
                             comment="complete one-time pre-loop local reads"))
+      if weaveHalfPlr(kernel):
+        module.add(weaveHplrInit(self, kernel))
       module.add(self.openLoop(kernel, tensorParametersA, tensorParametersB, self.states.unrollIdx, beginLabelOnly=False, nta=nta, ntb=ntb))
 
       loop = Module("loopBody")
@@ -6559,6 +6578,8 @@ class KernelWriter(PersistentKernelState, StreamKKernelState, metaclass=abc.ABCM
               self._dcpAdvanceTokens("Read")
 
       module.add(loop)
+      if weaveHalfPlr(kernel):
+        module.add(weaveHplrBlock(self, kernel, tensorParametersA, tensorParametersB, loop, self._loopExitSchedMode(kernel)))
       loopChar = self.states.indexChars[kernel["ProblemType"]["IndicesSummation"][self.states.unrollIdx]]
       strNtab = "" if kernel["AdaptiveGemmNTAB"] == 0 else "_NTA%s_NTB%s" % (nta, ntb)
       module.add(self.a2aNextSegment(kernel, tensorParametersA, tensorParametersB,
@@ -6667,10 +6688,7 @@ class KernelWriter(PersistentKernelState, StreamKKernelState, metaclass=abc.ABCM
         tensorParametersA["TemporalHint"] = originalThA
         tensorParametersB["TemporalHint"] = originalThB
 
-    if kernel["ExpertSchedulingMode"] > 0:
-      module.add(SSetRegIMM32B32(dst=HWRegContainer(reg="26", value=[0,2]), src=0x0, comment="enable hardware dependency checking"))
-    if kernel["enableTDMA"] and kernel["enableTDMB"] and kernel["_ScheduleIterAlg"] == 0 and kernel["PrefetchGlobalRead"] == 2:
-      module.add(SSetRegIMM32B32(dst=HWRegContainer(reg="26", value=[0,2]), src=0x0, comment="disable expert scheduling mode = 0"))
+    module.add(self._loopExitSchedMode(kernel))
     module.addComment1("Before NLL: Check VGPR.checkin for INT8 LW")
 
     # swap local write, read again before noLoadLoop if PrefetchGlobalRead and DirectToLds is enabled
