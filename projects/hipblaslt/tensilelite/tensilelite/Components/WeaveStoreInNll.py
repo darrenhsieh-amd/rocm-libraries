@@ -90,6 +90,10 @@ def weaveOffReason(state):
   # The barrier planner cannot place the TDM store's staging barrier inside the B-rotate even / odd split.
   if state["HalfPLR"] and state["TDMStoreInst"] and state.get("LDSSegmentBRotate", 0):
     return "HalfPLR with TDMStoreInst and LDSSegmentBRotate: the TDM store barrier would sit in the even / odd wave split"
+  # NT reads A and B with ds_load_tr8: the loop schedule puts 24-40 of the last sub-iteration's loads after the
+  # copied sub-iterations, and the copy issues them in one burst there.
+  if state["HalfPLR"] and state["ProblemType"]["TLUA"] and state["ProblemType"]["TLUB"]:
+    return "HalfPLR with A and B not unroll-major (NT): most of the last sub-iteration's ds_loads would follow the copy"
   return None
 
 
