@@ -45,6 +45,7 @@ REGISTER_TYPE(EXEC_HI,     "exec_hi",     "Execution mask (high)")
 // Below are pseudo register definition.
 REGISTER_TYPE(PSEUDO_START,"PSEUDO_START","The beginning of all pseudo-register types")
 REGISTER_TYPE(LDS,         "LDS",         "LDS dependency tracking pseudo-register")
+REGISTER_TYPE(GMEM,        "GMEM",        "Global memory ordering pseudo-register (GmemTokenData)")
 REGISTER_TYPE(UNKNOWN,     "UNKNOWN",     "Unknown/invalid register type")
 
 #undef REGISTER_TYPE

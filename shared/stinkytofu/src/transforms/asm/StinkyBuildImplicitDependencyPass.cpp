@@ -511,6 +511,27 @@ static void processLdsReader(StinkyInstruction& inst, const MemTokenData& mt,
     for (int tokenId : mt.tokens) addUniqueLdsSrc(inst, tokenId);
 }
 
+// GmemTokenData: a tagged store defines and uses RegType::GMEM[t], so stores on a token keep
+// their program order; a tagged load uses it. Nothing else orders a tagged store against memory
+// (it is no region cut, isGmemTokenStore): the producer promises no untagged memory operation and
+// no EXEC write in the region needs it.
+static void processGmemTokens(StinkyInstruction& inst, const GmemTokenData& gt) {
+    const auto has = [](const std::vector<StinkyRegister>& regs, int tokenId) {
+        for (const StinkyRegister& r : regs)
+            if (r.isRegister() && r.reg.type == RegType::GMEM &&
+                r.reg.idx == static_cast<uint32_t>(tokenId))
+                return true;
+        return false;
+    };
+    const bool store = isGlobalMemStore(inst) || isGlobalMemAtomic(inst);
+    for (int tokenId : gt.tokens) {
+        if (!has(inst.getSrcRegs(), tokenId))
+            inst.addSrcReg(StinkyRegister(RegType::GMEM, tokenId, 1));
+        if (store && !has(inst.getDestRegs(), tokenId))
+            inst.addDestReg(StinkyRegister(RegType::GMEM, tokenId, 1));
+    }
+}
+
 void setPseudoRegistersInBlock(BasicBlock& bb, PassContext& passCtx,
                                bool enableMemoryTokenDependencies, const GirSlotTokens& girTokens) {
     const uint32_t wavefrontSize = passCtx.getWavefrontSize();
@@ -522,6 +543,7 @@ void setPseudoRegistersInBlock(BasicBlock& bb, PassContext& passCtx,
         legalizeImplicitSpecialRegisters(inst, wavefrontSize);
 
         if (!enableMemoryTokenDependencies) continue;
+        if (const auto* gt = inst->getModifier<GmemTokenData>()) processGmemTokens(*inst, *gt);
         if (!inst->getModifier<MemTokenData>() && takesLdsToken(*inst)) {
             if (auto slots = girTokens.find(inst); slots != girTokens.end()) {
                 inst->addModifier<MemTokenData>(

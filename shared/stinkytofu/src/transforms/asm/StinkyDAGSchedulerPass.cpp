@@ -1047,6 +1047,16 @@ void validateGirFrameHazardOrder(const GirFrameHazardAnalysis::Result& hazards, 
     }
 }
 
+// This pass's own block filter, on top of the PassContext one every pass shares: a block the
+// producer fixed the order of (KeepOrderData) is left in program order. Other passes still see it.
+bool schedulesBlock(const BasicBlock& bb) {
+    for (auto it = bb.begin(); it != bb.end(); ++it) {
+        const auto* inst = dyn_cast<StinkyInstruction>(it.getNodePtr());
+        if (inst != nullptr && inst->getModifier<KeepOrderData>() != nullptr) return false;
+    }
+    return true;
+}
+
 class StinkyDAGSchedulerPass : public StinkyInstPass {
    public:
     static char ID;
@@ -1144,7 +1154,7 @@ class StinkyDAGSchedulerPass : public StinkyInstPass {
         };
 
         for (auto* bb : rpo) {
-            if (!passCtx.shouldProcessBasicBlock(*bb)) continue;
+            if (!passCtx.shouldProcessBasicBlock(*bb) || !schedulesBlock(*bb)) continue;
 
             auto it = bbToLoop.find(bb);
             if (it != bbToLoop.end()) {

@@ -311,6 +311,8 @@ struct Modifier {
         COMMENT,
         MATRIX_FMT,
         MEM_TOKEN,
+        GMEM_TOKEN,
+        KEEP_ORDER,
         WMMA_POOL_INDEX,
         CALL_TARGETS,
         EXEC_GROUP,
@@ -1125,6 +1127,28 @@ struct MemTokenData : public TypedModifier<MemTokenData> {
 
     MemTokenData(const std::vector<int>& tokens = {})
         : TypedModifier<MemTokenData>(), tokens(tokens) {}
+};
+
+/// Global-memory ordering tokens a producer puts on a store (or load) it wants scheduled freely.
+/// A tagged store is no scheduling region cut: it is ordered only by its registers and by
+/// RegType::GMEM pseudo-registers on the same tokens (StinkyBuildImplicitDependencyPass). The
+/// producer promises that no untagged memory operation in the region touches the same memory.
+/// Separate from MemTokenData, whose numbers name LDS slots.
+struct GmemTokenData : public TypedModifier<GmemTokenData> {
+    static constexpr Modifier::Type Type = Modifier::Type::GMEM_TOKEN;
+
+    std::vector<int> tokens;
+
+    GmemTokenData(const std::vector<int>& tokens = {})
+        : TypedModifier<GmemTokenData>(), tokens(tokens) {}
+};
+
+/// The producer's order is final: the DAG scheduler leaves a basic block holding an instruction
+/// with this modifier in program order. Wait insertion and the hazard passes still run on it.
+struct KeepOrderData : public TypedModifier<KeepOrderData> {
+    static constexpr Modifier::Type Type = Modifier::Type::KEEP_ORDER;
+
+    KeepOrderData() : TypedModifier<KeepOrderData>() {}
 };
 
 /// Stable identity of one physical realization of a finalized GIR action.
