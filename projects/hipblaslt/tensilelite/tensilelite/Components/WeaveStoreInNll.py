@@ -39,9 +39,9 @@ from copy import copy as shallowCopy, deepcopy
 
 from rocisa import countInstruction
 from rocisa.code import Label, Module, RegSet, ValueSet
-from rocisa.container import ContinuousRegister, sgpr, vgpr
+from rocisa.container import ContinuousRegister, RegisterContainer, sgpr, vgpr
 from rocisa.functions import scalarStaticDivideAndRemainder
-from rocisa.instruction import DSLoadInstruction, DSStoreInstruction, Instruction, MFMAInstruction, MUBUFStoreInstruction, \
+from rocisa.instruction import CommonInstruction, DSLoadInstruction, DSStoreInstruction, Instruction, MFMAInstruction, MUBUFStoreInstruction, \
   MXMFMAInstruction, \
   SAndB32, SBranch, SCBranchSCC0, SCBranchSCC1, SCmpEQU32, SCmpEQU64, SCSelectB32, SSubU32, SLoadB32, SLongBranchPositive, SMovB32, SOrB32, \
   SWaitCnt, VMovB32, VMovB64, VMulF32, VReadfirstlaneB32
@@ -68,6 +68,7 @@ _DEV_INTERLEAVE = os.environ.get("WEAVE_DEV_NO_INTERLEAVE") is None
 _DEV_PREP_AFTER = os.environ.get("WEAVE_DEV_PREP_AFTER") is not None
 # Dev override of the number of batches whose data VGPRs stay held (storeDataVgprRing; default from the window).
 _DEV_RING = int(os.environ.get("WEAVE_DEV_RING", "0"))  # DEV-ONLY env override; remove before review
+_DEV_NO_CVT_HOLD = os.environ.get("WEAVE_DEV_NO_CVT_HOLD") is not None  # DEV-ONLY A/B of the T28 cvt move; remove before review
 # s_cbranch reaches +-32K instructions; past this size the skip branch goes long.
 _SHORT_BRANCH_MAX_INSTS = 16384
 
@@ -676,6 +677,36 @@ def _storeUnits(storeModule, numElements):
   return units, items[prev:]
 
 
+def _storesEndBare(units, pending) -> bool:
+  """Whether the stores of the pending window end with a buffer_store that no SrdD step follows."""
+  last = pending[-1]
+  return isinstance(units[last][2][-1], MUBUFStoreInstruction) and not (last + 1 < len(units) and units[last + 1][1])
+
+
+def _vgprSpan(reg):
+  """(lo, hi) of a numbered VGPR operand, "named" for a symbolic one, None for anything else."""
+  if not isinstance(reg, RegisterContainer) or reg.regType != "v":
+    return None
+  return "named" if reg.regName is not None else (reg.regIdx, reg.regIdx + max(reg.regNum, 1) - 1)
+
+
+def _canFollowStores(held, units, pending) -> bool:
+  """Whether a VALU can move behind the pending stores: it writes no VGPR they read (symbolic = assumed to)."""
+  if len(held) != 1 or isinstance(held[0], _WMMA) or not isinstance(held[0], CommonInstruction) \
+     or not type(held[0]).__name__.startswith("V"):
+    return False
+  dst = _vgprSpan(getattr(held[0], "dst", None))
+  if dst is None or dst == "named":
+    return False
+  for idx in pending:
+    for st in units[idx][2]:
+      for src in st.getParams():
+        span = _vgprSpan(src)
+        if span == "named" or (span is not None and not (dst[1] < span[0] or span[1] < dst[0])):
+          return False
+  return True
+
+
 def _weaveWindow(numUnits, numWmmas):
   """Store units per WMMA: more stores than WMMAs (StoreVectorWidth < 8 on 16x16 WMMAs) puts several behind
   one WMMA."""
@@ -700,11 +731,6 @@ def _weave(kernel, copy, units, ready, tail, tag, window):
   # previous store (SA_SDST: not right in front of the next one).
   pending = []
 
-  def emitCompute(idx):
-    compute, step, _ = units[idx]
-    for it in compute + (step if idx == 0 else []):
-      module.add(it)
-
   def flushStores():
     if not pending:
       return
@@ -716,9 +742,18 @@ def _weave(kernel, copy, units, ready, tail, tag, window):
     pending.clear()
 
   def emitWindow(idxs):
+    compute = []
     for idx in idxs:
-      emitCompute(idx)
+      compute += units[idx][0] + (units[idx][1] if idx == 0 else [])
+    # A buffer_store followed by a VGPR-MSB switch (the next WMMA) costs an s_wait_xcnt 0 (~60 clk); with no SrdD
+    # step behind the last store, the window's last VALU (its cvt, same VGPR banks) goes there instead.
+    held = compute[-1:] if pending and not _DEV_NO_CVT_HOLD and _storesEndBare(units, pending) \
+      and _canFollowStores(compute[-1:], units, pending) else []
+    for it in compute[:len(compute) - len(held)]:
+      module.add(it)
     flushStores()
+    for it in held:
+      module.add(it)
     pending.extend(idxs)
 
   nextUnit, prev = 0, 0
