@@ -94,6 +94,9 @@ def weaveOffReason(state):
   # copied sub-iterations, and the copy issues them in one burst there.
   if state["HalfPLR"] and state["ProblemType"]["TLUA"] and state["ProblemType"]["TLUB"]:
     return "HalfPLR with A and B not unroll-major (NT): most of the last sub-iteration's ds_loads would follow the copy"
+  # Not validated: these kernels give wrong results on the GPU without the weave store too.
+  if state.get("AdaptiveGemmNTAB", 0) or state["ProblemType"].get("GroupedGemm", False):
+    return "AdaptiveGemmNTAB / GroupedGemm: not validated"
   return None
 
 
@@ -143,8 +146,6 @@ def weaveRejectReason(state):
       return "HalfPLR 3 is not implemented yet"
     if isPersistent(state):
       return "HalfPLR with a persistent kernel is not implemented yet"
-    if state.get("AdaptiveGemmNTAB", 0):
-      return "HalfPLR with AdaptiveGemmNTAB (three loop bodies) is not supported"
     if state.get("_StinkyTofuOptLevel") != 3:
       return "HalfPLR needs ScheduleIterAlg 4: StinkyTofu copies the loop's sub-iterations 0..L-2 into the weave block"
   if state["TDMStoreInst"] and isPersistent(state):
