@@ -86,6 +86,9 @@ def weaveOffReason(state):
   if weaveStoresPerWmma(state) > _MAX_STORES_PER_WMMA:
     return "%u stores per WMMA (StoreVectorWidth %u); weave measured up to %u" \
       % (weaveStoresPerWmma(state), state["StoreVectorWidth"], _MAX_STORES_PER_WMMA)
+  # The barrier planner cannot place the TDM store's staging barrier inside the B-rotate even / odd split.
+  if state["HalfPLR"] and state["TDMStoreInst"] and state.get("LDSSegmentBRotate", 0):
+    return "HalfPLR with TDMStoreInst and LDSSegmentBRotate: the TDM store barrier would sit in the even / odd wave split"
   return None
 
 
