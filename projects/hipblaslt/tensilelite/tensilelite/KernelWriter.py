@@ -59,7 +59,7 @@ from .Components.StreamK import StreamKKernelState
 from .Components.CustomSchedule import customMainLoopSchedule
 from .Components.ClusterLoad import ClusterLoadTDM
 from .Components.WeaveStoreInNll import weaveInThisNll, weaveSplit, weaveEpilogueLoad, weaveHalfPlr, weaveHplrInit, \
-  weaveHplrCapture, weaveHplrBlock
+  weaveHplrCapture, weaveHplrBlock, WEAVE_SHARED_LABEL
 from .Components.Subtile.Kernel import *
 from .Components.Subtile.SubtileLdsLayout import applyLdsLayout
 from .Components.DecouplePGR import decouplePGRBlocks, decoupledSingleBuffered, dcpLdsSide, dcpLateFillIncrements
@@ -568,7 +568,8 @@ class StateValues:
   weaveIterSgpr: object                  = None    # WeaveStoreInNll + HalfPLR: SGPR the loop copies compare LoopCounterL with
   weaveHplrMac: object                   = None    # WeaveStoreInNll + HalfPLR: loop copy 0's last-sub-iteration MAC code
   weaveHplrCopySgpr: object              = None    # WeaveStoreInNll + HalfPLR: SGPR = loop copy of the last k step
-  weaveHplrSubIters: object              = None    # WeaveStoreInNll + HalfPLR: {u: loop copy 0's sub-iteration u}
+  weaveHplrPrefixWmmas: int              = 0       # WeaveStoreInNll + HalfPLR: WMMAs of loop copy 0's sub-iterations 0..L-2
+                                                   # (StinkyTofu copies them into the weave block: WeavePrefixWmmas)
   subtileFusedStoreNoActivation: bool    = False   # fused arm emits only the no-activation store body
   subtileM32ValidBlocksSgpr: Optional[int] = None  # SubtileMGuard SGPR
   subtileN16ValidBlocksSgpr: Optional[int] = None  # SubtileNGuard SGPR
@@ -7919,6 +7920,14 @@ class KernelWriter(PersistentKernelState, StreamKKernelState, metaclass=abc.ABCM
           cloneList.append(rocisa.CloneSpec(name="InitCIterWmma",
                                             startLabel="label_LoopBeginL" + self.RAP_ITERN_SUFFIX))
       stinky_module_options["CloneList"] = cloneList
+      if self.states.weaveHplrPrefixWmmas:
+        # WeaveStoreInNll + HalfPLR: StinkyTofu copies loop copy 0's sub-iterations 0..L-2, as scheduled, to the
+        # start of the weave block (WeavePrefixClonePass).
+        stinky_module_options["WeavePrefixWmmas"] = self.states.weaveHplrPrefixWmmas
+        loopChar = self.states.indexChars[kernel["ProblemType"]["IndicesSummation"][self.states.unrollIdx]]
+        stinky_module_options["WeavePrefixStartLabel"] = \
+          Label(self.rapLabel("LoopBegin%s" % loopChar), "").getLabelName()
+        stinky_module_options["WeavePrefixInsertLabel"] = Label(WEAVE_SHARED_LABEL, "").getLabelName()
       # Prefetch lead before its tensor_load, in WMMA windows. With HalfPLR the loop body holds
       # three TDM stages: measured best ~25 when A is sub-byte and ~30 otherwise on gfx1250
       # MAF (it was 40 while the hazard model delayed each prefetch by about 5 windows).
