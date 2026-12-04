@@ -15,6 +15,17 @@ weave_ok is decided at run time per workgroup: GSU == 1, beta == 0, the tile is 
 and K needs no tail loop. Every other tile keeps today's path. The weave path replaces OptNLL, so the
 solution turns OptNoLoadLoop off when the key is on.
 
+HalfPLR (1 or 2) has no NLL: the main loop's last k step plays its part. A workgroup that weaves leaves the loop one
+k step early, at the loop's own entry / exit tests, so the loop code and its schedule do not change; the weave block
+after the loop runs that k step (weaveHplrBlock):
+
+  before the loop        weaveExit = weave_ok ? 1 : 0;  lastCopy = (k steps - 1) % 3        (two SGPRs)
+  loop exits             LoopCounterL <= weaveExit   (== 0 before: the same test for every other workgroup; the entry
+                         test keeps 0, so a single k step runs in the loop and takes the ordinary path)
+  after the loop         LoopCounterL == 0 -> ordinary path; else stub lastCopy: move the halved side's groups of
+                         sub-iteration 0 to copy 0's places -> copy 0's sub-iterations 0 .. L-2 (MACs and local
+                         reads) -> its last sub-iteration with the D store woven in
+
 The key is resolved by assignWeaveStoreInNll: it is turned off where the kernel has no NLL or the store
 does not fit (weaveOffReason), and a solution asking for it in a configuration v1 does not implement is
 rejected (weaveRejectReason).
@@ -29,9 +40,10 @@ from rocisa import countInstruction
 from rocisa.code import Label, Module, RegSet, ValueSet
 from rocisa.container import ContinuousRegister, sgpr, vgpr
 from rocisa.functions import scalarStaticDivideAndRemainder
-from rocisa.instruction import DSStoreInstruction, Instruction, MFMAInstruction, MUBUFStoreInstruction, SAndB32, SBranch, SCBranchSCC0, \
-  SCBranchSCC1, SCmpEQU32, SCmpEQU64, SLoadB32, SLongBranchPositive, SMovB32, SOrB32, SWaitCnt, VMovB32, VMulF32, \
-  VReadfirstlaneB32
+from rocisa.instruction import DSLoadInstruction, DSStoreInstruction, Instruction, MFMAInstruction, MUBUFStoreInstruction, \
+  MXMFMAInstruction, \
+  SAndB32, SBranch, SCBranchSCC0, SCBranchSCC1, SCmpEQU32, SCmpEQU64, SCSelectB32, SSubU32, SLoadB32, SLongBranchPositive, SMovB32, SOrB32, \
+  SWaitCnt, VMovB32, VMovB64, VMulF32, VReadfirstlaneB32
 
 from ..Activation import ActivationType
 from ..Common.Constants import WEAVE_STORE_IN_NLL
@@ -41,6 +53,8 @@ from ..ExecutionPolicy import hasStaticAssignment, isPersistent, isStreamK
 from ..KernelWriterModules import accToArchMapper
 
 WEAVE_KEY = WEAVE_STORE_IN_NLL
+# A WMMA: plain, or MX (scaled, its own instruction class).
+_WMMA = (MFMAInstruction, MXMFMAInstruction)
 
 # endSummation label of the weave path; endSummation keeps the UNDEFs for the post-loop copy.
 WEAVE_SUMMATION_END_LABEL = "Summation_End_WeaveNLL"
@@ -62,8 +76,9 @@ def weaveOffReason(state):
     return "needs MatrixInstruction"
   if state["UseSubtileImpl"]:
     return "the subtile path has its own NLL store"
-  if state["PrefetchGlobalRead"] < 1 or state["SuppressNoLoadLoop"]:
-    return "no NLL (PrefetchGlobalRead 0, SuppressNoLoadLoop, HalfPLR or ReuseAcrossPersistent)"
+  if state["PrefetchGlobalRead"] < 1 or (state["SuppressNoLoadLoop"] and not state["HalfPLR"]) \
+      or state["ReuseAcrossPersistent"]:
+    return "no NLL (PrefetchGlobalRead 0, SuppressNoLoadLoop without HalfPLR, or ReuseAcrossPersistent)"
   if weaveStoresPerWmma(state) > _MAX_STORES_PER_WMMA:
     return "%u stores per WMMA (StoreVectorWidth %u); weave measured up to %u" \
       % (weaveStoresPerWmma(state), state["StoreVectorWidth"], _MAX_STORES_PER_WMMA)
@@ -109,6 +124,15 @@ def weaveRejectReason(state):
   if pt.get("OutputAmaxD", False) or pt["UseE"] or pt["Gradient"] or pt.get("UseGateResidual", False) \
       or pt.get("OutputPeerD", False):
     return "AmaxD / E / Gradient / gate residual / peer D are not implemented yet"
+  if state.get("LDSTrStoreShuffle", 0):
+    return "LDSTrStoreShuffle (accumulators shuffled before the store) is not supported"
+  if state["HalfPLR"]:
+    if state["HalfPLR"] == 3:
+      return "HalfPLR 3 is not implemented yet"
+    if isPersistent(state):
+      return "HalfPLR with a persistent kernel is not implemented yet"
+    if state.get("AdaptiveGemmNTAB", 0):
+      return "HalfPLR with AdaptiveGemmNTAB (three loop bodies) is not supported"
   if state["TDMStoreInst"] and isPersistent(state):
     return "TDMStoreInst with a persistent kernel is not implemented yet"
   if state["StoreRemapVectorWidth"]:
@@ -204,6 +228,7 @@ def weaveSharedStoreSgprs(writer, kernel) -> bool:
   them, and be shared by weave_ok and both paths. Needs every main-loop SGPR dead from the NLL start on: no
   tail loop, other summation loop or next persistent tile after this NLL."""
   return bool(writer.states.numStoreSgprToLoad) and kernel["NoTailLoop"] and not writer.states.tailloopInNll \
+    and not kernel["HalfPLR"] \
     and not isPersistent(kernel) and writer.states.otherSummationLoops == 0 \
     and writer.states.actualSummationLoops == 1 and not writer.states.rapDeferSgprUndef \
     and not writer._plsinFusedFlagEligible(kernel)
@@ -294,7 +319,7 @@ def _weaveEpilogueOk(writer, kernel, skipLabel, isLongBranch):
   base, regs = writer.states.weaveEpilogueRegs
   words = [(name, reg + d, d) for name, reg, n in regs for d in range(n)]
   acc = words[-1][1]
-  module.add(SWaitCnt(kmcnt=0, comment="%s: epilogue kernargs (issued at the NLL start)" % WEAVE_KEY))
+  module.add(SWaitCnt(kmcnt=0, comment="%s: epilogue kernargs (issued by weaveEpilogueLoad)" % WEAVE_KEY))
   for name, reg, d in words[:-1]:
     module.add(SOrB32(dst=sgpr(acc), src0=sgpr(reg), src1=sgpr(acc), comment="|= %s[%u]" % (name, d)))
   module.add(SCmpEQU32(src0=sgpr(acc), src1=0, comment="bias / ScaleAlphaVec null, activation none ?"))
@@ -413,17 +438,21 @@ def _weaveOkCheck(writer, kernel, skipLabel, isLongBranch):
   return module
 
 
-_VALU_BLOCK_RE = re.compile(r"Valu([AB])_X(\d+)_I(\d+)")
+_VALU_BLOCK_RE = re.compile(r"Valu([AB])_(X\d+_I\d+|G\d+)\b")
 
 
 def _valuBlocks(writer, kernel, tc):
-  """{(buffer, innerUnroll): (firstVgpr, numVgpr)} of ValuA or ValuB, or None when the blocks are not laid
-  out back to back (the layouts macroAndSet resets or grows)."""
+  """{block name: (firstVgpr, numVgpr)} of ValuA or ValuB ("X<buffer>_I<innerUnroll>", or the three half-block
+  groups "G<n>" of a HalfPLR side), or None when the blocks are not laid out back to back (the layouts
+  macroAndSet resets or grows)."""
   st = writer.states.a if tc == "A" else writer.states.b
   if st.numVgprValu == 0:
     return {}
-  if kernel["DirectToVgpr%s" % tc] or kernel["ReuseAcrossPersistent"] or kernel.get("HalfPLR%s" % tc):
+  if kernel["DirectToVgpr%s" % tc] or kernel["ReuseAcrossPersistent"]:
     return None
+  if kernel.get("HalfPLR%s" % tc):
+    half = st.numVgprValuPerBlock // 2
+    return {"G%u" % g: (st.startVgprValu + g * half, half) for g in range(3)}
   bpe = kernel["ProblemType"]["DataType%s" % tc].numBytes()
   if getattr(writer.states, "lrvwTile%s" % tc) > 1 and bpe < 4 and not kernel["UnrollMajorLDS%s" % tc]:
     return None
@@ -431,7 +460,7 @@ def _valuBlocks(writer, kernel, tc):
   blocks, ri = {}, 0
   for bi in range(writer.states.numVgprBuffer):
     for iui in range(kernel["InnerUnroll"]):
-      blocks[(bi, iui)] = (st.startVgprValu + ri, blk)
+      blocks["X%u_I%u" % (bi, iui)] = (st.startVgprValu + ri, blk)
       ri += blk
   return blocks
 
@@ -441,13 +470,13 @@ def _deadVgprRanges(writer, kernel, lastSubIter):
 
   None when the layout is not known; the store then has to wait for the last WMMA."""
   text = str(lastSubIter)
-  live = {(m.group(1), int(m.group(2)), int(m.group(3))) for m in _VALU_BLOCK_RE.finditer(text)}
+  live = {(m.group(1), m.group(2)) for m in _VALU_BLOCK_RE.finditer(text)}
   ranges = []
   for tc in ("A", "B"):
     blocks = _valuBlocks(writer, kernel, tc)
     if blocks is None:
       return None
-    ranges += [rng for (bi, iui), rng in sorted(blocks.items()) if (tc, bi, iui) not in live]
+    ranges += [rng for name, rng in sorted(blocks.items()) if (tc, name) not in live]
   return ranges
 
 
@@ -481,12 +510,91 @@ def _wmmaAccTilePos(kernel, items):
   accsPerTile = _accTileLayout(kernel)[0]
   pos, n = {}, 0
   for it in items:
-    if isinstance(it, MFMAInstruction):
+    if isinstance(it, _WMMA):
       acc = it.acc.regName
       assert acc is not None and acc.name == "ValuC", "%s: WMMA accumulator %s" % (WEAVE_KEY, str(it.acc))
       pos[acc.getTotalOffsets() // accsPerTile] = n
       n += 1
   return pos
+
+
+def _placeUnits(ready, numWmmas, window):
+  """(stores left after the last WMMA, sum of the WMMA index each store follows) when _weave places store units
+  with these readiness values: behind WMMA n go up to `window` units whose last WMMA is before n."""
+  r = sorted(ready)
+  nxt, cost = 0, 0
+  for n in range(numWmmas - 1):
+    take = 0
+    while take < window and nxt < len(r) and r[nxt] < n:
+      cost += n
+      nxt += 1
+      take += 1
+  return len(r) - nxt, cost + (len(r) - nxt) * numWmmas
+
+
+def _wmmaStoreOrder(kernel, copy, numElements, gwvw, window, oddWave=False):
+  """The weave copy of the last sub-iteration with its WMMAs in the order that lets the stores go earliest.
+
+  Each store element reads a set of accumulator tiles (acc <-> arch map), so for any WMMA order its readiness is
+  the position of the last WMMA writing one of them. Three tile orders are scored by placing the stores as _weave
+  does (fewest stores left after the last WMMA, then the earliest placement): the loop's own order; tiles by the
+  first element that reads them; and greedily the tile that completes the most elements (ties: the first-element
+  key). Nothing is assumed about SourceSwap, vector widths or A / B outer: the loop's order can make every element
+  wait for the last WMMA pass (e.g. A outer when each store reads one value of every A tile).
+
+  Only the run from the first WMMA to the last moves, and only when nothing else sits in it (the waits for the
+  sub-iteration's operands come in front of it). WMMAs of one tile keep their order."""
+  items = copy.flatitems()
+  idx = [n for n, it in enumerate(items) if isinstance(it, _WMMA)]
+  if not idx or any(isinstance(it, Instruction) and not isinstance(it, _WMMA) for it in items[idx[0]:idx[-1] + 1]):
+    return copy
+  acc2arch, arch2acc = accToArchMapper(kernel)
+  accsPerTile = _accTileLayout(kernel)[0]
+  accOf = (lambda a: _bRotateAcc(kernel, a)) if oddWave else (lambda a: a)
+  wmmas = [it for it in items[idx[0]:idx[-1] + 1] if isinstance(it, _WMMA)]
+  tileOf = [it.acc.regName.getTotalOffsets() // accsPerTile for it in wmmas]
+  tiles = list(dict.fromkeys(tileOf))  # the loop's order (first appearance)
+  need = [{accOf(arch2acc[k * gwvw + vi]) // accsPerTile for vi in range(gwvw)} & set(tiles)
+          for k in range(numElements)]
+  first = {}
+  for k, ts in enumerate(need):
+    for t in ts:
+      first[t] = min(first.get(t, k), k)
+  firstKey = lambda t: (first.get(t, numElements), tiles.index(t))
+
+  def greedy():
+    done, order, left = set(), [], list(tiles)
+    while left:
+      t = max(left, key=lambda t: (sum(1 for ts in need if t in ts and ts <= done | {t} and not ts <= done),
+                                   [-x for x in firstKey(t)]))
+      order.append(t)
+      left.remove(t)
+      done.add(t)
+    return order
+
+  def score(order):
+    pos = {}
+    for n, t in enumerate(order):
+      pos[t] = n
+    # The last WMMA of a tile, in WMMA positions (a tile can take several WMMAs).
+    count = {t: tileOf.count(t) for t in tiles}
+    end, wpos = {}, 0
+    for t in order:
+      wpos += count[t]
+      end[t] = wpos - 1
+    return _placeUnits([max((end[t] for t in ts), default=-1) for ts in need], len(wmmas), window)
+
+  candidates = [tiles, sorted(tiles, key=firstKey), greedy()]
+  best = min(range(len(candidates)), key=lambda c: (score(candidates[c]), c))
+  rank = {t: n for n, t in enumerate(candidates[best])}
+  module = Module(copy.name)
+  for it in items[:idx[0]]:
+    module.add(it)
+  for n in sorted(range(len(wmmas)), key=lambda n: (rank[tileOf[n]], n)):
+    module.add(wmmas[n])
+  for it in items[idx[-1] + 1:]:
+    module.add(it)
+  return module
 
 
 def _storeReadyOrder(writer, kernel, elements, gwvw, wmmaPos, oddWave=False):
@@ -574,7 +682,7 @@ def _weave(kernel, copy, units, ready, tail, tag, window):
   With copy None (unknown buffer layout) every unit follows the last WMMA."""
   module = Module("WeaveNLL woven sub-iteration")
   items = copy.flatitems() if copy is not None else []
-  wmmaIdx = [i for i, it in enumerate(items) if isinstance(it, MFMAInstruction)]
+  wmmaIdx = [i for i, it in enumerate(items) if isinstance(it, _WMMA)]
   assert len(ready) == len(units)
 
   # A window is the VALU of all its units, then the stores of the previous window back to back: one switch
@@ -596,9 +704,16 @@ def _weave(kernel, copy, units, ready, tail, tag, window):
         module.add(it)
       for it in (units[idx + 1][1] if idx + 1 < len(units) else []):
         module.add(it)
-    # A label closes the scheduler's region here, so the SALU step stays right behind the store. With a
-    # WMMA there instead, its s_set_vgpr_msb right after the store costs an s_wait_xcnt (~60 clk a store).
-    module.add(Label("WeaveNLL_%s_S%u" % (tag, pending[-1]), ""))
+    # Close the scheduler's region here, so the SALU step stays right behind the store; with a WMMA there
+    # instead, its s_set_vgpr_msb right after the store costs an s_wait_xcnt (~60 clk a store).
+    # HalfPLR (block after the loop): a wait, which waits for nothing (no SMEM in flight). A label there makes a
+    # basic block per window, and the instruction prefetch pass puts an s_prefetch_inst_pc_rel in each (one per
+    # window on the B-rotate odd path, ~85 clk each). NLL: a label; the wait makes stinkytofu order the window
+    # differently there (maf84vb2 / medium 0.5..4% slower).
+    if kernel["HalfPLR"]:
+      module.add(SWaitCnt(kmcnt=0, comment="%s: scheduling region cut after the window's stores" % WEAVE_KEY))
+    else:
+      module.add(Label("WeaveNLL_%s_S%u" % (tag, pending[-1]), ""))
     pending.clear()
 
   def emitWindow(idxs):
@@ -717,8 +832,13 @@ def _weavePath(writer, kernel, tPA, tPB, lastSubIter, oddWave=False):
 
       (fullVws, elements, fullVws_1, elements_1) = writer.notLocalFullTileElements(kernel)
       gwvw = fullVws_1[0]
+      # WMMAs in the order the store needs their tiles, then the stores in the order the WMMAs finish them.
+      numWmmas = sum(1 for it in lastSubIter.flatitems() if isinstance(it, _WMMA))
+      window = _weaveWindow(len(elements_1[0]), numWmmas)
+      if copy is not None:
+        copy = _wmmaStoreOrder(kernel, copy, len(elements_1[0]), gwvw, window, oddWave)
       ordered, ready = _storeReadyOrder(writer, kernel, elements_1[0], gwvw,
-                                        _wmmaAccTilePos(kernel, lastSubIter.flatitems()), oddWave)
+                                        _wmmaAccTilePos(kernel, (copy or lastSubIter).flatitems()), oddWave)
       # One element per batch, so every store is its own unit (two for 16-bit inputs, which pack pairs).
       srcType = kernel["ProblemType"]["DataType"]
       kernel["NumElementsPerBatchStore"] = int(os.environ.get("WEAVE_DEV_NEPBS", "0")) or \
@@ -726,7 +846,6 @@ def _weavePath(writer, kernel, tPA, tPB, lastSubIter, oddWave=False):
       # Every store is woven on its own, so no CompactLoopStore loop here (the ordinary path keeps it).
       kernel["CompactLoopStore"] = False
       # Three windows of data VGPRs: one being computed, one waiting to store, one in flight (_weave).
-      window = _weaveWindow(len(ordered), sum(1 for it in lastSubIter.flatitems() if isinstance(it, MFMAInstruction)))
       writer.states.storeDataVgprRing = _DEV_RING or max(4, 3 * -(-window // kernel["NumElementsPerBatchStore"]))
       writer.states.weaveFullTileStore = True
       storeModule, _ = writer.globalWriteElements(kernel, tPA, tPB, [fullVws[0]], [gwvw], [elements[0]],
@@ -779,13 +898,8 @@ def _restoreSymbols(writer, body):
   return module
 
 
-def weaveSplit(writer, kernel, tPA, tPB, lastSubIter):
-  """weave_ok check, the weave path, and the label the ordinary path resumes at.
-
-  Emitted in front of the ordinary NLL's last sub-iteration; lastSubIter is that sub-iteration's code,
-  which the weave path copies."""
-  module = Module("WeaveNLL split")
-  skipLabel = Label(WEAVE_SKIP_LABEL, "")
+def _weaveBody(writer, kernel, tPA, tPB, lastSubIter):
+  """The weave path, or with B-rotate one per SIMD pair."""
   body = Module("WeaveNLL paths")
   if kernel.get("LDSSegmentBRotate"):
     # B-rotate: SIMD pair 1 keeps its accumulators rotated and stores them in another order, so each pair
@@ -798,9 +912,247 @@ def weaveSplit(writer, kernel, tPA, tPB, lastSubIter):
     body.add(_weavePath(writer, kernel, tPA, tPB, lastSubIter, oddWave=True))
   else:
     body.add(_weavePath(writer, kernel, tPA, tPB, lastSubIter))
+  return body
+
+
+def weaveSplit(writer, kernel, tPA, tPB, lastSubIter):
+  """weave_ok check, the weave path, and the label the ordinary path resumes at.
+
+  Emitted in front of the ordinary NLL's last sub-iteration; lastSubIter is that sub-iteration's code,
+  which the weave path copies."""
+  module = Module("WeaveNLL split")
+  skipLabel = Label(WEAVE_SKIP_LABEL, "")
+  body = _weaveBody(writer, kernel, tPA, tPB, lastSubIter)
   isLongBranch = countInstruction(body) > _SHORT_BRANCH_MAX_INSTS
   module.add(_weaveOkCheck(writer, kernel, skipLabel, isLongBranch))
   module.add(body)
+  module.add(_restoreSymbols(writer, body))
+  module.add(skipLabel)
+  return module
+
+
+# HalfPLR: no NLL. The weave path leaves the main loop in front of the last sub-iteration of its last k step.
+
+
+def weaveHalfPlr(kernel) -> bool:
+  return bool(kernel.get(WEAVE_KEY, False)) and bool(kernel["HalfPLR"])
+
+
+@contextmanager
+def _keepLentSgprVars(writer):
+  """The prologue lends some defined SGPR variables (e.g. SrdD before the shadow init) to the pool and takes them
+  back later. Registers checked out here live past that point, so they must not take those slots."""
+  lent = [n for n in sorted(writer.states.freeSgprVarPool) if n in writer.sgprs]
+  for n in lent:
+    writer.sgprPool.removeFromCheckOut(writer.sgprs[n])
+  try:
+    yield
+  finally:
+    for n in lent:
+      writer.sgprPool.addFromCheckOut(writer.sgprs[n])
+
+
+def weaveHplrEpilogueLoad(writer, kernel):
+  """Early in the prologue (once the kernarg SGPRs are defined): issue the run-time epilogue kernarg loads that
+  weaveHplrInit checks in front of the main loop, so the prologue hides their latency."""
+  if not weaveHalfPlr(kernel):
+    return Module("WeaveNLL HalfPLR epilogue kernargs (none)")
+  with _keepLentSgprVars(writer):
+    return weaveEpilogueLoad(writer, kernel)
+
+
+def _weaveOkValue(writer, kernel, sIter, okValue, failValue):
+  """weave_ok as a value, without branches (HalfPLR): sIter = okValue when every term holds, else failValue. Each
+  term sets SCC and an s_cselect folds it in; the terms are the ones _weaveOkCheck branches on."""
+  assert not isPersistent(kernel), "%s: HalfPLR weave_ok is non-persistent only" % WEAVE_KEY
+  module = Module("weave_ok value")
+  module.addComment1("%s: weave_ok = no run-time epilogue, GSU == 1, beta == 0, no M / N edge, no K tail" % WEAVE_KEY)
+  module.add(SMovB32(dst=sgpr(sIter), src=okValue, comment="%s: weave unless a term fails" % WEAVE_KEY))
+  okIf = lambda c: SCSelectB32(dst=sgpr(sIter), src0=sgpr(sIter), src1=failValue, comment="fail unless " + c)
+  failIf = lambda c: SCSelectB32(dst=sgpr(sIter), src0=failValue, src1=sgpr(sIter), comment="fail if " + c)
+  if writer.states.weaveEpilogueRegs:
+    base, regs = writer.states.weaveEpilogueRegs
+    words = [(name, reg + d, d) for name, reg, n in regs for d in range(n)]
+    acc = words[-1][1]
+    module.add(SWaitCnt(kmcnt=0, comment="%s: epilogue kernargs (issued by weaveEpilogueLoad)" % WEAVE_KEY))
+    for name, reg, d in words[:-1]:
+      module.add(SOrB32(dst=sgpr(acc), src0=sgpr(reg), src1=sgpr(acc), comment="|= %s[%u]" % (name, d)))
+    module.add(SCmpEQU32(src0=sgpr(acc), src1=0, comment="bias / ScaleAlphaVec null, activation none ?"))
+    module.add(okIf("no run-time epilogue"))
+  _releaseEpilogueRegs(writer)
+  unused = Label("WeaveNLL_unused", "")  # the checks below emit their compare only (placeHolder)
+  with writer.allocTmpSgpr(4, tag="weaveOkValue") as tmpSgprInfo:
+    tmpSgpr = tmpSgprInfo.idx
+    if kernel["GlobalSplitU"] != 0:
+      module.add(SAndB32(dst=sgpr(tmpSgpr), src0=sgpr("GSU"), src1=writer.gsuMaskHex(kernel), comment="Restore GSU"))
+      module.add(SCmpEQU32(src0=sgpr(tmpSgpr), src1=1, comment="GSU == 1 ?"))
+      module.add(okIf("GSU == 1"))
+    if kernel["ProblemType"]["UseBeta"]:
+      module.add(writer.checkIsBetaZero(kernel, tmpSgprInfo, unused, placeHolder="weave_ok beta"))
+      module.add(okIf("beta == 0"))
+    if writer.do["EdgeWrite"]:
+      module.add(writer.checkIsEdge(kernel, tmpSgprInfo, unused, kernel["MacroTile0"], placeHolder="weave_ok edge M"))
+      module.add(failIf("M edge"))
+      module.add(writer.checkIsEdge(kernel, tmpSgprInfo, unused, kernel["MacroTile1"], isSize1=True,
+                                    placeHolder="weave_ok edge N"))
+      module.add(failIf("N edge"))
+    if not kernel["NoTailLoop"]:
+      loopChar = writer.states.indexChars[kernel["ProblemType"]["IndicesSummation"][writer.states.unrollIdx]]
+      module.add(scalarStaticDivideAndRemainder(tmpSgpr, tmpSgpr+1, "SizesSum+%u" % writer.states.unrollIdx,
+                                                kernel["DepthU"], ContinuousRegister(tmpSgpr+2, 2), 2))
+      module.add(SCmpEQU32(src0=sgpr(tmpSgpr+1), src1=0, comment="numIter%s == 0" % loopChar))
+      module.add(okIf("no K tail (the tail loop runs after the last k step)"))
+  return module
+
+
+def weaveHplrInit(writer, kernel):
+  """In front of the main loop, without branches:
+    weaveExit = 1 when this workgroup weaves (weave_ok), else 0. The loop's exit tests compare LoopCounterL <=
+      weaveExit in place of == 0 (KernelWriterAssembly._weaveLoopEnd), so a weaving workgroup leaves the loop one k
+      step early, at a test the loop already has: the loop code and its schedule do not change.
+    lastCopy = (k steps - 1) % 3: the loop copy that would have run the last k step (its register layout).
+  Both stay checked out until weaveHplrBlock. The epilogue kernargs were loaded by weaveHplrEpilogueLoad."""
+  copies = writer.states.unrollLoopCopies if writer.states.unrollLoopCopies else 3
+  with _keepLentSgprVars(writer):
+    sExit = writer.sgprPool.checkOut(1, "weaveExit", preventOverflow=False)
+    sCopy = writer.sgprPool.checkOut(1, "weaveLastCopy", preventOverflow=False)
+  writer.states.weaveIterSgpr = sExit
+  writer.states.weaveHplrCopySgpr = sCopy
+  writer.states.weaveHplrSubIters = {}
+  writer.states.weaveHplrMac = None
+  module = Module("WeaveNLL HalfPLR loop exit")
+  module.add(_weaveOkValue(writer, kernel, sExit, 1, 0))
+  with writer.allocTmpSgpr(4, tag="weaveLastCopy") as tmpSgprInfo:
+    t = tmpSgprInfo.idx
+    module.add(SSubU32(dst=sgpr(t), src0=sgpr("LoopCounterL"), src1=1, comment="k steps - 1"))
+    module.add(scalarStaticDivideAndRemainder(t + 1, sCopy, t, copies, ContinuousRegister(t + 2, 2), 2))
+    module.addComment0("%s: s%u = loop copy of the last k step" % (WEAVE_KEY, sCopy))
+  return module
+
+
+def _stubLabel(lc):
+  return Label("WeaveNLL_Stub%u" % lc, "")
+
+
+def weaveHplrCapture(writer, kernel, u, subIterCode, macIterCode):
+  """Loop copy 0: keep a copy of every sub-iteration for the weave block (the last one also as MAC code only)."""
+  writer.states.weaveHplrSubIters[u] = deepcopy(subIterCode)
+  if u == kernel["LoopIters"] - 1:
+    mac = Module("WeaveNLL HalfPLR last sub-iteration")
+    for it in deepcopy(macIterCode).flatitems():
+      if isinstance(it, (SWaitCnt, DSLoadInstruction, DSStoreInstruction)):
+        continue
+      mac.add(it)
+    writer.states.weaveHplrMac = mac
+
+
+def _hplrMoves(writer, kernel, lc, u):
+  """Move the halved side's two groups from where loop copy lc's sub-iteration u reads them to where copy 0's reads
+  them. Each move goes to a group no pending move still reads (the third group is free), so no temporary."""
+  src = writer.getHalfPLRGroups(kernel, lc, u)
+  dst = writer.getHalfPLRGroups(kernel, 0, u)
+  pending = [(s, d) for s, d in zip(src, dst) if s != d]
+  order = []
+  while pending:
+    move = next(m for m in pending if all(m[1] != o[0] for o in pending if o is not m))
+    order.append(move)
+    pending.remove(move)
+  module = Module("WeaveNLL HalfPLR stub %u moves" % lc)
+  for tc in ("A", "B"):
+    if not kernel["HalfPLR%s" % tc]:
+      continue
+    st = writer.states.a if tc == "A" else writer.states.b
+    half = st.numVgprValuPerBlock // 2
+    wide = writer.states.asmCaps.get("v_mov_b64", False) and half % 2 == 0 and st.startVgprValu % 2 == 0
+    for s, d in order:
+      for i in range(0, half, 2 if wide else 1):
+        comment = "G%u -> G%u" % (s, d) if i == 0 else ""
+        if wide:
+          module.add(VMovB64(dst=vgpr("Valu%s_G%u+%u" % (tc, d, i), 2), src=vgpr("Valu%s_G%u+%u" % (tc, s, i), 2),
+                             comment=comment))
+        else:
+          module.add(VMovB32(dst=vgpr("Valu%s_G%u+%u" % (tc, d, i)), src=vgpr("Valu%s_G%u+%u" % (tc, s, i)),
+                             comment=comment))
+  return module
+
+
+# Instructions of loop copy 0's sub-iterations 0 .. LoopIters-2 the weave block runs again: the MACs, the local
+# reads of the next sub-iteration and the waits for them. Everything else in those sub-iterations is for later k
+# steps (global reads, their address / descriptor updates, LDS pointer swaps) or synchronisation the barrier
+# planner rebuilds.
+_PREFIX_KEEP = _WMMA + (DSLoadInstruction, SWaitCnt)
+
+
+def _hplrPrefix(writer, kernel):
+  """Loop copy 0's sub-iterations 0 .. LoopIters-2 for the weave block (the last k step up to its last
+  sub-iteration), and what was left out of them (by instruction class, for the codegen log)."""
+  prefix, dropped = Module("WeaveNLL HalfPLR sub-iterations 0..L-2"), {}
+  for u in range(kernel["LoopIters"] - 1):
+    prefix.addComment1("%s: sub-iteration %u of the last k step" % (WEAVE_KEY, u))
+    kept = []
+    for it in writer.states.weaveHplrSubIters[u].flatitems():
+      if not isinstance(it, Instruction):
+        continue
+      if isinstance(it, _PREFIX_KEEP) or type(it).__name__ in ("VPermB32", "SNop"):
+        kept.append(it)
+      else:
+        dropped[type(it).__name__] = dropped.get(type(it).__name__, 0) + 1
+    for it in kept:
+      prefix.add(it)
+  return prefix, dropped
+
+
+def weaveHplrBlock(writer, kernel, tPA, tPB, loopModule, loopExitCode):
+  """After the main loop (label LoopEndL). A workgroup that weaves left the loop with LoopCounterL == 1, one k step
+  early (weaveHplrInit); the others with 0 and branch over this block.
+
+  Stub c (c = the loop copy that would have run the last k step) turns the loop's scheduling mode back as the loop
+  exit does, waits for the local reads the loop issued for that k step, and moves the halved side's groups of
+  sub-iteration 0 to copy 0's places. The shared block then runs copy 0's last k step: sub-iterations 0 .. L-2
+  (MACs and local reads only), then the last one with the D store woven in."""
+  mac = writer.states.weaveHplrMac
+  assert mac is not None and countInstruction(mac), "%s: HalfPLR: no last sub-iteration captured" % WEAVE_KEY
+  sExit, sCopy = writer.states.weaveIterSgpr, writer.states.weaveHplrCopySgpr
+  module = Module("WeaveNLL HalfPLR")
+  skipLabel = Label(WEAVE_SKIP_LABEL, "")
+  sharedLabel = Label("WeaveNLL_Shared", "")
+  module.add(SCmpEQU32(src0=sgpr("LoopCounterL"), src1=0, comment="%s: the loop ran every k step?" % WEAVE_KEY))
+  dispatch = Module("WeaveNLL HalfPLR dispatch")
+  dispatch.add(deepcopy(loopExitCode))
+  dispatch.add(SWaitCnt(dscnt=0, comment="%s: the local reads the loop issued for the last k step" % WEAVE_KEY))
+  for lc in (1, 2):
+    dispatch.add(SCmpEQU32(src0=sgpr(sCopy), src1=lc, comment="%s: loop copy %u would run it?" % (WEAVE_KEY, lc)))
+    dispatch.add(SCBranchSCC1(labelName=_stubLabel(lc).getLabelName(), comment="%s: its register layout" % WEAVE_KEY))
+  writer.sgprPool.checkIn(sExit)
+  writer.sgprPool.checkIn(sCopy)
+  writer.states.weaveIterSgpr = None
+  writer.states.weaveHplrCopySgpr = None
+  writer.states.weaveHplrMac = None
+  prefix, dropped = _hplrPrefix(writer, kernel)
+  writer.states.weaveHplrSubIters = None
+  prefix.addComment0("%s: left out of sub-iterations 0..L-2: %s" % (WEAVE_KEY, ", ".join(
+    "%s %u" % kv for kv in sorted(dropped.items())) or "nothing"))
+  prefix.addComment1("%s: sub-iteration %u of the last k step (woven)" % (WEAVE_KEY, kernel["LoopIters"] - 1))
+  prefix.add(SWaitCnt(dscnt=0, comment="%s: the last sub-iteration's operands" % WEAVE_KEY))
+  body = _weaveBody(writer, kernel, tPA, tPB, mac)
+  stubs = Module("WeaveNLL HalfPLR stubs")
+  for lc in (1, 2):
+    stubs.add(_stubLabel(lc))
+    stubs.add(_hplrMoves(writer, kernel, lc, 0))
+    stubs.add(SBranch(labelName=sharedLabel.getLabelName(), comment="%s: weave path" % WEAVE_KEY))
+  # s_cbranch reaches +-32K instructions.
+  span = countInstruction(dispatch) + countInstruction(prefix) + countInstruction(body) + countInstruction(stubs)
+  if span > _SHORT_BRANCH_MAX_INSTS:
+    with writer.allocTmpSgpr(3, tag="weaveSkip") as tmpSgprInfo:
+      module.add(writer.longBranchScc1(skipLabel, posNeg=1, tmpSgprInfo=tmpSgprInfo, comment="%s: ordinary path" % WEAVE_KEY))
+  else:
+    module.add(SCBranchSCC1(labelName=skipLabel.getLabelName(), comment="%s: ordinary path" % WEAVE_KEY))
+  module.add(dispatch)
+  module.add(sharedLabel)
+  module.add(prefix)
+  module.add(body)
+  module.add(stubs)
+  module.add(_restoreSymbols(writer, prefix))
   module.add(_restoreSymbols(writer, body))
   module.add(skipLabel)
   return module
