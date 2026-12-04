@@ -23,8 +23,9 @@ after the loop runs that k step (weaveHplrBlock):
   loop exits             LoopCounterL <= weaveExit   (== 0 before: the same test for every other workgroup; the entry
                          test keeps 0, so a single k step runs in the loop and takes the ordinary path)
   after the loop         LoopCounterL == 0 -> ordinary path; else stub lastCopy: move the halved side's groups of
-                         sub-iteration 0 to copy 0's places -> copy 0's sub-iterations 0 .. L-2 (MACs and local
-                         reads) -> its last sub-iteration with the D store woven in
+                         sub-iteration 0 to copy 0's places -> copy 0's sub-iterations 0 .. L-2 as the loop schedule has
+                         them (WMMAs and local reads; StinkyTofu copies them in) -> its last sub-iteration with the D
+                         store woven in
 
 The key is resolved by assignWeaveStoreInNll: it is turned off where the kernel has no NLL or the store
 does not fit (weaveOffReason), and a solution asking for it in a configuration v1 does not implement is
@@ -59,6 +60,9 @@ _WMMA = (MFMAInstruction, MXMFMAInstruction)
 # endSummation label of the weave path; endSummation keeps the UNDEFs for the post-loop copy.
 WEAVE_SUMMATION_END_LABEL = "Summation_End_WeaveNLL"
 WEAVE_SKIP_LABEL = "WeaveNLL_End"
+WEAVE_SHARED_LABEL = "WeaveNLL_Shared"
+# GmemTokenData of the weave path's D stores: StinkyTofu schedules them freely (no region cut), in their order.
+_GMEM_TOKEN_D = 0
 import os  # DEV-ONLY knobs for A/B experiments; remove before review.
 _DEV_INTERLEAVE = os.environ.get("WEAVE_DEV_NO_INTERLEAVE") is None
 _DEV_PREP_AFTER = os.environ.get("WEAVE_DEV_PREP_AFTER") is not None
@@ -133,6 +137,8 @@ def weaveRejectReason(state):
       return "HalfPLR with a persistent kernel is not implemented yet"
     if state.get("AdaptiveGemmNTAB", 0):
       return "HalfPLR with AdaptiveGemmNTAB (three loop bodies) is not supported"
+    if state.get("_StinkyTofuOptLevel") != 3:
+      return "HalfPLR needs ScheduleIterAlg 4: StinkyTofu copies the loop's sub-iterations 0..L-2 into the weave block"
   if state["TDMStoreInst"] and isPersistent(state):
     return "TDMStoreInst with a persistent kernel is not implemented yet"
   if state["StoreRemapVectorWidth"]:
@@ -704,16 +710,6 @@ def _weave(kernel, copy, units, ready, tail, tag, window):
         module.add(it)
       for it in (units[idx + 1][1] if idx + 1 < len(units) else []):
         module.add(it)
-    # Close the scheduler's region here, so the SALU step stays right behind the store; with a WMMA there
-    # instead, its s_set_vgpr_msb right after the store costs an s_wait_xcnt (~60 clk a store).
-    # HalfPLR (block after the loop): a wait, which waits for nothing (no SMEM in flight). A label there makes a
-    # basic block per window, and the instruction prefetch pass puts an s_prefetch_inst_pc_rel in each (one per
-    # window on the B-rotate odd path, ~85 clk each). NLL: a label; the wait makes stinkytofu order the window
-    # differently there (maf84vb2 / medium 0.5..4% slower).
-    if kernel["HalfPLR"]:
-      module.add(SWaitCnt(kmcnt=0, comment="%s: scheduling region cut after the window's stores" % WEAVE_KEY))
-    else:
-      module.add(Label("WeaveNLL_%s_S%u" % (tag, pending[-1]), ""))
     pending.clear()
 
   def emitWindow(idxs):
@@ -745,7 +741,26 @@ def _weave(kernel, copy, units, ready, tail, tag, window):
   flushStores()
   for it in tail:
     module.add(it)
+  # The stores are no scheduling region cut in StinkyTofu (GmemTokenData), so it places them among the WMMAs. Their
+  # memory is touched by nothing else here; an EXEC write would be, so then they keep cutting.
+  items = module.flatitems()
+  if any(_writesExec(it) for it in items):
+    module.addComment0("%s: EXEC is written here; the stores stay scheduling region cuts" % WEAVE_KEY)
+  else:
+    for it in items:
+      if isinstance(it, MUBUFStoreInstruction):
+        it.setGmemTokens([_GMEM_TOKEN_D])
   return module
+
+
+def _writesExec(item) -> bool:
+  if not isinstance(item, Instruction):
+    return False
+  m = re.match(r"\s*(\S+)\s+([^,\s]+)", str(item))
+  if m is None:
+    return False
+  mnemonic, dst = m.group(1), m.group(2)
+  return dst.startswith("exec") or "cmpx" in mnemonic or "saveexec" in mnemonic
 
 
 def _persistentWeaveOk(writer, kernel, tmpSgpr, skipLabel, branchScc0, branchScc1):
@@ -912,6 +927,11 @@ def _weaveBody(writer, kernel, tPA, tPB, lastSubIter):
     body.add(_weavePath(writer, kernel, tPA, tPB, lastSubIter, oddWave=True))
   else:
     body.add(_weavePath(writer, kernel, tPA, tPB, lastSubIter))
+  # The order chosen here is final (WMMAs, stores, SrdD steps, data VGPR ring): StinkyTofu's DAG scheduler leaves
+  # these blocks as they are; its wait insertion and hazard passes still run on them.
+  for it in body.flatitems():
+    if isinstance(it, Instruction):
+      it.keepOrder = True
   return body
 
 
@@ -1018,7 +1038,7 @@ def weaveHplrInit(writer, kernel):
     sCopy = writer.sgprPool.checkOut(1, "weaveLastCopy", preventOverflow=False)
   writer.states.weaveIterSgpr = sExit
   writer.states.weaveHplrCopySgpr = sCopy
-  writer.states.weaveHplrSubIters = {}
+  writer.states.weaveHplrPrefixWmmas = 0
   writer.states.weaveHplrMac = None
   module = Module("WeaveNLL HalfPLR loop exit")
   module.add(_weaveOkValue(writer, kernel, sExit, 1, 0))
@@ -1035,9 +1055,11 @@ def _stubLabel(lc):
 
 
 def weaveHplrCapture(writer, kernel, u, subIterCode, macIterCode):
-  """Loop copy 0: keep a copy of every sub-iteration for the weave block (the last one also as MAC code only)."""
-  writer.states.weaveHplrSubIters[u] = deepcopy(subIterCode)
-  if u == kernel["LoopIters"] - 1:
+  """Loop copy 0: count the WMMAs of sub-iterations 0 .. L-2 (StinkyTofu copies them into the weave block, as
+  scheduled) and keep the last sub-iteration's MAC code (the woven one)."""
+  if u < kernel["LoopIters"] - 1:
+    writer.states.weaveHplrPrefixWmmas += sum(1 for it in subIterCode.flatitems() if isinstance(it, _WMMA))
+  else:
     mac = Module("WeaveNLL HalfPLR last sub-iteration")
     for it in deepcopy(macIterCode).flatitems():
       if isinstance(it, (SWaitCnt, DSLoadInstruction, DSStoreInstruction)):
@@ -1076,46 +1098,23 @@ def _hplrMoves(writer, kernel, lc, u):
   return module
 
 
-# Instructions of loop copy 0's sub-iterations 0 .. LoopIters-2 the weave block runs again: the MACs, the local
-# reads of the next sub-iteration and the waits for them. Everything else in those sub-iterations is for later k
-# steps (global reads, their address / descriptor updates, LDS pointer swaps) or synchronisation the barrier
-# planner rebuilds.
-_PREFIX_KEEP = _WMMA + (DSLoadInstruction, SWaitCnt)
-
-
-def _hplrPrefix(writer, kernel):
-  """Loop copy 0's sub-iterations 0 .. LoopIters-2 for the weave block (the last k step up to its last
-  sub-iteration), and what was left out of them (by instruction class, for the codegen log)."""
-  prefix, dropped = Module("WeaveNLL HalfPLR sub-iterations 0..L-2"), {}
-  for u in range(kernel["LoopIters"] - 1):
-    prefix.addComment1("%s: sub-iteration %u of the last k step" % (WEAVE_KEY, u))
-    kept = []
-    for it in writer.states.weaveHplrSubIters[u].flatitems():
-      if not isinstance(it, Instruction):
-        continue
-      if isinstance(it, _PREFIX_KEEP) or type(it).__name__ in ("VPermB32", "SNop"):
-        kept.append(it)
-      else:
-        dropped[type(it).__name__] = dropped.get(type(it).__name__, 0) + 1
-    for it in kept:
-      prefix.add(it)
-  return prefix, dropped
-
-
 def weaveHplrBlock(writer, kernel, tPA, tPB, loopModule, loopExitCode):
   """After the main loop (label LoopEndL). A workgroup that weaves left the loop with LoopCounterL == 1, one k step
   early (weaveHplrInit); the others with 0 and branch over this block.
 
   Stub c (c = the loop copy that would have run the last k step) turns the loop's scheduling mode back as the loop
-  exit does, waits for the local reads the loop issued for that k step, and moves the halved side's groups of
-  sub-iteration 0 to copy 0's places. The shared block then runs copy 0's last k step: sub-iterations 0 .. L-2
-  (MACs and local reads only), then the last one with the D store woven in."""
+  exit does and moves the halved side's groups of sub-iteration 0 to copy 0's places. The shared block then runs copy
+  0's last k step: sub-iterations 0 .. L-2 as the loop schedule has them (StinkyTofu copies them in after scheduling,
+  WeavePrefixClonePass), then the last one with the D store woven in. The block is a Module("noLoadLoopBody"), so
+  StinkyTofu schedules it and inserts its waits on every path into it."""
   mac = writer.states.weaveHplrMac
   assert mac is not None and countInstruction(mac), "%s: HalfPLR: no last sub-iteration captured" % WEAVE_KEY
+  prefixWmmas = writer.states.weaveHplrPrefixWmmas
+  assert prefixWmmas, "%s: HalfPLR: no WMMA counted in sub-iterations 0..L-2" % WEAVE_KEY
   sExit, sCopy = writer.states.weaveIterSgpr, writer.states.weaveHplrCopySgpr
   module = Module("WeaveNLL HalfPLR")
   skipLabel = Label(WEAVE_SKIP_LABEL, "")
-  sharedLabel = Label("WeaveNLL_Shared", "")
+  sharedLabel = Label(WEAVE_SHARED_LABEL, "")
   module.add(SCmpEQU32(src0=sgpr("LoopCounterL"), src1=0, comment="%s: the loop ran every k step?" % WEAVE_KEY))
   dispatch = Module("WeaveNLL HalfPLR dispatch")
   dispatch.add(deepcopy(loopExitCode))
@@ -1128,20 +1127,18 @@ def weaveHplrBlock(writer, kernel, tPA, tPB, loopModule, loopExitCode):
   writer.states.weaveIterSgpr = None
   writer.states.weaveHplrCopySgpr = None
   writer.states.weaveHplrMac = None
-  prefix, dropped = _hplrPrefix(writer, kernel)
-  writer.states.weaveHplrSubIters = None
-  prefix.addComment0("%s: left out of sub-iterations 0..L-2: %s" % (WEAVE_KEY, ", ".join(
-    "%s %u" % kv for kv in sorted(dropped.items())) or "nothing"))
-  prefix.addComment1("%s: sub-iteration %u of the last k step (woven)" % (WEAVE_KEY, kernel["LoopIters"] - 1))
-  prefix.add(SWaitCnt(dscnt=0, comment="%s: the last sub-iteration's operands" % WEAVE_KEY))
+  shared = Module("WeaveNLL HalfPLR shared")
+  shared.addComment1("%s: StinkyTofu puts loop copy 0's WMMAs 1..%u here, with their local reads, as scheduled "
+                     "(sub-iterations 0..%u of the last k step)" % (WEAVE_KEY, prefixWmmas, kernel["LoopIters"] - 2))
+  shared.addComment1("%s: sub-iteration %u of the last k step (woven)" % (WEAVE_KEY, kernel["LoopIters"] - 1))
   body = _weaveBody(writer, kernel, tPA, tPB, mac)
   stubs = Module("WeaveNLL HalfPLR stubs")
   for lc in (1, 2):
     stubs.add(_stubLabel(lc))
     stubs.add(_hplrMoves(writer, kernel, lc, 0))
     stubs.add(SBranch(labelName=sharedLabel.getLabelName(), comment="%s: weave path" % WEAVE_KEY))
-  # s_cbranch reaches +-32K instructions.
-  span = countInstruction(dispatch) + countInstruction(prefix) + countInstruction(body) + countInstruction(stubs)
+  # s_cbranch reaches +-32K instructions; the copy adds about two instructions per WMMA.
+  span = countInstruction(dispatch) + 2 * prefixWmmas + countInstruction(body) + countInstruction(stubs)
   if span > _SHORT_BRANCH_MAX_INSTS:
     with writer.allocTmpSgpr(3, tag="weaveSkip") as tmpSgprInfo:
       module.add(writer.longBranchScc1(skipLabel, posNeg=1, tmpSgprInfo=tmpSgprInfo, comment="%s: ordinary path" % WEAVE_KEY))
@@ -1149,10 +1146,12 @@ def weaveHplrBlock(writer, kernel, tPA, tPB, loopModule, loopExitCode):
     module.add(SCBranchSCC1(labelName=skipLabel.getLabelName(), comment="%s: ordinary path" % WEAVE_KEY))
   module.add(dispatch)
   module.add(sharedLabel)
-  module.add(prefix)
+  module.add(shared)
   module.add(body)
   module.add(stubs)
-  module.add(_restoreSymbols(writer, prefix))
   module.add(_restoreSymbols(writer, body))
   module.add(skipLabel)
-  return module
+  # The region StinkyTofu schedules and inserts waits in: prologue through the last Module("noLoadLoopBody").
+  region = Module("noLoadLoopBody")
+  region.add(module)
+  return region
