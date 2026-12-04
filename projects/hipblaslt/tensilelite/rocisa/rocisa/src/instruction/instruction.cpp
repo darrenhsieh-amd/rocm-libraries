@@ -100,6 +100,10 @@ void init_inst(nb::module_ m)
         // wants no token must be able to say so.
         .def("setMemToken", &rocisa::Instruction::setMemToken, nb::arg("token").none())
         .def("getMemToken", &rocisa::Instruction::getMemToken)
+        .def_rw("gmemTokens", &rocisa::Instruction::m_gmemTokens)
+        .def("setGmemTokens", &rocisa::Instruction::setGmemTokens)
+        .def("getGmemTokens", &rocisa::Instruction::getGmemTokens)
+        .def_rw("keepOrder", &rocisa::Instruction::m_keepOrder)
         .def(
             "setGirActionData",
             [](rocisa::Instruction&  self,

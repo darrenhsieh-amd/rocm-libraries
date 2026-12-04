@@ -348,7 +348,7 @@ static std::vector<BarrierTokenEntry> collectBarrierTokens(IRList::iterator regi
         entry.it = it;
         const auto& regs = useSrc ? inst.getSrcRegs() : inst.getDestRegs();
         for (const StinkyRegister& r : regs) {
-            if (isPseudoReg(r)) entry.tokens.insert(r.reg.idx);
+            if (isLdsPseudoReg(r)) entry.tokens.insert(r.reg.idx);
         }
         if (!entry.tokens.empty()) barriers.push_back(std::move(entry));
     }
@@ -2294,7 +2294,7 @@ CDNA5ReadyQueue::computeBarrierAfterThresholds(IRList::iterator regionStart,
             if (!isTensorLoad(*inst)) continue;
             for (const auto* regs : {&inst->getSrcRegs(), &inst->getDestRegs()})
                 for (const StinkyRegister& reg : *regs)
-                    if (isPseudoReg(reg) && group.tokens.count(reg.reg.idx) != 0) return true;
+                    if (isLdsPseudoReg(reg) && group.tokens.count(reg.reg.idx) != 0) return true;
         }
         return false;
     };
@@ -2366,7 +2366,7 @@ CDNA5ReadyQueue::computeBarrierAfterThresholds(IRList::iterator regionStart,
             if (&inst == groupBarrier) break;
             if (!isDSRead(inst)) continue;
             for (const StinkyRegister& src : inst.getSrcRegs()) {
-                if (isPseudoReg(src) && group.tokens.count(src.reg.idx)) {
+                if (isLdsPseudoReg(src) && group.tokens.count(src.reg.idx)) {
                     const HwInstDesc* desc = inst.getHwInstDesc();
                     matchingDsLoads.push_back(makeDsLoadDrainEntry(
                         hw_, static_cast<int>(inst.latencyCycles), desc ? desc->dsThroughput : 0,
@@ -2611,7 +2611,7 @@ CDNA5ReadyQueue::computeBarrierBeforeThresholds(IRList::iterator regionStart,
             if (isMatrixInstruction(inst)) dsWmmaIdx++;
             if (!isDSRead(inst) || !isAfterBarrier) continue;
             for (const StinkyRegister& src : inst.getSrcRegs()) {
-                if (isPseudoReg(src) && group.tokens.count(src.reg.idx)) {
+                if (isLdsPseudoReg(src) && group.tokens.count(src.reg.idx)) {
                     matchingDSReads.push_back({static_cast<uint32_t>(inst.latencyCycles),
                                                collectDestVGPRs(inst), it, dsWmmaIdx});
                     break;
@@ -2623,7 +2623,7 @@ CDNA5ReadyQueue::computeBarrierBeforeThresholds(IRList::iterator regionStart,
             // future cross-barrier token handling).
             if (isBarrier(inst) && &inst != groupBarrier) {
                 for (const StinkyRegister& dest : inst.getDestRegs()) {
-                    if (isPseudoReg(dest) && group.tokens.count(dest.reg.idx)) {
+                    if (isLdsPseudoReg(dest) && group.tokens.count(dest.reg.idx)) {
                         // Found one matching token on this barrier; no need to keep
                         // scanning its remaining dest operands.
                         break;
@@ -3561,7 +3561,7 @@ void CDNA5ReadyQueue::onInitRegion(IRList::iterator regionStart, IRList::iterato
             std::unordered_set<uint32_t> tokens;
             for (const auto* regs : {&inst.getSrcRegs(), &inst.getDestRegs()}) {
                 for (const StinkyRegister& reg : *regs)
-                    if (isPseudoReg(reg)) tokens.insert(reg.reg.idx);
+                    if (isLdsPseudoReg(reg)) tokens.insert(reg.reg.idx);
             }
             return tokens;
         };
@@ -4006,7 +4006,7 @@ void CDNA5ReadyQueue::onInitRegion(IRList::iterator regionStart, IRList::iterato
 
                     std::unordered_set<uint32_t> consumedTokens;
                     for (const StinkyRegister& src : ds->getSrcRegs())
-                        if (isPseudoReg(src) && group.tokens.contains(src.reg.idx))
+                        if (isLdsPseudoReg(src) && group.tokens.contains(src.reg.idx))
                             consumedTokens.insert(src.reg.idx);
                     if (consumedTokens.empty()) continue;
 
@@ -4054,7 +4054,7 @@ void CDNA5ReadyQueue::onInitRegion(IRList::iterator regionStart, IRList::iterato
         auto tokenKeyOf = [](const StinkyInstruction& inst) {
             std::vector<uint32_t> tokens;
             for (const StinkyRegister& src : inst.getSrcRegs()) {
-                if (isPseudoReg(src)) tokens.push_back(src.reg.idx);
+                if (isLdsPseudoReg(src)) tokens.push_back(src.reg.idx);
             }
             std::sort(tokens.begin(), tokens.end());
             tokens.erase(std::unique(tokens.begin(), tokens.end()), tokens.end());
@@ -4292,9 +4292,9 @@ void CDNA5ReadyQueue::onInitRegion(IRList::iterator regionStart, IRList::iterato
         // two barriers; the anchor then leaves the threshold alone.
         auto ldsTokenOf = [](const StinkyInstruction& inst) -> uint32_t {
             for (const StinkyRegister& reg : inst.getSrcRegs())
-                if (isPseudoReg(reg)) return reg.reg.idx;
+                if (isLdsPseudoReg(reg)) return reg.reg.idx;
             for (const StinkyRegister& reg : inst.getDestRegs())
-                if (isPseudoReg(reg)) return reg.reg.idx;
+                if (isLdsPseudoReg(reg)) return reg.reg.idx;
             return UINT32_MAX;
         };
         struct StageCloser {

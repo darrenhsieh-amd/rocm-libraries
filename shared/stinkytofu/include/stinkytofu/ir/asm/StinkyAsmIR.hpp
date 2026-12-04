@@ -916,14 +916,22 @@ inline bool girNamesStorage(const StinkyInstruction& inst) {
     return action != nullptr && !action->accesses.empty();
 }
 
+/// A plain vector store (MUBUF / GLOBAL; not FLAT, atomic, SMEM or async-from-LDS) carrying
+/// GmemTokenData. StinkyBuildImplicitDependencyPass orders it through RegType::GMEM
+/// pseudo-registers, so it needs no region cut.
+inline bool isGmemTokenStore(const StinkyInstruction& inst) {
+    return (isMUBUFStore(inst) || isGLOBALStore(inst)) && !isGlobalMemAtomic(inst) &&
+           inst.getModifier<GmemTokenData>() != nullptr;
+}
+
 /// Returns true if the instruction forces the DAG scheduler to cut a new
 /// region.  This covers true side effects (stores, branches, waits) and
 /// memory ops that lack MemTokenData (LDS pseudo-registers), where the
 /// scheduler has no dependency edges to prove reordering is safe.
 inline bool hasSideEffect(const StinkyInstruction& inst) {
     if (!inst.getHwInstDesc()) return false;
-    if ((isGlobalMemStore(inst) && !isGlobalStoreAsyncFromLds(inst)) || isBranch(inst) ||
-        isCall(inst) || isWaitCnt(inst) || isHasSideEffect(inst))
+    if ((isGlobalMemStore(inst) && !isGlobalStoreAsyncFromLds(inst) && !isGmemTokenStore(inst)) ||
+        isBranch(inst) || isCall(inst) || isWaitCnt(inst) || isHasSideEffect(inst))
         return true;
     // A fixed outstanding-count contract is relative to tensor issue order;
     // moving its barrier across even a disjoint producer changes its meaning.

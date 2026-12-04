@@ -206,6 +206,10 @@ namespace rocisa
         std::string                   instStr;
         bool                          outputInlineAsm;
         std::shared_ptr<MemTokenData> m_memToken;
+        // Global-memory ordering tokens: a tagged store is no scheduling region cut in StinkyTofu.
+        std::vector<int> m_gmemTokens;
+        // StinkyTofu's DAG scheduler leaves a basic block holding this instruction in program order.
+        bool m_keepOrder = false;
         // Complete GIR semantic action record carried with every physical realization.
         std::shared_ptr<GirActionData> m_girAction;
 
@@ -225,6 +229,8 @@ namespace rocisa
             , outputInlineAsm(other.outputInlineAsm)
             , m_memToken(other.m_memToken ? std::make_shared<MemTokenData>(*other.m_memToken)
                                           : nullptr)
+            , m_gmemTokens(other.m_gmemTokens)
+            , m_keepOrder(other.m_keepOrder)
             , m_girAction(other.m_girAction ? std::make_shared<GirActionData>(*other.m_girAction)
                                             : nullptr)
         {
@@ -238,6 +244,16 @@ namespace rocisa
         std::shared_ptr<MemTokenData> getMemToken() const
         {
             return m_memToken;
+        }
+
+        void setGmemTokens(const std::vector<int>& tokens)
+        {
+            m_gmemTokens = tokens;
+        }
+
+        const std::vector<int>& getGmemTokens() const
+        {
+            return m_gmemTokens;
         }
 
         void setGirActionData(uint64_t                      actionId,
