@@ -964,7 +964,10 @@ def _weaveBody(writer, kernel, tPA, tPB, lastSubIter):
     oddLabel = Label(WEAVE_SKIP_LABEL + "_Odd", "")
     writer._emitTdmWaveParitySCCAuto(body, kernel, "%s: B-rotate SIMD pair 1 (odd wave)?" % WEAVE_KEY)
     body.add(SCBranchSCC1(labelName=oddLabel.getLabelName(), comment="odd wave: rotated accumulators"))
-    body.add(_weavePath(writer, kernel, tPA, tPB, lastSubIter))
+    evenPath = _weavePath(writer, kernel, tPA, tPB, lastSubIter)
+    body.add(evenPath)
+    # Pair 1 assembles with the symbols from before pair 0 (e.g. pair 0 moves sgprAlpha to its scaled copy).
+    body.add(_restoreSymbols(writer, evenPath))
     body.add(oddLabel)
     body.add(_weavePath(writer, kernel, tPA, tPB, lastSubIter, oddWave=True))
   else:
