@@ -34,7 +34,7 @@ rejected (weaveRejectReason).
 
 import copy as copy_module
 import re
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from copy import copy as shallowCopy, deepcopy
 
 from rocisa import countInstruction
@@ -315,11 +315,15 @@ def _weaveEpilogueOk(writer, kernel, skipLabel, isLongBranch):
       return module
     words = ["%s+%u" % (t, d) for t in terms for d in range(1 if t == "ActivationType" else 2)]
     module.add(SWaitCnt(kmcnt=0, comment="%s: store kernargs (issued at the NLL start)" % WEAVE_KEY))
-    with writer.allocTmpSgpr(3 if isLongBranch else 1, tag="weaveEpilogueOk") as tmpSgprInfo:
-      acc = tmpSgprInfo.idx
-      module.add(SOrB32(dst=sgpr(acc), src0=sgpr(words[0]), src1=sgpr(words[1]), comment="%s | %s" % (words[0], words[1])))
-      for w in words[2:]:
-        module.add(SOrB32(dst=sgpr(acc), src0=sgpr(w), src1=sgpr(acc), comment="|= %s" % w))
+    nTmp = 3 if isLongBranch else (1 if len(words) > 1 else 0)
+    with (writer.allocTmpSgpr(nTmp, tag="weaveEpilogueOk") if nTmp else nullcontext()) as tmpSgprInfo:
+      if len(words) == 1:  # ActivationType only
+        acc = words[0]
+      else:
+        acc = tmpSgprInfo.idx
+        module.add(SOrB32(dst=sgpr(acc), src0=sgpr(words[0]), src1=sgpr(words[1]), comment="%s | %s" % (words[0], words[1])))
+        for w in words[2:]:
+          module.add(SOrB32(dst=sgpr(acc), src0=sgpr(w), src1=sgpr(acc), comment="|= %s" % w))
       module.add(SCmpEQU32(src0=sgpr(acc), src1=0, comment="bias / ScaleAlphaVec null, activation none ?"))
       if isLongBranch:
         module.add(writer.longBranchScc0(skipLabel, posNeg=1, tmpSgprInfo=tmpSgprInfo,
@@ -328,7 +332,7 @@ def _weaveEpilogueOk(writer, kernel, skipLabel, isLongBranch):
         module.add(SCBranchSCC0(labelName=skipLabel.getLabelName(), comment="the call uses a run-time epilogue"))
     return module
   # Temporaries: works on those registers only (the OR goes to the last one; a long branch borrows the first
-  # three), so it adds none.
+  # three of the >= 4 checked out, after the compare), so it adds none.
   if not writer.states.weaveEpilogueRegs:
     return module
   base, regs = writer.states.weaveEpilogueRegs
@@ -339,7 +343,7 @@ def _weaveEpilogueOk(writer, kernel, skipLabel, isLongBranch):
     module.add(SOrB32(dst=sgpr(acc), src0=sgpr(reg), src1=sgpr(acc), comment="|= %s[%u]" % (name, d)))
   module.add(SCmpEQU32(src0=sgpr(acc), src1=0, comment="bias / ScaleAlphaVec null, activation none ?"))
   if isLongBranch:
-    assert len(words) >= 4 and base % 2 == 0
+    assert base % 2 == 0
     module.add(writer.longBranchScc0(skipLabel, posNeg=1, tmpSgprInfo=ContinuousRegister(base, 3),
                                      comment="the call uses a run-time epilogue"))
   else:
