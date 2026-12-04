@@ -1,0 +1,20 @@
+# Copyright Advanced Micro Devices, Inc., or its affiliates.
+# SPDX-License-Identifier: MIT
+# RUN: %stinkytofu-opt --arch gfx1250 %s --EpilogueStoreSinkPass=noStoreGroup --print-output
+#
+# A mod.gmemtoken store is no side effect for the scheduler, but the epilogue store sink still
+# never moves one store past another (isBlockingForStore): v12 stays above v13.
+
+# CHECK-LABEL: @tagged_stores
+# CHECK: "st.global_store_b32"(v12, v[40:41], off)
+# CHECK-NEXT: v20 = "st.v_add_f32"
+# CHECK-NEXT: v23 = "st.v_add_f32"
+# CHECK-NEXT: "st.global_store_b32"(v13, v[42:43], off)
+
+st.func @tagged_stores() {
+^entry:
+  "st.global_store_b32"(v12, v[40:41], off) { issueCycles = 1, latencyCycles = 1, mod.gmemtoken = { tokens = [0] } }
+  "st.global_store_b32"(v13, v[42:43], off) { issueCycles = 1, latencyCycles = 1, mod.gmemtoken = { tokens = [1] } }
+  v20 = "st.v_add_f32"(v21, v22) { issueCycles = 1, latencyCycles = 5 }
+  v23 = "st.v_add_f32"(v24, v25) { issueCycles = 1, latencyCycles = 5 }
+}
