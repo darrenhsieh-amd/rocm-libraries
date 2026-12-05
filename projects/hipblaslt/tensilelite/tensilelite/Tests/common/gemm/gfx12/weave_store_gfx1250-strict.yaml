@@ -681,6 +681,341 @@ BenchmarkProblems:
         - Exact: [520, 264, 1, 1000]
         - Exact: [512, 512, 2, 1024]
         - Exact: [256, 256, 1, 256]
+  # G5c NN, HalfPLR 0
+  - - {OperationType: GEMM, DataType: F8, DestDataType: F8, ComputeDataType: s, HighPrecisionAccumulate: true, TransposeA: false,
+      TransposeB: false, UseBeta: true, Batched: true, Activation: false, SupportUserArgs: true, UseBias: 0}
+    - InitialSolutionParameters: null
+      BenchmarkCommonParameters:
+      - KernelLanguage: [Assembly]
+      ForkParameters:
+      - UseSgprForGRO: [0]
+      - ForceDisableShadowInit: [true]
+      - MatrixInstruction:
+        - [16, 16, 128, 1, 1, 8, 4, 2, 2]
+      - DepthU: [256]
+      - TDMInst: [3]
+      - HalfPLR: [0]
+      - TDMIterateMode: [-1]
+      - TransposeLDS: [-1]
+      - LdsPadA: [-1]
+      - LdsPadB: [-1]
+      - LdsBlockSizePerPadA: [-1]
+      - LdsBlockSizePerPadB: [-1]
+      - LdsPadMXSA: [-1]
+      - LdsPadMXSB: [-1]
+      - LdsBlockSizePerPadMXSA: [-1]
+      - LdsBlockSizePerPadMXSB: [-1]
+      - LDSTrInst: [true]
+      - StaggerU: [0]
+      - ScheduleIterAlg: [4]
+      - PrefetchLocalRead: [1]
+      - PrefetchGlobalRead: [2]
+      - StoreRemapVectorWidth: [0]
+      - GlobalSplitU: [1]
+      - GlobalSplitUAlgorithm: [MultipleBuffer]
+      - GlobalReadVectorWidthA: [-1]
+      - GlobalReadVectorWidthB: [-1]
+      - VectorWidthA: [-1]
+      - VectorWidthB: [2]
+      - LDSSegmentInterleave: [0]
+      - LocalReadVectorWidth: [-1]
+      - 1LDSBuffer: [0]
+      - SourceSwap: [false]
+      - WorkGroupMapping: [1]
+      - StoreVectorWidth: [8]
+      - NumElementsPerBatchStore: [16]
+      - GroupLoadStore: [true]
+      - InterleaveAlpha: [2]
+      - WavefrontSize: [32]
+      - ExpandPointerSwap: [false]
+      - CompactLoopStore: [false]
+      - PreloadKernArgs: [true]
+      - ClusterDim:
+        - [1, 1]
+      - InitCIterWmma: [1]
+      - SwInstructionPrefetch: [1]
+      - PrefetchGL2: [2]
+      - ClusterAIDMapping: [-2]
+      - LDSSegmentBRotate: [0]
+      - WeaveStoreInNll: [true]
+      BenchmarkForkParameters: null
+      JoinParameters: null
+      BenchmarkJoinParameters: null
+      BenchmarkFinalParameters:
+      - ProblemSizes:
+        - Exact: [512, 512, 1, 512]
+        - Exact: [512, 512, 1, 768]
+        - Exact: [520, 264, 1, 1000]
+        - Exact: [512, 512, 2, 1024]
+        - Exact: [256, 256, 1, 256]
+  # G5d NT, HalfPLR 0 (HalfPLR 1 / 2 NT: weave off by the gate)
+  - - {OperationType: GEMM, DataType: F8, DestDataType: F8, ComputeDataType: s, HighPrecisionAccumulate: true, TransposeA: false,
+      TransposeB: true, UseBeta: true, Batched: true, Activation: false, SupportUserArgs: true, UseBias: 0}
+    - InitialSolutionParameters: null
+      BenchmarkCommonParameters:
+      - KernelLanguage: [Assembly]
+      ForkParameters:
+      - UseSgprForGRO: [0]
+      - ForceDisableShadowInit: [true]
+      - MatrixInstruction:
+        - [16, 16, 128, 1, 1, 8, 4, 2, 2]
+      - DepthU: [256]
+      - TDMInst: [3]
+      - HalfPLR: [0]
+      - TDMIterateMode: [-1]
+      - TransposeLDS: [-1]
+      - LdsPadA: [-1]
+      - LdsPadB: [-1]
+      - LdsBlockSizePerPadA: [-1]
+      - LdsBlockSizePerPadB: [-1]
+      - LdsPadMXSA: [-1]
+      - LdsPadMXSB: [-1]
+      - LdsBlockSizePerPadMXSA: [-1]
+      - LdsBlockSizePerPadMXSB: [-1]
+      - LDSTrInst: [true]
+      - StaggerU: [0]
+      - ScheduleIterAlg: [4]
+      - PrefetchLocalRead: [1]
+      - PrefetchGlobalRead: [2]
+      - StoreRemapVectorWidth: [0]
+      - GlobalSplitU: [1]
+      - GlobalSplitUAlgorithm: [MultipleBuffer]
+      - GlobalReadVectorWidthA: [-1]
+      - GlobalReadVectorWidthB: [-1]
+      - VectorWidthA: [-1]
+      - VectorWidthB: [2]
+      - LDSSegmentInterleave: [0]
+      - LocalReadVectorWidth: [-1]
+      - 1LDSBuffer: [0]
+      - SourceSwap: [false]
+      - WorkGroupMapping: [1]
+      - StoreVectorWidth: [8]
+      - NumElementsPerBatchStore: [16]
+      - GroupLoadStore: [true]
+      - InterleaveAlpha: [2]
+      - WavefrontSize: [32]
+      - ExpandPointerSwap: [false]
+      - CompactLoopStore: [false]
+      - PreloadKernArgs: [true]
+      - ClusterDim:
+        - [1, 1]
+      - InitCIterWmma: [1]
+      - SwInstructionPrefetch: [1]
+      - PrefetchGL2: [2]
+      - ClusterAIDMapping: [-2]
+      - LDSSegmentBRotate: [0]
+      - WeaveStoreInNll: [true]
+      BenchmarkForkParameters: null
+      JoinParameters: null
+      BenchmarkJoinParameters: null
+      BenchmarkFinalParameters:
+      - ProblemSizes:
+        - Exact: [512, 512, 1, 512]
+        - Exact: [512, 512, 1, 768]
+        - Exact: [520, 264, 1, 1000]
+        - Exact: [512, 512, 2, 1024]
+        - Exact: [256, 256, 1, 256]
+  # G5e TT, HalfPLR 0
+  - - {OperationType: GEMM, DataType: F8, DestDataType: F8, ComputeDataType: s, HighPrecisionAccumulate: true, TransposeA: true,
+      TransposeB: true, UseBeta: true, Batched: true, Activation: false, SupportUserArgs: true, UseBias: 0}
+    - InitialSolutionParameters: null
+      BenchmarkCommonParameters:
+      - KernelLanguage: [Assembly]
+      ForkParameters:
+      - UseSgprForGRO: [0]
+      - ForceDisableShadowInit: [true]
+      - MatrixInstruction:
+        - [16, 16, 128, 1, 1, 8, 4, 2, 2]
+      - DepthU: [256]
+      - TDMInst: [3]
+      - HalfPLR: [0]
+      - TDMIterateMode: [-1]
+      - TransposeLDS: [-1]
+      - LdsPadA: [-1]
+      - LdsPadB: [-1]
+      - LdsBlockSizePerPadA: [-1]
+      - LdsBlockSizePerPadB: [-1]
+      - LdsPadMXSA: [-1]
+      - LdsPadMXSB: [-1]
+      - LdsBlockSizePerPadMXSA: [-1]
+      - LdsBlockSizePerPadMXSB: [-1]
+      - LDSTrInst: [true]
+      - StaggerU: [0]
+      - ScheduleIterAlg: [4]
+      - PrefetchLocalRead: [1]
+      - PrefetchGlobalRead: [2]
+      - StoreRemapVectorWidth: [0]
+      - GlobalSplitU: [1]
+      - GlobalSplitUAlgorithm: [MultipleBuffer]
+      - GlobalReadVectorWidthA: [-1]
+      - GlobalReadVectorWidthB: [-1]
+      - VectorWidthA: [-1]
+      - VectorWidthB: [2]
+      - LDSSegmentInterleave: [0]
+      - LocalReadVectorWidth: [-1]
+      - 1LDSBuffer: [0]
+      - SourceSwap: [true]
+      - WorkGroupMapping: [1]
+      - StoreVectorWidth: [-1]
+      - NumElementsPerBatchStore: [16]
+      - GroupLoadStore: [true]
+      - InterleaveAlpha: [2]
+      - WavefrontSize: [32]
+      - ExpandPointerSwap: [false]
+      - CompactLoopStore: [false]
+      - PreloadKernArgs: [true]
+      - ClusterDim:
+        - [1, 1]
+      - InitCIterWmma: [1]
+      - SwInstructionPrefetch: [1]
+      - PrefetchGL2: [2]
+      - ClusterAIDMapping: [-2]
+      - LDSSegmentBRotate: [0]
+      - WeaveStoreInNll: [true]
+      BenchmarkForkParameters: null
+      JoinParameters: null
+      BenchmarkJoinParameters: null
+      BenchmarkFinalParameters:
+      - ProblemSizes:
+        - Exact: [512, 512, 1, 512]
+        - Exact: [512, 512, 1, 768]
+        - Exact: [520, 264, 1, 1000]
+        - Exact: [512, 512, 2, 1024]
+        - Exact: [256, 256, 1, 256]
+  # G5f NN, HalfPLR 2
+  - - {OperationType: GEMM, DataType: F8, DestDataType: F8, ComputeDataType: s, HighPrecisionAccumulate: true, TransposeA: false,
+      TransposeB: false, UseBeta: true, Batched: true, Activation: false, SupportUserArgs: true, UseBias: 0}
+    - InitialSolutionParameters: null
+      BenchmarkCommonParameters:
+      - KernelLanguage: [Assembly]
+      ForkParameters:
+      - UseSgprForGRO: [0]
+      - ForceDisableShadowInit: [true]
+      - MatrixInstruction:
+        - [16, 16, 128, 1, 1, 8, 8, 2, 2]
+      - DepthU: [256]
+      - TDMInst: [3]
+      - HalfPLR: [2]
+      - TDMIterateMode: [-1]
+      - TransposeLDS: [-1]
+      - LdsPadA: [-1]
+      - LdsPadB: [-1]
+      - LdsBlockSizePerPadA: [-1]
+      - LdsBlockSizePerPadB: [-1]
+      - LdsPadMXSA: [-1]
+      - LdsPadMXSB: [-1]
+      - LdsBlockSizePerPadMXSA: [-1]
+      - LdsBlockSizePerPadMXSB: [-1]
+      - LDSTrInst: [true]
+      - StaggerU: [0]
+      - ScheduleIterAlg: [4]
+      - PrefetchLocalRead: [1]
+      - PrefetchGlobalRead: [2]
+      - StoreRemapVectorWidth: [0]
+      - GlobalSplitU: [1]
+      - GlobalSplitUAlgorithm: [MultipleBuffer]
+      - GlobalReadVectorWidthA: [-1]
+      - GlobalReadVectorWidthB: [-1]
+      - VectorWidthA: [-1]
+      - VectorWidthB: [4]
+      - LDSSegmentInterleave: [0]
+      - LocalReadVectorWidth: [-1]
+      - 1LDSBuffer: [0]
+      - SourceSwap: [false]
+      - WorkGroupMapping: [1]
+      - StoreVectorWidth: [8]
+      - NumElementsPerBatchStore: [16]
+      - GroupLoadStore: [true]
+      - InterleaveAlpha: [2]
+      - WavefrontSize: [32]
+      - ExpandPointerSwap: [false]
+      - CompactLoopStore: [false]
+      - PreloadKernArgs: [true]
+      - ClusterDim:
+        - [1, 1]
+      - InitCIterWmma: [1]
+      - SwInstructionPrefetch: [1]
+      - PrefetchGL2: [2]
+      - ClusterAIDMapping: [-2]
+      - LDSSegmentBRotate: [0]
+      - WeaveStoreInNll: [true]
+      BenchmarkForkParameters: null
+      JoinParameters: null
+      BenchmarkJoinParameters: null
+      BenchmarkFinalParameters:
+      - ProblemSizes:
+        - Exact: [512, 512, 1, 512]
+        - Exact: [512, 512, 1, 768]
+        - Exact: [520, 264, 1, 1000]
+        - Exact: [512, 512, 2, 1024]
+        - Exact: [256, 256, 1, 256]
+  # G5g TT, HalfPLR 2
+  - - {OperationType: GEMM, DataType: F8, DestDataType: F8, ComputeDataType: s, HighPrecisionAccumulate: true, TransposeA: true,
+      TransposeB: true, UseBeta: true, Batched: true, Activation: false, SupportUserArgs: true, UseBias: 0}
+    - InitialSolutionParameters: null
+      BenchmarkCommonParameters:
+      - KernelLanguage: [Assembly]
+      ForkParameters:
+      - UseSgprForGRO: [0]
+      - ForceDisableShadowInit: [true]
+      - MatrixInstruction:
+        - [16, 16, 128, 1, 1, 8, 8, 2, 2]
+      - DepthU: [256]
+      - TDMInst: [3]
+      - HalfPLR: [2]
+      - TDMIterateMode: [-1]
+      - TransposeLDS: [-1]
+      - LdsPadA: [-1]
+      - LdsPadB: [-1]
+      - LdsBlockSizePerPadA: [-1]
+      - LdsBlockSizePerPadB: [-1]
+      - LdsPadMXSA: [-1]
+      - LdsPadMXSB: [-1]
+      - LdsBlockSizePerPadMXSA: [-1]
+      - LdsBlockSizePerPadMXSB: [-1]
+      - LDSTrInst: [true]
+      - StaggerU: [0]
+      - ScheduleIterAlg: [4]
+      - PrefetchLocalRead: [1]
+      - PrefetchGlobalRead: [2]
+      - StoreRemapVectorWidth: [0]
+      - GlobalSplitU: [1]
+      - GlobalSplitUAlgorithm: [MultipleBuffer]
+      - GlobalReadVectorWidthA: [-1]
+      - GlobalReadVectorWidthB: [-1]
+      - VectorWidthA: [-1]
+      - VectorWidthB: [4]
+      - LDSSegmentInterleave: [0]
+      - LocalReadVectorWidth: [-1]
+      - 1LDSBuffer: [0]
+      - SourceSwap: [true]
+      - WorkGroupMapping: [1]
+      - StoreVectorWidth: [-1]
+      - NumElementsPerBatchStore: [16]
+      - GroupLoadStore: [true]
+      - InterleaveAlpha: [2]
+      - WavefrontSize: [32]
+      - ExpandPointerSwap: [false]
+      - CompactLoopStore: [false]
+      - PreloadKernArgs: [true]
+      - ClusterDim:
+        - [1, 1]
+      - InitCIterWmma: [1]
+      - SwInstructionPrefetch: [1]
+      - PrefetchGL2: [2]
+      - ClusterAIDMapping: [-2]
+      - LDSSegmentBRotate: [0]
+      - WeaveStoreInNll: [true]
+      BenchmarkForkParameters: null
+      JoinParameters: null
+      BenchmarkJoinParameters: null
+      BenchmarkFinalParameters:
+      - ProblemSizes:
+        - Exact: [512, 512, 1, 512]
+        - Exact: [512, 512, 1, 768]
+        - Exact: [520, 264, 1, 1000]
+        - Exact: [512, 512, 2, 1024]
+        - Exact: [256, 256, 1, 256]
   # G6a bf16 TDMStoreInst, HalfPLR 2
   - - {Activation: false, ActivationType: hipblaslt_all, Batched: true, ComputeDataType: 0, DataType: 7, DestDataType: 7, HighPrecisionAccumulate: true,
       OperationType: GEMM, SupportUserArgs: true, TransposeA: true, TransposeB: false, UseBeta: true, UseBias: 0, UseScaleAlphaVec: 0}
