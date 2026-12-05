@@ -351,8 +351,8 @@ def _weaveEpilogueOk(writer, kernel, skipLabel, isLongBranch):
   return module
 
 
-def _releaseEpilogueRegs(writer):
-  if writer.states.weaveEpilogueRegs:
+def _releaseEpilogueRegs(writer, checkIn=True):
+  if writer.states.weaveEpilogueRegs and checkIn:
     base, regs = writer.states.weaveEpilogueRegs
     writer.sgprPool.checkIn(base)
   writer.states.weaveEpilogueRegs = None
@@ -417,7 +417,7 @@ def _weaveOkCheck(writer, kernel, skipLabel, isLongBranch):
   module.addComment1("%s: weave_ok = no run-time epilogue, GSU == 1, beta == 0, no M / N edge, no K tail" % WEAVE_KEY)
   # First, on the registers loaded at the NLL start, which go back to the pool before the other terms take theirs.
   module.add(_weaveEpilogueOk(writer, kernel, skipLabel, isLongBranch))
-  _releaseEpilogueRegs(writer)
+  _releaseEpilogueRegs(writer, checkIn=False)  # weaveSplit returned them to the pool before the body
   with writer.allocTmpSgpr(4, tag="weaveOkCheck") as tmpSgprInfo:
     tmpSgpr = tmpSgprInfo.idx
 
@@ -992,6 +992,10 @@ def weaveSplit(writer, kernel, tPA, tPB, lastSubIter):
   which the weave path copies."""
   module = Module("WeaveNLL split")
   skipLabel = Label(WEAVE_SKIP_LABEL, "")
+  # The epilogue kernargs are dead once weave_ok (emitted first) has compared them: the body may take their
+  # registers, or its store kernargs miss the slots the ordinary path gives them (T36).
+  if writer.states.weaveEpilogueRegs:
+    writer.sgprPool.checkIn(writer.states.weaveEpilogueRegs[0])
   body = _weaveBody(writer, kernel, tPA, tPB, lastSubIter)
   isLongBranch = countInstruction(body) > _SHORT_BRANCH_MAX_INSTS
   module.add(_weaveOkCheck(writer, kernel, skipLabel, isLongBranch))
