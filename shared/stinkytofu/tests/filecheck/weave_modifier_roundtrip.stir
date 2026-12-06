@@ -1,0 +1,15 @@
+# Copyright Advanced Micro Devices, Inc., or its affiliates.
+# SPDX-License-Identifier: MIT
+# RUN: %stinkytofu-opt --arch gfx1250 %s --print-output
+#
+# mod.keep_order survives parse -> print (ModifierSerializer).
+
+# CHECK-LABEL: @weave_modifiers
+# CHECK: "st.ds_load_b128"(v16){{.*}}mod.keep_order = { }
+# CHECK: "st.buffer_store_b32"(v13, off, s[60:63], s46){{.*}}mod.keep_order = { }
+
+st.func @weave_modifiers() {
+^entry:
+  v[0:3] = "st.ds_load_b128"(v16) { issueCycles = 1, latencyCycles = 56, mod.ds = { na = 1, offset = 0, gds = false }, mod.keep_order = { } }
+  "st.buffer_store_b32"(v13, off, s[60:63], s46) { issueCycles = 1, latencyCycles = 1, mod.keep_order = { } }
+}
