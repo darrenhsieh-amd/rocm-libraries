@@ -524,6 +524,12 @@ bool serializeVisit(const MemTokenData& mod, std::ostream& os) {
     return true;
 }
 
+// KeepOrderData
+bool serializeVisit(const KeepOrderData&, std::ostream& os) {
+    os << ", mod.keep_order = { }";
+    return true;
+}
+
 // GirActionData
 GirActionKind parseGirActionKind(const std::string& kind) {
     if (kind == "ds") return GirActionKind::Ds;
@@ -593,7 +599,8 @@ bool ModifierSerializer::serialize(const Modifier& mod, std::ostream& os) {
                           DPPModifiers, VOP3Modifiers, VOP3PModifiers, True16Modifiers, EXEC, VCC,
                           SWaitCntData, SWaitTensorCntData, SWaitAsyncCntData, SWaitStoreCntData,
                           SDelayAluData, SWaitAluData, MFMAModifiers, MatrixFmtModifiers,
-                          MemTokenData, LabelData, CallTargetData, GirActionData>(mod, os);
+                          MemTokenData, KeepOrderData, LabelData, CallTargetData, GirActionData>(
+        mod, os);
 }
 
 /*
@@ -752,6 +759,8 @@ void deserializeVisit(StinkyInstruction* inst, const std::string& attrKey,
         if (fields.contains("tokens")) {
             inst->addModifier(MemTokenData(getIntVector(fields, "tokens")));
         }
+    } else if (attrKey == "mod.keep_order") {
+        inst->addModifier(KeepOrderData());
     } else if (attrKey == "mod.gir_action") {
         // The contract parser rejects a malformed record, so the modifier reader must too: an
         // action that defaults to 0 or a kind that falls back to Other would be a DIFFERENT

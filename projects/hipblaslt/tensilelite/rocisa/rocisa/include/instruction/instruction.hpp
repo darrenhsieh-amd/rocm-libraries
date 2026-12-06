@@ -206,6 +206,8 @@ namespace rocisa
         std::string                   instStr;
         bool                          outputInlineAsm;
         std::shared_ptr<MemTokenData> m_memToken;
+        // StinkyTofu's DAG scheduler leaves a basic block holding this instruction in program order.
+        bool m_keepOrder = false;
         // Complete GIR semantic action record carried with every physical realization.
         std::shared_ptr<GirActionData> m_girAction;
 
@@ -225,6 +227,7 @@ namespace rocisa
             , outputInlineAsm(other.outputInlineAsm)
             , m_memToken(other.m_memToken ? std::make_shared<MemTokenData>(*other.m_memToken)
                                           : nullptr)
+            , m_keepOrder(other.m_keepOrder)
             , m_girAction(other.m_girAction ? std::make_shared<GirActionData>(*other.m_girAction)
                                             : nullptr)
         {
