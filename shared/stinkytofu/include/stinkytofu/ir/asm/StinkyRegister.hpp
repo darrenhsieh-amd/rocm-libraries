@@ -388,12 +388,6 @@ inline bool isPseudoReg(const StinkyRegister& reg) {
     return reg.reg.type >= RegType::PSEUDO_START;
 }
 
-/// An LDS memory-token pseudo register (MemTokenData). Code that reads a pseudo register's index
-/// as an LDS slot must ask this, not isPseudoReg: RegType::GMEM indexes another namespace.
-inline bool isLdsPseudoReg(const StinkyRegister& reg) {
-    return reg.dataType == StinkyRegister::Type::Register && reg.reg.type == RegType::LDS;
-}
-
 }  // namespace stinkytofu
 
 // Hash specialization for StinkyRegister (required for std::unordered_map)

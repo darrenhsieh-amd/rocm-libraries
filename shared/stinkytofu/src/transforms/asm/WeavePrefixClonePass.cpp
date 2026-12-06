@@ -69,7 +69,7 @@ BasicBlock* findBlock(Function& func, const std::string& label) {
 void retagLdsReads(StinkyInstruction& inst) {
     if (!isDSRead(inst)) return;
     for (size_t i = 0; i < inst.getSrcRegs().size(); ++i)
-        if (isLdsPseudoReg(inst.getSrcRegs()[i]))
+        if (isPseudoReg(inst.getSrcRegs()[i]))
             inst.setSrcReg(i, StinkyRegister(RegType::LDS, kCloneLdsToken, 1));
     if (auto* token = inst.getModifier<MemTokenData>()) token->tokens = {kCloneLdsToken};
 }

@@ -1311,7 +1311,6 @@ void applyLogicalPayload(LogicalInstruction* logical, const rocisa::Instruction*
     }
 
     if (auto memToken = inst->getMemToken()) logical->memtoken = memToken->tokens;
-    if (!inst->getGmemTokens().empty()) logical->gmemtoken = inst->getGmemTokens();
     logical->keeporder = inst->m_keepOrder;
     // The action has to survive the logical detour; the frame passes read it off the asm.
     if (auto girAction = inst->getGirActionData())
@@ -1692,8 +1691,6 @@ static std::shared_ptr<StinkyAsmModule> toStinkyTofuModule(
         if (auto memToken = inst->getMemToken()) {
             stinkyInst->addModifier<MemTokenData>(MemTokenData{memToken->tokens});
         }
-        if (!inst->getGmemTokens().empty())
-            stinkyInst->addModifier<GmemTokenData>(GmemTokenData{inst->getGmemTokens()});
         if (inst->m_keepOrder) stinkyInst->addModifier<KeepOrderData>(KeepOrderData{});
         auto girAction = inst->getGirActionData();
         if (girAction) {

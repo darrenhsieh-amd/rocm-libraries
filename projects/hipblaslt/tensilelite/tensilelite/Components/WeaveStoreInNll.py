@@ -61,8 +61,6 @@ _WMMA = (MFMAInstruction, MXMFMAInstruction)
 WEAVE_SUMMATION_END_LABEL = "Summation_End_WeaveNLL"
 WEAVE_SKIP_LABEL = "WeaveNLL_End"
 WEAVE_SHARED_LABEL = "WeaveNLL_Shared"
-# GmemTokenData of the weave path's D stores: StinkyTofu schedules them freely (no region cut), in their order.
-_GMEM_TOKEN_D = 0
 # s_cbranch reaches +-32K instructions; past this size the skip branch goes long.
 _SHORT_BRANCH_MAX_INSTS = 16384
 
@@ -782,26 +780,7 @@ def _weave(kernel, copy, units, ready, tail, tag, window):
   flushStores()
   for it in tail:
     module.add(it)
-  # The stores are no scheduling region cut in StinkyTofu (GmemTokenData), so it places them among the WMMAs. Their
-  # memory is touched by nothing else here; an EXEC write would be, so then they keep cutting.
-  items = module.flatitems()
-  if any(_writesExec(it) for it in items):
-    module.addComment0("%s: EXEC is written here; the stores stay scheduling region cuts" % WEAVE_KEY)
-  else:
-    for it in items:
-      if isinstance(it, MUBUFStoreInstruction):
-        it.setGmemTokens([_GMEM_TOKEN_D])
   return module
-
-
-def _writesExec(item) -> bool:
-  if not isinstance(item, Instruction):
-    return False
-  m = re.match(r"\s*(\S+)\s+([^,\s]+)", str(item))
-  if m is None:
-    return False
-  mnemonic, dst = m.group(1), m.group(2)
-  return dst.startswith("exec") or "cmpx" in mnemonic or "saveexec" in mnemonic
 
 
 def _persistentWeaveOk(writer, kernel, tmpSgpr, skipLabel, branchScc0, branchScc1):

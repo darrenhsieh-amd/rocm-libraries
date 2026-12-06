@@ -51,12 +51,6 @@ static int requiredMsbOf(const StinkyInstruction& inst) {
     return hasVgpr ? setVal : -1;
 }
 
-// A store never crosses another store: one with GmemTokenData is no side effect for the
-// scheduler, but the store order here stays as the code generator chose it.
-static bool isBlockingForStore(const StinkyInstruction& cand) {
-    return hasSideEffect(cand) || isGmemTokenStore(cand);
-}
-
 // Sink one store past following VALU ops; returns how many were crossed.
 // msbGuard: stop before straddling an s_set_vgpr_msb/frames flip.
 static unsigned sinkOneStore(BasicBlock& bb, BasicBlock::iterator storeIt, unsigned targetValu,
@@ -96,7 +90,7 @@ static unsigned sinkOneStore(BasicBlock& bb, BasicBlock::iterator storeIt, unsig
         if (!instPtr) break;
         StinkyInstruction& cand = *instPtr;
 
-        if (isBlockingForStore(cand) && !isCrossableWait(store, cand, crossLoadcnt, crossAsyncCnt))
+        if (hasSideEffect(cand) && !isCrossableWait(store, cand, crossLoadcnt, crossAsyncCnt))
             break;
 
         // WAR/WAW: candidate writes a reg the store reads → cannot sink past it.
@@ -164,7 +158,7 @@ static bool groupOneStore(BasicBlock& bb, BasicBlock::iterator anchorIt,
         auto* p = dyn_cast<StinkyInstruction>(it.getNodePtr());
         if (!p) return false;
         StinkyInstruction& cand = *p;
-        if (isBlockingForStore(cand) && !isCrossableWait(store, cand, crossLoadcnt, crossAsyncCnt))
+        if (hasSideEffect(cand) && !isCrossableWait(store, cand, crossLoadcnt, crossAsyncCnt))
             return false;
         if (hasDestSourceOverlap(cand, readUnits))
             return false;  // WAR: store reads a reg cand writes

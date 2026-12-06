@@ -413,9 +413,6 @@ StinkyInstruction* createAsmFromIR(LogicalInstruction* irInst, GfxArchID arch) {
     if (irInst->memtoken.has_value()) {
         asmInst->addModifier<MemTokenData>(MemTokenData{irInst->memtoken.value()});
     }
-    if (irInst->gmemtoken.has_value()) {
-        asmInst->addModifier<GmemTokenData>(GmemTokenData{irInst->gmemtoken.value()});
-    }
     if (irInst->keeporder) asmInst->addModifier<KeepOrderData>(KeepOrderData{});
     if (irInst->longBranchLabel.has_value()) {
         // s_setpc_b64 long-branches jump to a compile-time-known label via a
