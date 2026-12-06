@@ -63,12 +63,6 @@ WEAVE_SKIP_LABEL = "WeaveNLL_End"
 WEAVE_SHARED_LABEL = "WeaveNLL_Shared"
 # GmemTokenData of the weave path's D stores: StinkyTofu schedules them freely (no region cut), in their order.
 _GMEM_TOKEN_D = 0
-import os  # DEV-ONLY knobs for A/B experiments; remove before review.
-_DEV_INTERLEAVE = os.environ.get("WEAVE_DEV_NO_INTERLEAVE") is None
-_DEV_PREP_AFTER = os.environ.get("WEAVE_DEV_PREP_AFTER") is not None
-# Dev override of the number of batches whose data VGPRs stay held (storeDataVgprRing; default from the window).
-_DEV_RING = int(os.environ.get("WEAVE_DEV_RING", "0"))  # DEV-ONLY env override; remove before review
-_DEV_NO_CVT_HOLD = os.environ.get("WEAVE_DEV_NO_CVT_HOLD") is not None  # DEV-ONLY A/B of the T28 cvt move; remove before review
 # s_cbranch reaches +-32K instructions; past this size the skip branch goes long.
 _SHORT_BRANCH_MAX_INSTS = 16384
 
@@ -756,7 +750,7 @@ def _weave(kernel, copy, units, ready, tail, tag, window):
       compute += units[idx][0] + (units[idx][1] if idx == 0 else [])
     # A buffer_store followed by a VGPR-MSB switch (the next WMMA) costs an s_wait_xcnt 0 (~60 clk); with no SrdD
     # step behind the last store, the window's last VALU (its cvt, same VGPR banks) goes there instead.
-    held = compute[-1:] if pending and not _DEV_NO_CVT_HOLD and _storesEndBare(units, pending) \
+    held = compute[-1:] if pending and _storesEndBare(units, pending) \
       and _canFollowStores(compute[-1:], units, pending) else []
     for it in compute[:len(compute) - len(held)]:
       module.add(it)
@@ -773,7 +767,7 @@ def _weave(kernel, copy, units, ready, tail, tag, window):
     if n == len(wmmaIdx) - 1:
       break
     win = []
-    while len(win) < window and _DEV_INTERLEAVE and nextUnit < len(units) and ready[nextUnit] < n:
+    while len(win) < window and nextUnit < len(units) and ready[nextUnit] < n:
       win.append(nextUnit)
       nextUnit += 1
     if win:
@@ -864,7 +858,7 @@ def _weavePath(writer, kernel, tPA, tPB, lastSubIter, oddWave=False):
   try:
     copy = deepcopy(lastSubIter)
     suffix = "_Odd" if oddWave else ""
-    dead = _deadVgprRanges(writer, kernel, lastSubIter) if not _DEV_PREP_AFTER else None
+    dead = _deadVgprRanges(writer, kernel, lastSubIter)
     prep = Module("WeaveNLL store prep")
     endLabel = WEAVE_SUMMATION_END_LABEL + suffix
     if dead is None:
@@ -903,12 +897,11 @@ def _weavePath(writer, kernel, tPA, tPB, lastSubIter, oddWave=False):
                                         _wmmaAccTilePos(kernel, (copy or lastSubIter).flatitems()), oddWave)
       # One element per batch, so every store is its own unit (two for 16-bit inputs, which pack pairs).
       srcType = kernel["ProblemType"]["DataType"]
-      kernel["NumElementsPerBatchStore"] = int(os.environ.get("WEAVE_DEV_NEPBS", "0")) or \
-        (2 if (srcType.isHalf() or srcType.isBFloat16()) else 1)  # DEV-ONLY env override; remove before review
+      kernel["NumElementsPerBatchStore"] = 2 if (srcType.isHalf() or srcType.isBFloat16()) else 1
       # Every store is woven on its own, so no CompactLoopStore loop here (the ordinary path keeps it).
       kernel["CompactLoopStore"] = False
       # Three windows of data VGPRs: one being computed, one waiting to store, one in flight (_weave).
-      writer.states.storeDataVgprRing = _DEV_RING or max(4, 3 * -(-window // kernel["NumElementsPerBatchStore"]))
+      writer.states.storeDataVgprRing = max(4, 3 * -(-window // kernel["NumElementsPerBatchStore"]))
       writer.states.weaveFullTileStore = True
       storeModule, _ = writer.globalWriteElements(kernel, tPA, tPB, [fullVws[0]], [gwvw], [elements[0]],
                                                   [ordered], noGSUBranch=True, applyAlpha=True,
