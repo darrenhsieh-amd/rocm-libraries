@@ -24,7 +24,7 @@
 import re
 from functools import lru_cache
 
-from ..Common.Constants import MAX_FILENAME_LENGTH
+from ..Common.Constants import MAX_FILENAME_LENGTH, WEAVE_STORE_IN_NLL
 from ..Common.RequiredParameters import getRequiredParametersMin, getRequiredParametersFull
 from ..Common.Utilities import isMxf4SubtilePath, printWarning, storeCachelineAlignEnabled
 from ..Common.ValidParameters import parseStinkyTofuRegisterAllocation
@@ -272,6 +272,10 @@ def _getName(state, requiredParameters: frozenset, splitGSU: bool, ignoreInterna
                       and bool(state.get("UseSubtileImpl", False)))
     if not isMxf4SubtilePath(state) and not plsinReachable:
       requiredParametersTemp.discard("PostLoopStoreInNll")
+
+    # The weave store changes codegen only when it is on; naming it at 0 would rename every kernel.
+    if not state.get(WEAVE_STORE_IN_NLL, False):
+      requiredParametersTemp.discard(WEAVE_STORE_IN_NLL)
 
     if ignoreInternalArgs:
       # In split mode, GSU>1 and auto GSU use the distinct GSUM kernel name.

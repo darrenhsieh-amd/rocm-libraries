@@ -1987,7 +1987,7 @@ class GlobalWriteBatchWriter:
 
     if self.kernel["_GlobalAccumulation"] != 'MultipleBuffer':
       if self.kernel["ProblemType"]["DestDataType"].isBFloat16() and self.kernel["ProblemType"]["HighPrecisionAccumulate"] \
-          and not self._pairedStoreClobbersBf16Consts():
+          and not self._pairedStoreClobbersBf16Consts() and not self._weaveBf16ConstsUnread():
         module.add(VMovB32(vgpr(self.cvtVgprStruct.vgprBf16Mask), "0xffff0000", comment="mask for pack two bfloat16 element to 32bit" ))
         module.add(VMovB32(vgpr(self.cvtVgprStruct.vgprFp32Nan), "0x7fff0000", comment="fp32 Nan" ))
         module.add(VMovB32(vgpr(self.cvtVgprStruct.vgprBf16Inc), "0x7fff", comment="rounding bias for bfloat16" ))
@@ -2110,7 +2110,7 @@ class GlobalWriteBatchWriter:
       # Compute bpe scale shift once (compile-time constant); used inside
       # _emit16bitSubtilePairedStore to adjust addrDVgpr inline without
       # modifying it in place, so no restore loop is needed after the stores.
-    elif self.kernel["_GlobalAccumulation"] != 'MultipleBuffer':
+    elif self.kernel["_GlobalAccumulation"] != 'MultipleBuffer' and not self._weaveConvertConstsSet():
       if self.kernel["ProblemType"]["DestDataType"].isFloat8_fnuz() and self.kernel["ProblemType"]["HighPrecisionAccumulate"]:
         module.add(VMovB32(vgpr(self.cvtVgprStruct.vgprFp8NanInf), "0x207", comment="Nan and +/- inf" ))
         module.add(VMovB32(vgpr(self.cvtVgprStruct.vgprFp8Max), "0x43700000", comment="Fp8 Max value 240 as float32" ))
@@ -3038,6 +3038,18 @@ class GlobalWriteBatchWriter:
             and bool(self.kernel.get("UseSubtileImpl"))
             and not self.beta
             and not self.loadE)
+
+  def _weaveConvertConstsSet(self):
+    """True in the WeaveStoreInNll store after its first batch: the fp8 / bf8 convert constants batch 0 wrote are still
+    in place (their VGPRs are held for the whole store, nothing else writes them, EXEC does not change)."""
+    return bool(getattr(self.parentWriter.states, "weaveFullTileStore", False)) and self.batchIdx > 0
+
+  def _weaveBf16ConstsUnread(self):
+    """True in the WeaveStoreInNll store when the bf16 software-rounding constants have no reader: it has no
+    beta / E convert, and with HasBF16CVT the pack is the native v_cvt_pk, which takes no constant."""
+    return (bool(getattr(self.parentWriter.states, "weaveFullTileStore", False))
+            and not self.beta and not self.loadE
+            and self.parentWriter.states.asmCaps["HasBF16CVT"])
 
   def _fusedFullTileNoGuards(self):
     """True inside the branch-free FULL-TILE fused NLL store: every per-store bounds
