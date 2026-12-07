@@ -561,7 +561,7 @@ class StateValues:
   subtileHoistedAddrArm: int             = -1
   subtileStoreArmId: int                 = 0       # bumped per StoreState (store arm)
   storeDataVgprRing: int                = 0       # batches whose store data VGPRs StoreState holds (0: none)
-  weaveFullTileStore: bool               = False   # WeaveStoreInNll store: full tile, beta 0
+  weaveFullTileStore: bool               = False   # WeaveStoreInNll store: StreamK owner tile, no partials / fixup
   weaveEpilogueRegs: object              = None    # WeaveStoreInNll: (base, [(name, sgpr, dwords)]) loaded at the NLL start
   weaveStoreSgprsLoaded: bool            = False   # WeaveStoreInNll: store kernargs loaded at the NLL start
   weaveTdmSetup: object                  = None    # WeaveStoreInNll + TDMStoreInst: Module that takes the store setup
@@ -12687,7 +12687,8 @@ class KernelWriter(PersistentKernelState, StreamKKernelState, metaclass=abc.ABCM
     # unconditional branch / end of program).
     forwardBranchStates = {}
     fallthroughDead = False
-    unconditionalEndClassNames = unconditionalBranchClassNames + ("SEndpgm",)
+    # SLongBranch* are Modules, so the walk only sees their leaves: s_setpc_b64 is the jump.
+    unconditionalEndClassNames = unconditionalBranchClassNames + ("SEndpgm", "SSetPCB64")
 
     def _mergeBranchStates(dst, src):
         # Tokens whose state differs between two incoming edges are dropped, so
