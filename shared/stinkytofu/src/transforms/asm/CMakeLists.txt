@@ -41,6 +41,7 @@ target_sources(stinkytofu_objs PRIVATE
     StinkyRemoveNopPass.cpp
     StinkyBuildImplicitDependencyPass.cpp
     RegionClonePass.cpp
+    WeavePrefixClonePass.cpp
     MemTokenConsistencyCheckPass.cpp
     InsertVgprMsbPass.cpp
     InsertInitialUnclausedVmemPass.cpp
