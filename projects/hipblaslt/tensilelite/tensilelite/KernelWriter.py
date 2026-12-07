@@ -564,6 +564,9 @@ class StateValues:
   weaveFullTileStore: bool               = False   # WeaveStoreInNll store: StreamK owner tile, no partials / fixup
   weaveEpilogueRegs: object              = None    # WeaveStoreInNll: (base, [(name, sgpr, dwords)]) loaded at the NLL start
   weaveStoreSgprsLoaded: bool            = False   # WeaveStoreInNll: store kernargs loaded at the NLL start
+  weaveOptNll: bool                      = False   # WeaveStoreInNll: OptNLL has its split (the ordinary one stores x alpha)
+  weaveOptNllOnly: bool                  = False   # WeaveStoreInNll: every OptNLL tile weaves (no OptNLL store)
+  weaveOptNllLent: object                = None    # WeaveStoreInNll: lent SGPR variables at the OptNLL start
   weaveTdmSetup: object                  = None    # WeaveStoreInNll + TDMStoreInst: Module that takes the store setup
   weaveTdmFolds: object                  = None    # WeaveStoreInNll + TDMStoreInst: {64 KiB step: VGPR = staged base + step}
   weaveIterSgpr: object                  = None    # WeaveStoreInNll + HalfPLR: SGPR the loop copies compare LoopCounterL with
@@ -4529,8 +4532,9 @@ class KernelWriter(PersistentKernelState, StreamKKernelState, metaclass=abc.ABCM
                       module, NLLlast=NLLlast, tailloopInNll=useTailloopInNll, isNLLorNGLL=True)
       if weave and u == kernel["LoopIters"] - 1:
         # Full tiles with beta 0 branch off here into their own copy of this sub-iteration.
-        module.add(weaveSplit(self, kernel, tensorParametersA, tensorParametersB, subIterCode))
-      module.add(subIterCode)
+        module.add(weaveSplit(self, kernel, tensorParametersA, tensorParametersB, subIterCode, weave))
+      if not (weave == "opt" and self.states.weaveOptNllOnly and u == kernel["LoopIters"] - 1):
+        module.add(subIterCode)
       self.states.SubTileIdx = (self.states.SubTileIdx + 1) % kernel["numSubTiles"]
       pack[packIdx] = Module()
       packPre[packPreIdx] = Module()
@@ -4663,7 +4667,7 @@ class KernelWriter(PersistentKernelState, StreamKKernelState, metaclass=abc.ABCM
     # generate no Load Loop Body code
     weave = weaveInThisNll(kernel, isOptNLL, isNGLL, NLLindex, NLLnum, useTailloopInNll)
     if weave:
-      module.add(weaveEpilogueLoad(self, kernel))
+      module.add(weaveEpilogueLoad(self, kernel, weave))
     module.add(self.noLoadLoopBody(kernel, tensorParametersA, tensorParametersB, pack, packPre, isOptNLL, isNGLL, NLLfirst, NLLlast, NLLindex=NLLindex, \
                                    NLLnum=NLLnum, useTailloopInNll=useTailloopInNll, remainPgr=remainPgr, weave=weave))
 

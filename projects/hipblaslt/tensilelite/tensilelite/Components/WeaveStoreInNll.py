@@ -12,9 +12,13 @@ copy of that sub-iteration, with the store of every B tile placed after the WMMA
   last sub-iteration copy + D store  -->  kernel end
 
 weave_ok is decided at run time per workgroup: GSU == 1, beta == 0, the tile is not on an M or N edge,
-and K needs no tail loop. Every other tile keeps today's path. The weave path replaces OptNLL, so the
-solution turns OptNoLoadLoop off when the key is on. Behind one store prep the weave path has two stores, picked by
-alpha == 1 (with ScaleAB alpha x scaleA x scaleB): W_a1 without the alpha multiply, W_aN with it.
+and K needs no tail loop. Every other tile keeps today's path.
+
+OptNLL stays. Its guard already holds GSU == 1, beta == 0, alpha == 1, no edge and no K tail, so it gets its own split
+in front of its last sub-iteration, with only the run-time epilogue left to check: those tiles weave without the alpha
+multiply (W_a1); the rest keep the OptNLL store. The split in the ordinary NLL then stores with alpha (W_aN). Without an
+OptNLL (none generated, HalfPLR 1 / 2) one store prep is followed by both stores, picked by alpha == 1 (with ScaleAB
+alpha x scaleA x scaleB).
 
 HalfPLR (1 or 2) has no NLL: the main loop's last k step plays its part. A workgroup that weaves leaves the loop one
 k step early, at the loop's own entry / exit tests, so the loop code and its schedule do not change; the weave block
@@ -162,8 +166,8 @@ def weaveRejectReason(state):
 
 
 def assignWeaveStoreInNll(state, reject, printRejectionReason):
-  """Resolve the key once derivation is done: turn it off where it cannot exist, reject what v1
-  does not implement, and turn OptNLL off where it stays on (the weave path replaces it)."""
+  """Resolve the key once derivation is done: turn it off where it cannot exist and reject what v1
+  does not implement. OptNLL stays as the solution has it (weaveInThisNll splits it too)."""
   if not state.get(WEAVE_KEY, False):
     state[WEAVE_KEY] = False
     return
@@ -173,14 +177,14 @@ def assignWeaveStoreInNll(state, reject, printRejectionReason):
   why = weaveRejectReason(state)
   if why is not None:
     reject(state, printRejectionReason, "%s: %s" % (WEAVE_KEY, why))
-    return
-  state["OptNoLoadLoop"] = 0
 
 
-def weaveInThisNll(kernel, isOptNLL, isNGLL, NLLindex, NLLnum, useTailloopInNll) -> bool:
-  """The weave split goes into the ordinary NLL only (not NGLL, OptNLL or a tail loop in the NLL)."""
-  return bool(kernel.get(WEAVE_KEY, False)) and not (isOptNLL or isNGLL or useTailloopInNll) \
-    and NLLindex == NLLnum - 1
+def weaveInThisNll(kernel, isOptNLL, isNGLL, NLLindex, NLLnum, useTailloopInNll):
+  """Where this NLL takes a weave split: "opt" (OptNLL: its tiles weave without alpha), "ord" (the ordinary NLL), or
+  None (NGLL, a tail loop in the NLL, an NLL that is not the last)."""
+  if not kernel.get(WEAVE_KEY, False) or isNGLL or useTailloopInNll or NLLindex != NLLnum - 1:
+    return None
+  return "opt" if isOptNLL else "ord"
 
 
 # Run-time epilogue: features a kernel carries but a call may leave off. The weave path is generated without
@@ -242,15 +246,20 @@ def weaveSharedStoreSgprs(writer, kernel) -> bool:
     and not writer._plsinFusedFlagEligible(kernel)
 
 
-def weaveEpilogueLoad(writer, kernel):
+def weaveEpilogueLoad(writer, kernel, where="ord"):
   """At the start of the NLL that holds the weave split, issue the kernarg loads weave_ok needs, without
   waiting; the NLL sub-iterations in front of the split hide the latency.
 
   Shared (weaveSharedStoreSgprs): release the main-loop SGPRs here instead of in endSummation and load all
   store kernargs into the SGPRs endSummation would have taken; neither endSummation (weave path, ordinary
   path) loads them again. Otherwise (a tail loop still reads main-loop SGPRs): load only the run-time
-  epilogue kernargs into temporaries that go back to the pool after weave_ok."""
+  epilogue kernargs into temporaries that go back to the pool after weave_ok.
+
+  where "opt" (OptNLL, generated on copies of the register pools): no UNDEFs, the ordinary NLL follows in the file; the
+  set of lent SGPR variables is put back when OptNLL ends (weaveOptNllEnd)."""
   writer.states.weaveEpilogueRegs = None
+  if where == "opt":
+    writer.states.weaveOptNllLent = set(writer.states.freeSgprVarPool)
   if weaveSharedStoreSgprs(writer, kernel):
     module = Module("WeaveNLL store kernargs")
     module.addComment1("%s: store kernargs for weave_ok and both paths (no wait here)" % WEAVE_KEY)
@@ -258,7 +267,7 @@ def weaveEpilogueLoad(writer, kernel):
     writer.removeSgprVarFromPool("SrdWS")
     for tc in ("A", "B", "MXSA", "MXSB"):
       writer.removeSgprVarFromPool("GlobalReadIncs%s" % tc)
-    module.add(writer.releasePostLoopSgprs(writer.postLoopKeptSgprs(kernel)))
+    module.add(writer.releasePostLoopSgprs(writer.postLoopKeptSgprs(kernel), emit=(where != "opt")))
     module.addModuleAsFlatItems(writer.loadStoreSgprs(kernel, noSkipLoad=False))
     writer.states.weaveStoreSgprsLoaded = True
     return module
@@ -404,9 +413,15 @@ def _withoutRuntimeEpilogue(writer, kernel):
     kernel["ProblemType"], writer.states.useBias, kernel["ActivationFuncCall"], writer.states.FactorDim = saved
 
 
-def _weaveOkCheck(writer, kernel, skipLabel, isLongBranch):
-  """weave_ok: fall through when this workgroup takes the weave path, else branch to skipLabel."""
+def _weaveOkCheck(writer, kernel, skipLabel, isLongBranch, epilogueOnly=False):
+  """weave_ok: fall through when this workgroup takes the weave path, else branch to skipLabel. epilogueOnly (OptNLL):
+  its guard holds the other terms."""
   module = Module("weave_ok")
+  if epilogueOnly:
+    module.addComment1("%s: weave_ok in OptNLL = no run-time epilogue (the OptNLL guard holds the rest)" % WEAVE_KEY)
+    module.add(_weaveEpilogueOk(writer, kernel, skipLabel, isLongBranch))
+    _releaseEpilogueRegs(writer, checkIn=False)
+    return module
   module.addComment1("%s: weave_ok = no run-time epilogue, GSU == 1, beta == 0, no M / N edge, no K tail" % WEAVE_KEY)
   # First, on the registers loaded at the NLL start, which go back to the pool before the other terms take theirs.
   module.add(_weaveEpilogueOk(writer, kernel, skipLabel, isLongBranch))
@@ -1036,25 +1051,45 @@ def _weaveBody(writer, kernel, tPA, tPB, lastSubIter, alphaMode="N", tag=""):
   return body
 
 
-def weaveSplit(writer, kernel, tPA, tPB, lastSubIter):
+def weaveSplit(writer, kernel, tPA, tPB, lastSubIter, where="ord"):
   """weave_ok check, the weave path, and the label the ordinary path resumes at.
 
-  Emitted in front of the ordinary NLL's last sub-iteration; lastSubIter is that sub-iteration's code,
-  which the weave path copies."""
+  Emitted in front of the NLL's last sub-iteration; lastSubIter is that sub-iteration's code, which the weave path
+  copies. where "opt" (OptNLL, generated first): the store without alpha; when the kernel has no run-time epilogue
+  every OptNLL tile weaves, and its own last sub-iteration and store are left out (weaveOptNllOnly)."""
+  tag = "_Opt" if where == "opt" else ""
   module = Module("WeaveNLL split")
-  skipLabel = Label(WEAVE_SKIP_LABEL, "")
+  skipLabel = Label(WEAVE_SKIP_LABEL + tag, "")
   # The epilogue kernargs are dead once weave_ok (emitted first) has compared them: the body may take their
   # registers, or its store kernargs miss the slots the ordinary path gives them.
   if writer.states.weaveEpilogueRegs:
     writer.sgprPool.checkIn(writer.states.weaveEpilogueRegs[0])
-  # Without an OptNLL in front (it takes the alpha == 1 tiles), alpha == 1 picks the store without alpha.
-  body = _weaveBody(writer, kernel, tPA, tPB, lastSubIter, alphaMode="split")
+  if where == "opt":
+    writer.states.weaveOptNll = True
+    alphaMode = "1"
+    # weave_ok here = the run-time epilogue terms; none compiled in: every OptNLL tile weaves.
+    writer.states.weaveOptNllOnly = not weaveEpilogueTerms(kernel)
+  else:
+    # OptNLL in front takes the alpha == 1 tiles; without one, alpha == 1 picks the store without alpha.
+    alphaMode = "N" if writer.states.weaveOptNll else "split"
+  body = _weaveBody(writer, kernel, tPA, tPB, lastSubIter, alphaMode=alphaMode, tag=tag)
   isLongBranch = countInstruction(body) > _SHORT_BRANCH_MAX_INSTS
-  module.add(_weaveOkCheck(writer, kernel, skipLabel, isLongBranch))
+  module.add(_weaveOkCheck(writer, kernel, skipLabel, isLongBranch, epilogueOnly=(where == "opt")))
   module.add(body)
   module.add(_restoreSymbols(writer, body))
   module.add(skipLabel)
   return module
+
+
+def weaveOptNllEnd(writer):
+  """At the end of OptNLL (its register pools are swapped back): the lent SGPR variables OptNLL's split took back go to
+  the pool again, and the ordinary NLL starts its own kernarg loads."""
+  if writer.states.weaveOptNllLent is not None:
+    writer.states.freeSgprVarPool = writer.states.weaveOptNllLent
+    writer.states.weaveOptNllLent = None
+  writer.states.weaveStoreSgprsLoaded = False
+  writer.states.weaveEpilogueRegs = None
+  writer.states.weaveOptNllOnly = False
 
 
 # HalfPLR: no NLL. The weave path leaves the main loop in front of the last sub-iteration of its last k step.
