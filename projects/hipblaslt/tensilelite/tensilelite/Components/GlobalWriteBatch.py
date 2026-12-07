@@ -1222,7 +1222,10 @@ class GlobalWriteBatchWriter:
     factor_gwvw = 1 if self.factorDim else self.ss.cfg.gwvw
 
     if self.tdmStoreLdsBase is not None and self.batchIdx == 0:
-      module.add(emitTDMStoreSetup(self))
+      # WeaveStoreInNll places the setup itself, in front of the woven sub-iteration.
+      weaveSetup = getattr(self.parentWriter.states, "weaveTdmSetup", None)
+      (weaveSetup if weaveSetup is not None else module).add(
+        emitTDMStoreSetup(self, keepFence=weaveSetup is not None and bool(self.kernel["HalfPLR"])))
       if self.tdmStoreLoadC:
         module.add(emitTDMStoreLoadC(self))
     # CompactLoopStore CLS header (batch 0 only): preamble + sgpr setup + CLS
