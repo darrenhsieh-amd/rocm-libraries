@@ -1,11 +1,11 @@
 # Copyright Advanced Micro Devices, Inc., or its affiliates.
 # SPDX-License-Identifier: MIT
 """WeaveStoreInNll placement helpers on their own (no kernel): stores per WMMA, the store window, where _weave puts
-the store units, and the B-rotate accumulator map."""
+the store units, the B-rotate accumulator map, and the alpha == 1 test in front of the two weave stores."""
 import pytest
 
 from tensilelite.Common.DataType import DataType
-from tensilelite.Components.WeaveStoreInNll import _bRotateAcc, _placeUnits, _weaveWindow, weaveStoresPerWmma
+from tensilelite.Components.WeaveStoreInNll import _alphaIsOne, _bRotateAcc, _placeUnits, _weaveWindow, weaveStoresPerWmma
 
 pytestmark = pytest.mark.unit
 
@@ -53,3 +53,17 @@ def test_b_rotate_acc_maps_half_a_wave_tile():
   # Rotating twice by half the wave tile is the identity.
   for acc in range(0, 8 * 4 * accsPerTile, 5):
     assert _bRotateAcc(kernel, _bRotateAcc(kernel, acc)) == acc
+
+
+@pytest.mark.parametrize("compute, hpa, streamK, code", [
+  ("S", True, 0, ["s_cmp_eq_u32 s[sgprAlpha], 1.0"]),
+  ("H", False, 0, ["s_mov_b32 s10, 0x3c003c00", "s_cmp_eq_u32 s[sgprAlpha], s10"]),  # packed half 1.0
+  ("H", True, 3, ["s_cmp_eq_u32 s[sgprAlpha], 1.0"]),  # persistent HPA half: alpha is fp32
+  ("B", False, 0, ["s_mov_b32 s10, 0x3f803f80", "s_cmp_eq_u32 s[sgprAlpha], s10"]),
+  ("I", False, 0, ["s_cmp_eq_u32 s[sgprAlpha], 1"]),
+  ("D", False, 0, ["s_mov_b32 s10, 0x0", "s_mov_b32 s11, 0x3ff00000", "s_cmp_eq_u64 s[sgprAlpha:sgprAlpha+1], s[10:11]"]),
+], ids=["f32", "f16", "f16_hpa_persistent", "bf16", "i32", "f64"])
+def test_alpha_is_one(compute, hpa, streamK, code):
+  # The same compare as the OptNLL guard's, in the compute type, so W_a1 is taken exactly when OptNLL would be.
+  kernel = {"ProblemType": {"ComputeDataType": DataType(compute), "HighPrecisionAccumulate": hpa}, "StreamK": streamK}
+  assert [str(inst).split("//")[0].strip() for inst in _alphaIsOne(kernel, 10).flatitems()] == code
