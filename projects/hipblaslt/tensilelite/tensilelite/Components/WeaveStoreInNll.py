@@ -49,13 +49,14 @@ from rocisa.container import ContinuousRegister, RegisterContainer, sgpr, vgpr
 from rocisa.functions import scalarStaticDivideAndRemainder
 from rocisa.instruction import CommonInstruction, DSLoadInstruction, DSOrB32, DSStoreInstruction, Instruction, MFMAInstruction, \
   MUBUFStoreInstruction, MXMFMAInstruction, SAndB32, SBranch, SCBranchSCC0, SCBranchSCC1, SCmpEQU32, SCmpEQU64, \
-  SCSelectB32, SLShiftLeftB64, SMinU32, SMulHIU32, SMulI32, SSubU32, SMovB32, SOrB32, SWaitCnt, VMovB32, VMovB64
+  SCSelectB32, SLShiftLeftB64, SMinU32, SMulHIU32, SMulI32, SSubU32, SLongBranchPositive, SMovB32, SOrB32, SWaitCnt, \
+  VMovB32, VMovB64
 
 from ..Activation import ActivationType
 from ..Common.Constants import WEAVE_STORE_IN_NLL
-from ..Common import DataDirection
+from ..Common import DataDirection, persistentSpatialCluster
 from ..Common.ScaleAlphaVec import scaleAlphaSupportsDeviceScalar
-from ..ExecutionPolicy import isPersistent
+from ..ExecutionPolicy import hasStaticAssignment, isPersistent, isStreamK
 from ..KernelWriterModules import accToArchMapper, mapAcctoArchRegs
 
 WEAVE_KEY = WEAVE_STORE_IN_NLL
@@ -160,7 +161,12 @@ def weaveRejectReason(state):
   if pt.get("FusedA2A", "Disabled") != "Disabled":
     return "FusedA2A is not supported"
   if isPersistent(state):
-    return "persistent kernels (StreamK) are not implemented yet"
+    if not isStreamK(state):
+      return "persistent kernels other than StreamK are not implemented"
+    if state["StreamKAtomic"] or not hasStaticAssignment(state):
+      return "StreamK needs StreamKAtomic 0 and the StaticGrid assignment (not SK4 / SK5)"
+    if state.get("PrefetchAcrossPersistent", 0):
+      return "PrefetchAcrossPersistent with StreamK is on hold"
   return None
 
 
@@ -226,9 +232,10 @@ def _storeArgOffsets(writer, kernel, name):
 def weaveSharedStoreSgprs(writer, kernel) -> bool:
   """Whether the store kernargs can be loaded once, at the NLL start, into the SGPRs endSummation would give
   them, and be shared by weave_ok and both paths. Needs every main-loop SGPR dead from the NLL start on: no
-  tail loop or other summation loop after this NLL."""
+  tail loop, other summation loop or next persistent tile after this NLL."""
   return bool(writer.states.numStoreSgprToLoad) and kernel["NoTailLoop"] and not writer.states.tailloopInNll \
-    and not kernel["HalfPLR"] and writer.states.otherSummationLoops == 0 \
+    and not kernel["HalfPLR"] \
+    and not isPersistent(kernel) and writer.states.otherSummationLoops == 0 \
     and writer.states.actualSummationLoops == 1 and not writer.states.rapDeferSgprUndef \
     and not writer._plsinFusedFlagEligible(kernel)
 
@@ -444,6 +451,12 @@ def _weaveOkCheck(writer, kernel, skipLabel, isLongBranch, epilogueOnly=False):
   _releaseEpilogueRegs(writer, checkIn=False)  # weaveSplit returned them to the pool before the body
   with writer.allocTmpSgpr(4, tag="weaveOkCheck") as tmpSgprInfo:
     tmpSgpr = tmpSgprInfo.idx
+
+    def branchScc0(comment):
+      if isLongBranch:
+        return writer.longBranchScc0(skipLabel, posNeg=1, tmpSgprInfo=tmpSgprInfo, comment=comment)
+      return SCBranchSCC0(labelName=skipLabel.getLabelName(), comment=comment)
+
     if kernel["GlobalSplitU"] != 0:
       module.add(SAndB32(dst=sgpr(tmpSgpr), src0=sgpr("GSU"), src1=writer.gsuMaskHex(kernel), comment="Restore GSU"))
       module.add(SCmpEQU32(src0=sgpr(tmpSgpr), src1=1, comment="GSU == 1 ?"))
@@ -459,10 +472,9 @@ def _weaveOkCheck(writer, kernel, skipLabel, isLongBranch, epilogueOnly=False):
       module.add(SCBranchSCC0(labelName=skipLabel.getLabelName(), comment="alpha != 1: the weave store has no alpha multiply"))
     if not _edgeByTdm(kernel):
       module.add(_mAligned(writer, kernel, tmpSgpr))
-      if isLongBranch:
-        module.add(writer.longBranchScc0(skipLabel, posNeg=1, tmpSgprInfo=tmpSgprInfo, comment="M % store width != 0: an edge store would straddle M"))
-      else:
-        module.add(SCBranchSCC0(labelName=skipLabel.getLabelName(), comment="M % store width != 0: an edge store would straddle M"))
+      module.add(branchScc0("M % store width != 0: an edge store would straddle M"))
+    if isPersistent(kernel):
+      module.add(_persistentWeaveOk(writer, kernel, tmpSgpr, skipLabel, branchScc0))
     if not kernel["NoTailLoop"]:
       # Same test as the OptNLL guard: K % DepthU == 0.
       loopChar = writer.states.indexChars[kernel["ProblemType"]["IndicesSummation"][writer.states.unrollIdx]]
@@ -815,6 +827,35 @@ def _weave(kernel, copy, units, ready, tail, tag, window):
   return module
 
 
+def _persistentWeaveOk(writer, kernel, tmpSgpr, skipLabel, branchScc0):
+  """The persistent part of weave_ok: the tile is real, and on StreamK this workgroup owns the whole tile
+  (the post-loop store would take its SK_Store -> beta 0 -> NonEdge path): no parallel reduction, and the
+  workgroup runs the tile from its first iteration to its last. Partials and fix-ups keep their path."""
+  module = Module("weave_ok persistent")
+  if persistentSpatialCluster(kernel):
+    module.add(SCmpEQU32(src0=sgpr("PersistentPhantomTile"), src1=0, comment="phantom tile?"))
+    module.add(branchScc0("phantom tiles skip the store"))
+  if isStreamK(kernel):
+    # Parallel reduction (the GSU0 store) = AddressFlags == 0 and skTiles != 1.
+    notParallel = Label(writer.labels.getNameInc("WeaveNLL_NotParallelReduction"), "")
+    module.add(SCmpEQU64(src0=sgpr("AddressFlags", 2), src1=hex(0), comment="synchronizer?"))
+    module.add(SCBranchSCC0(labelName=notParallel.getLabelName(), comment="AddressFlags != 0: not a parallel reduction"))
+    sSkt = writer.acquirePersistentConstSgpr(kernel, "skTiles")
+    module.add(writer.readbackPersistentConst(kernel, sSkt, "skTiles"))
+    module.add(SCmpEQU32(src0=sgpr(sSkt), src1=1, comment="skTiles == 1 ?"))
+    writer.releasePersistentConstSgpr(sSkt)
+    module.add(branchScc0("parallel reduction: keep its store"))
+    module.add(notParallel)
+    module.add(SCmpEQU32(src0=sgpr("StreamKLocalStart"), src1=0, comment="does wg start tile?"))
+    module.add(branchScc0("not the first part of the tile"))
+    sIpt = writer.acquirePersistentConstSgpr(kernel, "ItersPerTile")
+    module.add(writer.readbackPersistentConst(kernel, sIpt, "ItersPerTile"))
+    module.add(SCmpEQU32(src0=sgpr("StreamKLocalEnd"), src1=sgpr(sIpt), comment="does wg finish tile?"))
+    writer.releasePersistentConstSgpr(sIpt)
+    module.add(branchScc0("not the last part of the tile"))
+  return module
+
+
 def _alphaIsOne(kernel, tmpSgpr):
   """SCC = (alpha == 1): the OptNLL guard's compare in the compute type (complex is rejected)."""
   module = Module("WeaveNLL alpha == 1 ?")
@@ -883,7 +924,13 @@ def _weaveStore(writer, kernel, tPA, tPB, lastSubIter, copy, oddWave, edge):
   units, tail = _storeUnits(storeModule, len(ready), sOff)
   module.add(_weave(kernel, copy, units, ready, tail, "O" if oddWave else "E", window))
   writer.cleanupGlobalWrite(kernel)
-  module.add(writer.functionEnd(kernel, addLabel=False))
+  if isPersistent(kernel):
+    # Next tile: the same loop close the post-loop store reaches.
+    with writer.allocTmpSgpr(3, tag="weaveLoopClose") as tmpSgprInfo:
+      module.add(SLongBranchPositive(Label("PersistentLoopClose", ""), tmpSgprInfo,
+                                     comment="%s: next persistent tile" % WEAVE_KEY))
+  else:
+    module.add(writer.functionEnd(kernel, addLabel=False))
   return module
 
 
@@ -925,7 +972,7 @@ def _weavePath(writer, kernel, tPA, tPB, lastSubIter, oddWave=False, tag=""):
       prep.add(writer.endSummation(kernel, tPA, tPB, False, endLabel, isOptNLL=False))
     if not writer.states.doShadowInit:
       # No shadow init: SrdD is not set up yet. Beta is 0, so only D. The post-loop copy undefines.
-      # weave_ok holds GSU == 1, so no multiple / split buffer offset.
+      # weave_ok holds GSU == 1 and no StreamK parallel reduction, so no multiple / split buffer offset.
       prep.add(writer.globalWriteWorkGroupInit(kernel, skipUndefine=True, channels=["D"],
                                                labelSuffix="_WeaveNLL" + suffix, noMultipleBuffer=True))
     with _withoutRuntimeEpilogue(writer, kernel):
