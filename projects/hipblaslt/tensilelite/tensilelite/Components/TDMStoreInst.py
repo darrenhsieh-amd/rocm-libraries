@@ -60,6 +60,7 @@ from rocisa.instruction import DSLoadD16HIU16, DSLoadU8, SAddCU32, SAddU32, SCBr
   SWaitTensorcnt, VAddU32, VLShiftLeftB32, VMulLOU32, VReadfirstlaneB32, VSubU32
 
 from ..AsmMemoryHelpers import DS_STORE_WIDTHS, dsLoad, dsStore, isLdsNoopAtomicIsa, ldsNoopAtomic, stinkyTofuSchedules
+from ..Common.Constants import WEAVE_KEPT_BARRIER
 from ..Common import persistentSpatialCluster
 from ..ExecutionPolicy import isPersistent
 from ..SolutionStructs.Problem import isFusedA2A
@@ -389,13 +390,16 @@ def _cLoadNoopAtomic(gwb, saveExec) -> Module:
                        "no-op atomic before the TDM load of C", stinkyTofuSchedules(gwb.kernel))
 
 
-def emitTDMStoreSetup(gwb) -> Module:
+def emitTDMStoreSetup(gwb, keepFence=False) -> Module:
   """Fence the main-loop LDS and compute this thread's byte address in the staged D tile.
 
   The tile is staged M-contiguous, its columns tdmStorePitch elements apart, from LDS offset _TDMStoreLdsOffset,
   after the epilogue vectors. It lies over the main-loop buffers, so every wave is fenced here before the staged
   tile is written; in-flight tensor_load_to_lds are drained first when A or B is loaded with them. On ISA 12.5
   (isLdsNoopAtomicIsa) a block that loads C runs the LDS no-op atomic (_cLoadNoopAtomic) before the fence.
+  keepFence: the barrier planner cannot see the LDS reads in front of it (the HalfPLR weave path, whose copy of
+  the loop StinkyTofu adds later), so the barrier is marked for it to keep. It has no memory token: StinkyTofu
+  then drains every DS and tensor op in flight in front of it, the copy's local reads included.
   """
   module = Module("TDMStoreSetup")
   kw = gwb.parentWriter
@@ -406,7 +410,8 @@ def emitTDMStoreSetup(gwb) -> Module:
     with kw.allocTmpSgpr(gwb.kernel["WavefrontSize"] // 32, tag="TDMStoreInst load-C no-op atomic exec") as saveExec:
       module.add(_cLoadNoopAtomic(gwb, saveExec.idx))
     module.add(SWaitCnt(dscnt=0, comment="DS stores and the no-op atomic done before the TDM load of C"))
-  module.add(kw._syncThreads(gwb.kernel, "all waves are done with the main-loop LDS"))
+  comment = "all waves are done with the main-loop LDS"
+  module.add(kw._syncThreads(gwb.kernel, "%s: %s" % (WEAVE_KEPT_BARRIER, comment) if keepFence else comment))
   base = gwb.tdmStoreLdsBase
   mt0 = gwb.kernel["MacroTile0"]
   pitch = tdmStorePitch(gwb.kernel)
@@ -450,6 +455,15 @@ def _tdmStoreLdsAddress(gwb, module: Module, coordOffset0, coordOffset1, span=0,
   high, low = tdmStoreLdsSplit(offset, span)
   if not high:
     return gwb.tdmStoreLdsBase, low, folded
+  # WeaveStoreInNll moves the staging stores between the WMMAs and the VALU of later elements, so a shared fold in
+  # tmpVgpr would not hold: each fold gets its own register, set up with the base in front of the woven sub-iteration.
+  weaveFolds = getattr(gwb.parentWriter.states, "weaveTdmFolds", None)
+  if weaveFolds is not None:
+    if high not in weaveFolds:
+      weaveFolds[high] = gwb.parentWriter.vgprPool.checkOut(1, "weaveTdmFold")
+      gwb.parentWriter.states.weaveTdmSetup.add(VAddU32(dst=vgpr(weaveFolds[high]), src0=hex(high),
+                                                        src1=vgpr(gwb.tdmStoreLdsBase), comment="LDS offset above 64 KiB"))
+    return weaveFolds[high], low, folded
   if high != folded:
     # Expert scheduling turns off the hardware VM_VSRC and VA_VDST checks: the fold must not overwrite tmpVgpr before
     # an earlier DS access has read it as its address, and the next DS access reads the new fold.
