@@ -10,7 +10,7 @@ import config_harness
 
 pytestmark = pytest.mark.unit
 _DIR = Path(__file__).resolve().parents[1] / "common/gemm/gfx12"
-_GROUPS = [(config, index) for config in ("weave_store_gfx1250.yaml",)
+_GROUPS = [(config, index) for config in ("weave_store_gfx1250.yaml", "weave_store_streamk_gfx1250.yaml")
            for index, _ in config_harness.benchmark_problem_fingerprints(_DIR / config)]
 
 
