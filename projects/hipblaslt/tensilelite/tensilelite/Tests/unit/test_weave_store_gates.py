@@ -15,8 +15,8 @@ from tensilelite.Components.WeaveStoreInNll import weaveOffReason, weaveRejectRe
 pytestmark = pytest.mark.unit
 _DIR = Path(__file__).resolve().parents[1] / "common/gemm/gfx12"
 _MAIN = "weave_store_gfx1250.yaml"
-_NLL, _HPLR = 0, 11  # group indices in _MAIN: HalfPLR 0 (fp8 MT256x128), HalfPLR 1 / 2 (fp8 MT256x256)
-_TDM_HPLR, _TDM_NLL = 21, 22  # bf16 TDMStoreInst, HalfPLR 2 / HalfPLR 0
+_NLL, _HPLR = 0, 10  # group indices in _MAIN: HalfPLR 0 (fp8 MT256x128), HalfPLR 1 / 2 (fp8 MT256x256)
+_TDM_HPLR, _TDM_NLL = 19, 20  # bf16 TDMStoreInst, HalfPLR 2 / HalfPLR 0
 _NT = {"LDSTrInst": True, "LDSSegmentBRotate": 0, "LDSSegmentInterleave": 0, "SourceSwap": False, "StoreVectorWidth": 8}
 
 
@@ -53,6 +53,7 @@ OFF = [  # (id, config, group, ProblemType changes, fork changes): the kernel is
   ("halfplr_tdmsi_brotate", _MAIN, _HPLR, None, {"TDMStoreInst": True, "LDSSegmentBRotate": 1}),
   ("nll_tdmsi_brotate", _MAIN, _NLL, None, {"TDMStoreInst": True, "LDSSegmentBRotate": 1, "PrefetchGlobalRead": 2}),
   ("eight_stores_per_wmma", _MAIN, _NLL, None, {"StoreVectorWidth": 1}),
+  ("scale_ab_scalar", _MAIN, _NLL, {"UseScaleAB": "Scalar"}, {}),
   ("grouped_gemm", _MAIN, _NLL, {"GroupedGemm": True}, {}),
   ("adaptive_gemm_ntab", _MAIN, _NLL, None, {"AdaptiveGemmNTAB": 1, "TDMFuse": 1, "LDSSegmentBRotate": 0}),
 ]
