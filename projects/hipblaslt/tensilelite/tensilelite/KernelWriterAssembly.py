@@ -100,7 +100,7 @@ from .Components.TDMFuse import TDM_SCALE_TENSORS, tdmFusePaired, tdmGroupPartne
                                 tdmMemberIsLive, tdmPairOnEveryWave, tdmRidesEveryWave, \
                                 tdmStashedMembers, tdmWaveComponents, tdmWaveGuard, \
                                 tdmWavePartition, tdmWaveRangeText, tdmWaveResident
-from .Components.WeaveStoreInNll import WEAVE_SUMMATION_END_LABEL, weaveHplrEpilogueLoad
+from .Components.WeaveStoreInNll import WEAVE_SUMMATION_END_LABEL, weaveHplrEpilogueLoad, weaveOptNllEnd
 from .Components.TDMStoreInst import storeRemapVectorWidth, tdmStoreBlocks, tdmStoreSinglePath
 from .SolutionStructs import isPackedIndex
 from .AsmStoreState import StoreState, VectorDataTypes
@@ -14160,7 +14160,10 @@ class KernelWriterAssembly(KernelWriter):
           if not tailloopInNll:
             # generate toPGR1end label except for tailloopInNll case
             module.add(toPGR1end)
-          if isOptNLL:
+          if isOptNLL and self.states.weaveOptNllOnly:
+              module.addComment0("WeaveStoreInNll: every OptNLL tile took its weave path (no OptNLL store)")
+              module.add(Label("OptNLL_End", ""))
+          elif isOptNLL:
               endSumLabel = "Summation_End_OptNLL"
 
               module.addComment0("Stores for OptNLL")
@@ -14203,6 +14206,8 @@ class KernelWriterAssembly(KernelWriter):
 
     self.vgprPool, self.savedVgprPool = swapBackGprPool(self.vgprPool, self.savedVgprPool, isNotLast)
     self.sgprPool, self.savedSgprPool = swapBackGprPool(self.sgprPool, self.savedSgprPool, isNotLast)
+    if not prefetch and isOptNLL and not isNGLL and not isNotLast:
+      weaveOptNllEnd(self)
     return module
 
   ##############################################################################

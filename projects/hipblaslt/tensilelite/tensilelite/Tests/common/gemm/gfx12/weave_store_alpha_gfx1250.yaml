@@ -14,7 +14,7 @@ BenchmarkProblems:
   # WeaveStoreInNll with alpha 2: the weave path stores x alpha (W_aN); weave_store_gfx1250.yaml runs the same
   # kind of kernels with alpha 1 (W_a1, no multiply). Groups are copies of the ones named in each title.
   ########################################
-  # A0 HalfPLR 0 (= G0): PGR x shadow init x SourceSwap
+  # A0 HalfPLR 0 (= G0): PGR x shadow init (on: alpha 2 skips OptNLL) x SourceSwap
   - - {OperationType: GEMM, DataType: F8, DestDataType: F8, ComputeDataType: s, HighPrecisionAccumulate: true, TransposeA: true,
       TransposeB: false, UseBeta: true, Batched: true, Activation: false, SupportUserArgs: true, UseBias: 0}
     - InitialSolutionParameters: null
