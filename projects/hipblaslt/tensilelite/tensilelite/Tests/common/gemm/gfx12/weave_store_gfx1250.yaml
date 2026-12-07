@@ -15,7 +15,7 @@ BenchmarkProblems:
   # below gives a weave kernel (test_weave_store_yaml_codegen.py checks it). Edge tiles, a K tail, batch > 1
   # and a single k step take the ordinary store path at run time; the other tiles take the weave path.
   ########################################
-  # G0 HalfPLR 0 (NLL), fp8 MT256x128: PGR x shadow init x SourceSwap
+  # G0 HalfPLR 0 (NLL), fp8 MT256x128: PGR x shadow init (on: OptNLL with its own weave split) x SourceSwap
   - - {OperationType: GEMM, DataType: F8, DestDataType: F8, ComputeDataType: s, HighPrecisionAccumulate: true, TransposeA: true,
       TransposeB: false, UseBeta: true, Batched: true, Activation: false, SupportUserArgs: true, UseBias: 0}
     - InitialSolutionParameters: null
