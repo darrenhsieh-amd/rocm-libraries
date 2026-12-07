@@ -78,6 +78,9 @@ def weaveOffReason(state):
   if weaveStoresPerWmma(state) > _MAX_STORES_PER_WMMA:
     return "%u stores per WMMA (StoreVectorWidth %u); weave measured up to %u" \
       % (weaveStoresPerWmma(state), state["StoreVectorWidth"], _MAX_STORES_PER_WMMA)
+  # The barrier planner cannot place the TDM store's staging barrier inside the B-rotate even / odd split.
+  if state["HalfPLR"] and state["TDMStoreInst"] and state.get("LDSSegmentBRotate", 0):
+    return "HalfPLR with TDMStoreInst and LDSSegmentBRotate: the TDM store barrier would sit in the even / odd wave split"
   # NT reads A and B with ds_load_tr8: the loop schedule puts 24-40 of the last sub-iteration's loads after the
   # copied sub-iterations, and the copy issues them in one burst there.
   if state["HalfPLR"] and state["ProblemType"]["TLUA"] and state["ProblemType"]["TLUB"]:
@@ -136,8 +139,8 @@ def weaveRejectReason(state):
       return "HalfPLR with a persistent kernel is not implemented yet"
     if state.get("_StinkyTofuOptLevel") != 3:
       return "HalfPLR needs ScheduleIterAlg 4: StinkyTofu copies the loop's sub-iterations 0..L-2 into the weave block"
-  if state["TDMStoreInst"]:
-    return "TDMStoreInst is not implemented yet"
+  if state["TDMStoreInst"] and isPersistent(state):
+    return "TDMStoreInst with a persistent kernel is not implemented yet"
   if state["StoreRemapVectorWidth"]:
     return "StoreRemapVectorWidth is not supported"
   if state["DirectToVgprA"] or state["DirectToVgprB"]:
@@ -616,8 +619,9 @@ def _storeReadyOrder(writer, kernel, elements, gwvw, wmmaPos, oddWave=False):
 # Match instructions by type, not by text: an instruction's text can start with the s_set_vgpr_msb that
 # TensileLite prints in front of it.
 def _isBufferStore(item) -> bool:
-  """A store of a unit: a buffer_store of D."""
-  return isinstance(item, MUBUFStoreInstruction)
+  """A store of a unit: a buffer_store of D, or with TDMStoreInst the ds_store that stages D in LDS (the weave
+  store has no other DS store)."""
+  return isinstance(item, (MUBUFStoreInstruction, DSStoreInstruction))
 
 
 def _writesSrdD(item) -> bool:
@@ -805,6 +809,12 @@ def _weavePath(writer, kernel, tPA, tPB, lastSubIter, oddWave=False):
     with _withoutRuntimeEpilogue(writer, kernel):
       prep.add(writer.notLocalSplitUGlobalWriteIndices(kernel))
       module.add(prep)
+      # TDMStoreInst: the store's setup (the barrier after every wave's last LDS read, the lane's address in the
+      # staged tile) goes here, before the copy, which reads no LDS; GlobalWriteBatch fills it.
+      tdmSetup = Module("WeaveNLL TDM store setup")
+      module.add(tdmSetup)
+      writer.states.weaveTdmSetup = tdmSetup if kernel["TDMStoreInst"] else None
+      writer.states.weaveTdmFolds = {} if kernel["TDMStoreInst"] else None
 
       (fullVws, elements, fullVws_1, elements_1) = writer.notLocalFullTileElements(kernel)
       gwvw = fullVws_1[0]
@@ -837,6 +847,8 @@ def _weavePath(writer, kernel, tPA, tPB, lastSubIter, oddWave=False):
     kernel["CompactLoopStore"] = clsBackup
     writer.states.storeDataVgprRing = 0
     writer.states.weaveFullTileStore = False
+    writer.states.weaveTdmSetup = None
+    writer.states.weaveTdmFolds = None
     writer.states.bpeCexternal = bpeBackup
     # Keep the larger pool size, as the OptNLL path does (swapBackGprPool).
     savedVgprPool.appendPool(writer.vgprPool.size())
