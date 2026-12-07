@@ -51,15 +51,22 @@ def _storeEnd(source, start):
 
 
 def _checkWeaveStores(kernel, name, source):
-  """The weave store has no alpha multiply: weave_ok holds alpha == 1, and each weave copy is a single store."""
+  """The weave store has no alpha multiply: weave_ok holds alpha == 1 (OptNLL's guard does for its own split), and each
+  weave copy is a single store. With OptNLL code, its split comes in front of the OptNLL store when a run-time epilogue
+  is compiled in, instead of it otherwise."""
+  from tensilelite.Components.WeaveStoreInNll import weaveEpilogueTerms
   assert "label_WeaveNLL_AlphaN" not in source, name
   assert "alpha != 1: the weave store" in source or "fail unless alpha == 1" in source, name
-  for suffix in ("", "_Odd") if kernel["LDSSegmentBRotate"] else ("",):
-    start = source.index("label_Summation_End_WeaveNLL%s:" % suffix)
-    store = source[start:_storeEnd(source, start)]
-    assert not _ALPHA_VALU.search(store), (name, suffix)
-    # CompactLoopStore: the weave store reads the accumulators with plain v_mov (no M0-indexed loop copy)
-    assert not (kernel["CompactLoopStore"] and "v_movrel" in store), (name, suffix)
+  if "label_Summation_End_WeaveNLL_Opt:" in source:
+    # the OptNLL store stays only for tiles a run-time epilogue keeps off the weave path
+    assert bool(weaveEpilogueTerms(kernel)) == ("label_Summation_End_OptNLL" in source), name
+  for opt in ("", "_Opt") if "label_Summation_End_WeaveNLL_Opt:" in source else ("",):
+    for suffix in ("", "_Odd") if kernel["LDSSegmentBRotate"] else ("",):
+      start = source.index("label_Summation_End_WeaveNLL%s%s:" % (suffix, opt))
+      store = source[start:_storeEnd(source, start)]
+      assert not _ALPHA_VALU.search(store), (name, suffix, opt)
+      # CompactLoopStore: the weave store reads the accumulators with plain v_mov (no M0-indexed loop copy)
+      assert not (kernel["CompactLoopStore"] and "v_movrel" in store), (name, suffix, opt)
 
 
 def _checkClusterWeaveEntry(name, source):
