@@ -23,6 +23,7 @@
 #pragma once
 
 #include <memory>
+#include <string>
 
 #include "stinkytofu/Export.hpp"
 
@@ -72,11 +73,20 @@ class Pass;
 /// A Rule 3 or pre-loop cluster signal that lands right behind an `s_wait_dscnt`
 /// run goes in front of that run, so the drain stays next to the instruction it
 /// was inserted for.
+/// Labels of a HalfPLR WeaveStoreInNll kernel (Rule 5, docs/developer/cluster-barrier.md): the main
+/// loop head, the shared weave block, and the prefix of the per-loop-copy stubs (prefix + 1, + 2,
+/// ...). Empty sharedLabel: no weave block.
+struct WeaveLabels {
+    std::string loopHead;
+    std::string sharedLabel;
+    std::string stubPrefix;
+};
+
 STINKYTOFU_EXPORT std::unique_ptr<Pass> createInsertClusterBarrierPass(
     bool streamKMulticast = false, int pgrValue = 1, int rule3SignalLeadCycles = 100,
     bool splitWaveLoop = false, bool reduceClusterBarrierPerLoop = false,
     // Rule 3's tensor-drain hard stop reads a FrameMap publication point, so it only
     // applies under the GIR frame pipeline; off, legacy signal placement is unchanged.
-    bool girFramePipeline = false);
+    bool girFramePipeline = false, WeaveLabels weave = {});
 
 }  // namespace stinkytofu

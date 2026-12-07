@@ -130,6 +130,10 @@
     X(RegisterAllocationDump, bool)               \
     X(RemoveInstructions, std::string)            \
     X(CloneList, std::vector<CloneSpec>)          \
+    X(WeavePrefixWmmas, int)                      \
+    X(WeavePrefixStartLabel, std::string)         \
+    X(WeavePrefixInsertLabel, std::string)        \
+    X(WeaveStubLabelPrefix, std::string)          \
     X(DsReadQueueDepth, int)                      \
     X(DsReadDrainLatency, int)                    \
     X(WmmaRefillMode, int)                        \

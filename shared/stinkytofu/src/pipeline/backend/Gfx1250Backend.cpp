@@ -74,6 +74,7 @@
 #include "stinkytofu/transforms/asm/SwInstructionPrefetchRelDynamicPass.hpp"
 #include "stinkytofu/transforms/asm/SwInstructionPrefetchRelStaticPass.hpp"
 #include "stinkytofu/transforms/asm/TDMLoadWaveSyncPass.hpp"
+#include "stinkytofu/transforms/asm/WeavePrefixClonePass.hpp"
 #include "stinkytofu/transforms/asm/dag/SchedulingKnobHeuristics.hpp"
 
 namespace stinkytofu {
@@ -130,6 +131,13 @@ void addGfx1250RegionPasses(PassManager& pm, const StinkyAsmModule& module, OptL
         pm.addPass(createStinkyDAGSchedulerPass());
         pm.addPass(createStinkyMergeBarrierPass());
     }
+    // WeaveStoreInNll + HalfPLR: the weave block's copy of the loop's first sub-iterations, taken
+    // from the scheduled loop and placed before wait insertion, which then sees every path in.
+    const auto& options = module.getModuleOptions();
+    if (options.WeavePrefixWmmas > 0)
+        pm.addPass(createWeavePrefixClonePass(options.WeavePrefixStartLabel,
+                                              options.WeavePrefixInsertLabel,
+                                              options.WeavePrefixWmmas));
 }
 
 /// A fresh entry-scoped PassManager with analyses + standard instrumentation.
@@ -265,6 +273,9 @@ bool buildGfx1250Pipeline(ModulePassManager& mpm, StinkyAsmModule& module, const
 
             pm.addPass(createKernelToRegionsPassAdaptor(
                 module, {"loopWithPrefetch", "noLoadLoopBody"}, std::move(innerPM)));
+        } else if (moduleOptions.WeavePrefixWmmas > 0) {
+            report_fatal_error(
+                "WeavePrefixWmmas needs the region pipeline (OptLevel > 0 or wait insertion)");
         }
 
         if (moduleOptions.EnableESM2) {
@@ -302,7 +313,12 @@ bool buildGfx1250Pipeline(ModulePassManager& mpm, StinkyAsmModule& module, const
                 resolvedKnobs.clusterBarrierRule3SignalLeadCycles,
                 /*splitWaveLoop=*/moduleOptions.ClusterBarrierSplitWaveLoop,
                 /*reduceClusterBarrierPerLoop=*/resolvedKnobs.reduceClusterBarrierPerLoop,
-                /*girFramePipeline=*/moduleOptions.EnableGirFramePipeline));
+                /*girFramePipeline=*/moduleOptions.EnableGirFramePipeline,
+                /*weave=*/moduleOptions.WeavePrefixWmmas > 0
+                    ? WeaveLabels{moduleOptions.WeavePrefixStartLabel,
+                                  moduleOptions.WeavePrefixInsertLabel,
+                                  moduleOptions.WeaveStubLabelPrefix}
+                    : WeaveLabels{}));
         }
 
         // Build the CFG after the flat region splice-backs so RegionClonePass can

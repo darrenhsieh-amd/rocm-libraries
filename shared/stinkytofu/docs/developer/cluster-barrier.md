@@ -437,3 +437,36 @@ hang validation.
 
 - `src/transforms/asm/InsertClusterBarrierPass.cpp` -- implementation
 - `include/stinkytofu/transforms/asm/InsertClusterBarrierPass.hpp` -- public API
+
+---
+
+## Rule 5 -- HalfPLR weave block entry (WeaveStoreInNll)
+
+With HalfPLR 1 / 2 the main loop has one copy per HalfPLR register group (three). A workgroup
+that takes the WeaveStoreInNll path leaves the loop one k step early, at the exit test of the
+copy before the one that would run its last k step, and runs that k step in the weave block
+(`WeavePrefixInsertLabel`), entered from that copy: copy 0 falls through into the block, copy
+c > 0 goes through the stub `WeaveStubLabelPrefix` + c. The skipped copy's Rule 3 handshake is
+therefore missing on that path. A peer in the same cluster that runs the whole loop (an edge tile
+without TDMStoreInst) waits at that handshake until the weaving workgroup ends.
+
+Rule 5 counts the cluster signals of each loop copy (the body split at its exits; with the
+wave-split loop, wave 0's body) and, at the entry of each copy that holds one, runs the same
+handshake:
+
+```asm
+  label_WeaveNLL_Stub1:            // or right before WeavePrefixInsertLabel for copy 0
+    s_barrier_signal -1
+    s_barrier_wait -1
+    s_cmp_eq_u32 s[sgprWaveIdx], 0
+    s_cbranch_scc0 label_skipCBPreSignal_<HASH>
+    s_barrier_signal -3
+  label_skipCBPreSignal_<HASH>:
+    s_barrier_wait -3
+```
+
+It stands where the copy's own signal stands: at the start of the k step, before the k step reads
+its LDS buffer. The wait follows at once, so the workgroup never ends holding a cluster signal and
+every path keeps a balanced signal / wait sequence. The skipped copy's tensor load (past K) is not
+issued: a peer's tensor load completes without it. A copy without a handshake (ReduceClusterBarrierPerLoop)
+gets none. Stubs that do not match the loop's copies are a fatal error.

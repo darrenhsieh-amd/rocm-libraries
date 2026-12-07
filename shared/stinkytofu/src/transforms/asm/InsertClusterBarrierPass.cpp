@@ -1886,6 +1886,88 @@ void splitLoopBodyByWave(StinkyInstruction* loopHead, BasicBlock& bb, GfxArchID 
     }
 }
 
+/// Rule 5: the HalfPLR WeaveStoreInNll block. A workgroup that weaves leaves the main loop one k
+/// step early, so it skips the loop copy that would have run its last k step, and with it that
+/// copy's cluster signal. A peer in the same cluster that runs the whole loop waits for that signal
+/// until the weaving workgroup ends. Each weave entry (copy 0: the fall-through into \p
+/// sharedLabel; copy c > 0: the stub \p stubPrefix + c) runs the handshake the skipped copy holds:
+/// a workgroup join, wave 0's cluster signal, then the cluster wait, so the workgroup does not end
+/// holding a signal. It stands at the start of that k step, where the loop copy's signal also
+/// stands before the k step reads its LDS buffer; the skipped copy's tensor load (past K) is not
+/// issued.
+void insertWeaveEntryClusterSignals(BasicBlock& bb, const std::string& loopHeadName,
+                                    const std::string& sharedLabel, const std::string& stubPrefix,
+                                    GfxArchID archId) {
+    auto findLabel = [&](const std::string& name) -> StinkyInstruction* {
+        for (IRBase& ir : bb) {
+            auto* inst = dyn_cast<StinkyInstruction>(&ir);
+            if (inst == nullptr || !isLabel(*inst)) continue;
+            const auto* data = inst->getModifier<LabelData>();
+            if (data != nullptr && data->label == name) return inst;
+        }
+        return nullptr;
+    };
+    StinkyInstruction* shared = findLabel(sharedLabel);
+    if (shared == nullptr) return;
+    // With the wave-split loop the original body is wave 0's, under the renamed head; its signals
+    // are the ones that count.
+    StinkyInstruction* head = findLabel(loopHeadName + kWave0HeadSuffix);
+    if (head == nullptr) head = findLabel(loopHeadName);
+    if (head == nullptr) STINKY_UNREACHABLE("Rule 5: weave loop head not found");
+    StinkyInstruction* latch = findLatchBranchFor(head);
+    if (latch == nullptr) STINKY_UNREACHABLE("Rule 5: weave loop has no latch");
+
+    // Labels defined in the body; a branch to any other label leaves the loop.
+    std::unordered_set<std::string> bodyLabels;
+    for (auto it = std::next(BasicBlock::iterator(head)); it.getNodePtr() != latch; ++it) {
+        auto* inst = dyn_cast<StinkyInstruction>(it.getNodePtr());
+        if (inst == nullptr || !isLabel(*inst)) continue;
+        if (const auto* data = inst->getModifier<LabelData>()) bodyLabels.insert(data->label);
+    }
+    // The loop copies, in order: each ends at its exit test, the last one at the latch.
+    std::vector<int> signals(1, 0);
+    for (auto it = std::next(BasicBlock::iterator(head)); it.getNodePtr() != latch; ++it) {
+        auto* inst = dyn_cast<StinkyInstruction>(it.getNodePtr());
+        if (inst == nullptr) continue;
+        if (isClusterBarrierSignal(*inst)) ++signals.back();
+        if (isBranch(*inst) && !bodyLabels.contains(getBranchTarget(*inst))) signals.push_back(0);
+    }
+    std::vector<StinkyInstruction*> entries{shared};
+    for (size_t c = 1; c < signals.size(); ++c) {
+        StinkyInstruction* stub = findLabel(stubPrefix + std::to_string(c));
+        if (stub == nullptr)
+            STINKY_UNREACHABLE(
+                "Rule 5: no weave stub for every loop copy (loop exits and stubs differ)");
+        entries.push_back(stub);
+    }
+    if (findLabel(stubPrefix + std::to_string(signals.size())) != nullptr)
+        STINKY_UNREACHABLE("Rule 5: more weave stubs than loop copies");
+
+    AsmIRBuilder irBuilder(bb, archId);
+    for (size_t c = 0; c < signals.size(); ++c) {
+        if (signals[c] == 0) continue;
+        if (signals[c] > 1)
+            STINKY_UNREACHABLE("Rule 5: a loop copy holds more than one cluster signal");
+        // Copy 0's entry is the fall-through into the shared block (the stubs branch past this
+        // point).
+        IRBase* anchor = (c == 0) ? static_cast<IRBase*>(shared)
+                                  : std::next(BasicBlock::iterator(entries[c])).getNodePtr();
+        // Idempotent: a second run finds the join it put here.
+        auto* first = dyn_cast<StinkyInstruction>(anchor);
+        auto* prev =
+            (c == 0)
+                ? dyn_cast<StinkyInstruction>(std::prev(BasicBlock::iterator(shared)).getNodePtr())
+                : nullptr;
+        if ((c != 0 && first != nullptr && isWorkgroupBarrierSignal(*first)) ||
+            (prev != nullptr && isClusterBarrierWait(*prev)))
+            continue;
+        insertWorkgroupBarrierSyncBefore(anchor, irBuilder, archId);
+        insertClusterBarrierSignalOnlyBefore(anchor, irBuilder, archId);
+        insertClusterBarrierWaitBefore(anchor, "cluster barrier wait (weave entry)", irBuilder,
+                                       archId);
+    }
+}
+
 using CycleMap = std::unordered_map<const StinkyInstruction*, uint32_t>;
 
 /// One Rule 3 trigger that ReduceClusterBarrierPerLoop may or may not give a handshake to.
@@ -2016,13 +2098,14 @@ class InsertClusterBarrierPassImpl : public Pass {
 
     InsertClusterBarrierPassImpl(bool streamKMulticast, int pgrValue, int rule3SignalLeadCycles,
                                  bool splitWaveLoop, bool reduceClusterBarrierPerLoop,
-                                 bool girFramePipeline)
+                                 bool girFramePipeline, WeaveLabels weave)
         : streamKMulticast_(streamKMulticast),
           pgrValue_(pgrValue),
           rule3SignalLeadCycles_(std::max(0, rule3SignalLeadCycles)),
           splitWaveLoop_(splitWaveLoop),
           reduceClusterBarrierPerLoop_(reduceClusterBarrierPerLoop),
-          girFramePipeline_(girFramePipeline) {}
+          girFramePipeline_(girFramePipeline),
+          weave_(std::move(weave)) {}
 
     const char* getName() const override {
         return "Insert Cluster Barrier";
@@ -2416,6 +2499,13 @@ class InsertClusterBarrierPassImpl : public Pass {
             }
         }
 
+        // Rule 5: the HalfPLR weave block skips one loop copy; post that copy's cluster signal.
+        if (!weave_.sharedLabel.empty()) {
+            for (BasicBlock& bb : func)
+                insertWeaveEntryClusterSignals(bb, weave_.loopHead, weave_.sharedLabel,
+                                               weave_.stubPrefix, archId);
+        }
+
         // The gates above carry placeholder indices (see makeSymbolicSgpr).
         // Resolve them here: downstream, a register is its index alone.
         std::vector<SymbolicOperandFix> fixes;
@@ -2452,6 +2542,7 @@ class InsertClusterBarrierPassImpl : public Pass {
     const bool splitWaveLoop_ = false;
     const bool reduceClusterBarrierPerLoop_ = false;
     const bool girFramePipeline_ = false;
+    const WeaveLabels weave_;
 };
 
 char InsertClusterBarrierPassImpl::ID = 0;
@@ -2461,10 +2552,10 @@ char InsertClusterBarrierPassImpl::ID = 0;
 std::unique_ptr<Pass> createInsertClusterBarrierPass(bool streamKMulticast, int pgrValue,
                                                      int rule3SignalLeadCycles, bool splitWaveLoop,
                                                      bool reduceClusterBarrierPerLoop,
-                                                     bool girFramePipeline) {
+                                                     bool girFramePipeline, WeaveLabels weave) {
     return std::make_unique<InsertClusterBarrierPassImpl>(
         streamKMulticast, pgrValue, rule3SignalLeadCycles, splitWaveLoop,
-        reduceClusterBarrierPerLoop, girFramePipeline);
+        reduceClusterBarrierPerLoop, girFramePipeline, std::move(weave));
 }
 
 namespace cluster_barrier {

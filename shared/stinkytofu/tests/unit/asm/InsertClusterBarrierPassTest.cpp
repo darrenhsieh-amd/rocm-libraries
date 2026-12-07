@@ -613,14 +613,15 @@ class InsertClusterBarrierPassTest : public ::testing::Test {
     // Run with STINKY_TEST_DUMP=1 to print the block before and after the pass.
     void runPass(int rule3SignalLeadCycles = 100, bool splitWaveLoop = false,
                  bool streamKMulticast = false, int pgrValue = 1,
-                 bool reduceClusterBarrierPerLoop = false, bool girFramePipeline = false) {
+                 bool reduceClusterBarrierPerLoop = false, bool girFramePipeline = false,
+                 WeaveLabels weave = {}) {
         PassContext ctx;
         ctx.setGemmTileConfig(config);
         auto pass = createInsertClusterBarrierPass(
             streamKMulticast, pgrValue, rule3SignalLeadCycles,
             /*splitWaveLoop=*/splitWaveLoop,
             /*reduceClusterBarrierPerLoop=*/reduceClusterBarrierPerLoop,
-            /*girFramePipeline=*/girFramePipeline);
+            /*girFramePipeline=*/girFramePipeline, std::move(weave));
         if (testDumpEnabled()) {
             std::cerr << "\n=== INPUT (before InsertClusterBarrierPass):" << blockListing(*bb)
                       << "\n";
@@ -3457,4 +3458,135 @@ TEST_F(InsertClusterBarrierPassTest, Rule3HardStopCannotFindItsOwnTriggerAsEarli
         }
     }
     runPass(/*rule3SignalLeadCycles=*/500);
+}
+
+// ---------------------------------------------------------------------------
+// Rule 5: HalfPLR WeaveStoreInNll block. The loop has three copies; copies 0 and 1 hold a
+// handshake, copy 2 none (as ReduceClusterBarrierPerLoop leaves it). A workgroup that weaves
+// leaves the loop one copy early and enters the weave block from the copy that would have run its
+// last k step: copy 0 falls through into the shared block, copies 1 and 2 through their stubs.
+// Each entry whose skipped copy holds a cluster signal runs it (workgroup join, wave 0 signal,
+// wait).
+// ---------------------------------------------------------------------------
+
+class InsertClusterBarrierWeaveTest : public InsertClusterBarrierPassTest {
+   protected:
+    static WeaveLabels labels() {
+        return WeaveLabels{"label_TestLoop", "label_WeaveShared", "label_WeaveStub"};
+    }
+
+    void buildWeaveKernel() {
+        // The run-up's first tensor load (Rule 2), so the loop's loads are Rule 3's.
+        appendHandshake(/*loadS0=*/96, /*loadS1=*/100);
+        openLoop();
+        createWMMA(24, 0, 8);
+        appendHandshake(/*loadS0=*/0, /*loadS1=*/4);
+        createGuardedBranch(GFX::s_cbranch_scc1, /*sgpr=*/90, "label_TestLoopEnd");
+        createWMMA(32, 8, 16);
+        appendHandshake(/*loadS0=*/48, /*loadS1=*/52);
+        createGuardedBranch(GFX::s_cbranch_scc1, /*sgpr=*/91, "label_TestLoopEnd");
+        createWMMA(40, 16, 8);
+        createGuardedBranch(GFX::s_cbranch_scc0, /*sgpr=*/92, "label_TestLoop");
+        createLabel("label_TestLoopEnd");
+        createGuardedBranch(GFX::s_cbranch_scc1, /*sgpr=*/93, "label_WeaveEnd");
+        createGuardedBranch(GFX::s_cbranch_scc1, /*sgpr=*/94, "label_WeaveStub1");
+        createGuardedBranch(GFX::s_cbranch_scc1, /*sgpr=*/95, "label_WeaveStub2");
+        createLabel("label_WeaveShared");
+        createWMMA(48, 0, 8);
+        createUnconditionalBranch("label_KernelEnd");
+        createLabel("label_WeaveStub1");
+        createWMMA(56, 8, 0);
+        createUnconditionalBranch("label_WeaveShared");
+        createLabel("label_WeaveStub2");
+        createWMMA(64, 16, 0);
+        createUnconditionalBranch("label_WeaveShared");
+        createLabel("label_WeaveEnd");
+        createWMMA(8, 0, 8);
+        createLabel("label_KernelEnd");
+    }
+
+    // Cluster signals between label \p from and the next label that is not a skip label.
+    int signalsAtEntry(const char* from) {
+        int n = 0;
+        bool in = false;
+        for (IRBase& ir : *bb) {
+            if (ir.getType() != IRBase::IRType::StinkyTofu) continue;
+            auto* inst = cast<StinkyInstruction>(&ir);
+            if (isLabel(*inst)) {
+                const auto* data = inst->getModifier<LabelData>();
+                const std::string name = data ? data->label : "";
+                if (name == from) {
+                    in = true;
+                    continue;
+                }
+                if (in && name.rfind("label_skipCBPreSignal_", 0) != 0) break;
+            }
+            if (in && isClusterBarrierWithLiteral(*inst, /*wantSignal=*/true)) ++n;
+            if (in && isUnconditionalBranch(*inst)) break;
+        }
+        return n;
+    }
+
+    // Cluster signals between the last loop-exit dispatch branch and the shared label (copy 0's
+    // entry).
+    int signalsBeforeShared() {
+        int n = 0;
+        bool in = false;
+        for (IRBase& ir : *bb) {
+            if (ir.getType() != IRBase::IRType::StinkyTofu) continue;
+            auto* inst = cast<StinkyInstruction>(&ir);
+            if (isBranch(*inst) && getBranchTarget(*inst) == "label_WeaveStub2") {
+                in = true;
+                continue;
+            }
+            if (!in) continue;
+            if (isLabel(*inst) && inst->getModifier<LabelData>() != nullptr &&
+                inst->getModifier<LabelData>()->label == "label_WeaveShared")
+                break;
+            if (isClusterBarrierWithLiteral(*inst, /*wantSignal=*/true)) ++n;
+        }
+        return n;
+    }
+};
+
+TEST_F(InsertClusterBarrierWeaveTest, PostsTheSkippedCopysSignal) {
+    buildWeaveKernel();
+    runPass(/*rule3SignalLeadCycles=*/0, /*splitWaveLoop=*/false, /*streamKMulticast=*/false,
+            /*pgrValue=*/1, /*reduceClusterBarrierPerLoop=*/false, /*girFramePipeline=*/false,
+            labels());
+    EXPECT_EQ(signalsBeforeShared(), 1) << "copy 0 holds a signal" << blockListing(*bb);
+    EXPECT_EQ(signalsAtEntry("label_WeaveStub1"), 1)
+        << "copy 1 holds a signal" << blockListing(*bb);
+    EXPECT_EQ(signalsAtEntry("label_WeaveStub2"), 0) << "copy 2 holds none" << blockListing(*bb);
+    // The workgroup joins before wave 0 signals, and waits for the cluster before it goes on.
+    StinkyInstruction* stub1 = findLabelNamed("label_WeaveStub1");
+    ASSERT_NE(stub1, nullptr);
+    StinkyInstruction* join = firstRealInstAfter(stub1);
+    ASSERT_NE(join, nullptr);
+    EXPECT_TRUE(isWorkgroupBarrierSignalInst(*join)) << blockListing(*bb);
+    std::vector<int> stubSeq;  // cluster signal 1 / wait -1 from the join to the branch back
+    for (StinkyInstruction* it = join; it != nullptr && !isUnconditionalBranch(*it);
+         it = firstRealInstAfter(it)) {
+        if (const int kind = clusterBarrierKind(*it)) stubSeq.push_back(kind);
+    }
+    EXPECT_EQ(stubSeq, (std::vector<int>{1, -1})) << blockListing(*bb);
+    // A second run adds nothing.
+    const auto counts = clusterBarrierCounts();
+    runPass(0, false, false, 1, false, false, labels());
+    EXPECT_EQ(clusterBarrierCounts(), counts) << blockListing(*bb);
+}
+
+TEST_F(InsertClusterBarrierWeaveTest, CountsWaveZerosBodyOfASplitLoop) {
+    buildWeaveKernel();
+    runPass(0, /*splitWaveLoop=*/true, false, 1, false, false, labels());
+    EXPECT_EQ(signalsBeforeShared(), 1) << blockListing(*bb);
+    EXPECT_EQ(signalsAtEntry("label_WeaveStub1"), 1) << blockListing(*bb);
+    EXPECT_EQ(signalsAtEntry("label_WeaveStub2"), 0) << blockListing(*bb);
+}
+
+TEST_F(InsertClusterBarrierWeaveTest, NoWeaveLabelsNoChange) {
+    buildWeaveKernel();
+    runPass(0, false, false, 1, false, false, WeaveLabels{});
+    EXPECT_EQ(signalsBeforeShared(), 0) << blockListing(*bb);
+    EXPECT_EQ(signalsAtEntry("label_WeaveStub1"), 0) << blockListing(*bb);
 }
