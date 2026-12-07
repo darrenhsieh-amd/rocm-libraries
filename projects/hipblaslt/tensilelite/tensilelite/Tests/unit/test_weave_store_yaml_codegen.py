@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: MIT
 """Codegen check over the weave_store yamls: every configuration they list is a WeaveStoreInNll solution of its own,
 and every kernel generates with the weave path in it."""
+import re
 from pathlib import Path
 
 import pytest
@@ -10,16 +11,14 @@ import config_harness
 
 pytestmark = pytest.mark.unit
 _DIR = Path(__file__).resolve().parents[1] / "common/gemm/gfx12"
-_GROUPS = [(config, index) for config in ("weave_store_gfx1250.yaml", "weave_store_streamk_gfx1250.yaml")
-           for index, _ in config_harness.benchmark_problem_fingerprints(_DIR / config)]
+_CONFIGS = ("weave_store_gfx1250.yaml", "weave_store_streamk_gfx1250.yaml", "weave_store_alpha_gfx1250.yaml")
+_GROUPS = [(config, index) for config in _CONFIGS for index, _ in config_harness.benchmark_problem_fingerprints(_DIR / config)]
+_ALPHA_VALU = re.compile(r"^\s*v_\w+ .*sgprAlpha\b", re.M)  # an instruction that multiplies by alpha
 
 
-@pytest.mark.parametrize("config, index", _GROUPS, ids=["%s:%u" % group for group in _GROUPS])
-def test_every_weave_store_configuration_generates(config, index):
-  """A benchmark run drops a configuration the solution checks reject or whose weave key is turned off without failing,
-  so here every configuration of the group gives a WeaveStoreInNll solution no other configuration gives, and every
-  kernel generates without an error code and contains the weave path. With B-rotate the path has one copy per SIMD pair,
-  and the second copy assembles with the symbols from before the first (alpha is re-read from the kernel argument SGPR)."""
+def _emit(config, index):
+  """(kernels, [(name, source, error)]) of every configuration of the group, each checked to be a WeaveStoreInNll
+  solution of its own."""
   from tensilelite.BenchmarkProblems import _generateForkedSolutions
   from tensilelite.BenchmarkStructs import BenchmarkProcess, constructForkPermutations
   from tensilelite.Common.Types import DebugConfig, makeDebugConfig
@@ -44,8 +43,33 @@ def test_every_weave_store_configuration_generates(config, index):
     results = config_harness._ch.emit_prepared_kernels(KernelWriterAssembly(assembler, DebugConfig()), kernels,
                                                        splitGSU=False, canonical=False)
   assert kernels and len(results) == len(kernels)
+  return kernels, results
+
+
+def _alphaStores(source, suffix):
+  """(W_a1, W_aN) text of the weave path's two stores: from the alpha == 1 branch to the W_aN label, and from there
+  to the end of the kernel or the persistent loop close."""
+  label = "label_WeaveNLL_AlphaN" + suffix
+  start, split = source.index(label), source.index(label + ":")
+  end = min(i for i in (source.find("s_endpgm", split), source.find("PersistentLoopClose", split), len(source)) if i >= 0)
+  return source[start:split], source[split:end]
+
+
+@pytest.mark.parametrize("config, index", _GROUPS, ids=["%s:%u" % group for group in _GROUPS])
+def test_every_weave_store_configuration_generates(config, index):
+  """A benchmark run drops a configuration the solution checks reject or whose weave key is turned off without failing,
+  so here every configuration of the group gives a WeaveStoreInNll solution no other configuration gives, and every
+  kernel generates without an error code and contains the weave path. With B-rotate the path has one copy per SIMD pair,
+  and the second copy assembles with the symbols from before the first (alpha is re-read from the kernel argument SGPR).
+  Each copy has two stores behind an alpha == 1 test: W_a1 without the alpha multiply, W_aN with it."""
+  kernels, results = _emit(config, index)
   for (name, source, error), kernel in zip(results, kernels):
     assert error == 0 and "label_Summation_End_WeaveNLL" in source, (config, index, name, error)
+    for suffix in ("", "_Odd") if kernel["LDSSegmentBRotate"] else ("",):
+      a1, aN = _alphaStores(source, suffix)
+      assert not _ALPHA_VALU.search(a1) and _ALPHA_VALU.search(aN), (config, index, name, suffix)
+      # CompactLoopStore: W_a1 reads the accumulators with plain v_mov (no M0-indexed loop copy)
+      assert not (kernel["CompactLoopStore"] and "v_movrel" in a1), (config, index, name, suffix)
     if kernel["LDSSegmentBRotate"]:
       odd = source.index("label_WeaveNLL_End_Odd:")
       assert odd > source.index("label_Summation_End_WeaveNLL"), (config, index, name)
@@ -53,3 +77,25 @@ def test_every_weave_store_configuration_generates(config, index):
         # pair 0 moves sgprAlpha to its scaled copy; pair 1 must see the original symbol again
         moved = source.rfind(".set sgprAlpha", 0, odd)
         assert moved > source.rfind("alpha x scale", 0, odd), (config, index, name)
+
+
+def test_weave_store_long_alpha_branch(monkeypatch):
+  """W_a1 past the reach of s_cbranch: the alpha == 1 test jumps to W_aN with a long branch."""
+  from tensilelite.Components import WeaveStoreInNll
+  monkeypatch.setattr(WeaveStoreInNll, "_SHORT_BRANCH_MAX_INSTS", 0)
+  _, results = _emit("weave_store_gfx1250.yaml", 0)
+  for name, source, error in results:
+    assert error == 0 and "label_WeaveNLL_AlphaN:" in source, (name, error)
+    assert "s_cbranch_scc0 label_WeaveNLL_AlphaN " not in source, name
+
+
+def test_weave_store_unknown_buffer_layout(monkeypatch):
+  """Without the layout of the A / B buffers the last sub-iteration copy goes in front of the store prep, and both
+  stores (W_a1, W_aN) follow it."""
+  from tensilelite.Components import WeaveStoreInNll
+  monkeypatch.setattr(WeaveStoreInNll, "_deadVgprRanges", lambda writer, kernel, lastSubIter: None)
+  _, results = _emit("weave_store_gfx1250.yaml", 0)
+  for name, source, error in results:
+    assert error == 0 and "label_WeaveNLL_AlphaN:" in source, (name, error)
+    a1, aN = _alphaStores(source, "")
+    assert not _ALPHA_VALU.search(a1) and _ALPHA_VALU.search(aN), name
