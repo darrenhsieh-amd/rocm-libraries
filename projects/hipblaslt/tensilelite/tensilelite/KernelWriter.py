@@ -563,6 +563,7 @@ class StateValues:
   subtileStoreArmId: int                 = 0       # bumped per StoreState (store arm)
   storeDataVgprRing: int                = 0       # batches whose store data VGPRs StoreState holds (0: none)
   weaveFullTileStore: bool               = False   # WeaveStoreInNll store: full tile, beta 0
+  weaveEdgeStore: Optional[dict]         = None    # WeaveStoreInNll store bounding edge tiles: SGPR offset, masked addresses
   weaveEpilogueRegs: object              = None    # WeaveStoreInNll: (base, [(name, sgpr, dwords)]) loaded at the NLL start
   weaveStoreSgprsLoaded: bool            = False   # WeaveStoreInNll: store kernargs loaded at the NLL start
   weaveOptNll: bool                      = False   # WeaveStoreInNll: OptNLL has its split (the ordinary one stores x alpha)
