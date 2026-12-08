@@ -11,8 +11,8 @@ copy of that sub-iteration, with the store of every B tile placed after the WMMA
      | yes
   last sub-iteration copy + D store  -->  kernel end
 
-weave_ok is decided at run time per workgroup: GSU == 1, beta == 0, the tile is not on an M or N edge,
-and K needs no tail loop. Every other tile keeps today's path.
+weave_ok is decided at run time per workgroup: GSU == 1, beta == 0, the tile is not on an M or N edge (with
+TDMStoreInst edge tiles weave too: _edgeByTdm), and K needs no tail loop. Every other tile keeps today's path.
 
 OptNLL stays. Its guard already holds GSU == 1, beta == 0, alpha == 1, no edge and no K tail, so it gets its own split
 in front of its last sub-iteration, with only the run-time epilogue left to check: those tiles weave without the alpha
@@ -56,6 +56,7 @@ from ..Common.Constants import WEAVE_STORE_IN_NLL
 from ..Common import DataDirection, persistentSpatialCluster
 from ..Common.ScaleAlphaVec import scaleAlphaSupportsDeviceScalar
 from ..ExecutionPolicy import hasStaticAssignment, isPersistent, isStreamK
+from .TDMStoreInst import hasEpilogueSideEffects
 from ..KernelWriterModules import accToArchMapper, mapAcctoArchRegs
 
 WEAVE_KEY = WEAVE_STORE_IN_NLL
@@ -413,6 +414,12 @@ def _withoutRuntimeEpilogue(writer, kernel):
     kernel["ProblemType"], writer.states.useBias, kernel["ActivationFuncCall"], writer.states.FactorDim = saved
 
 
+def _edgeByTdm(kernel) -> bool:
+  """TDMStoreInst: the final-D store is one TDM block that tensor_dim bounds to D per tile (tdmStoreSinglePath; a weave
+  kernel has no per-element outputs beyond C and D), so an edge tile weaves with the same code as an inner one."""
+  return bool(kernel["TDMStoreInst"]) and not hasEpilogueSideEffects(kernel["ProblemType"])
+
+
 def _weaveOkCheck(writer, kernel, skipLabel, isLongBranch, epilogueOnly=False):
   """weave_ok: fall through when this workgroup takes the weave path, else branch to skipLabel. epilogueOnly (OptNLL):
   its guard holds the other terms."""
@@ -422,7 +429,7 @@ def _weaveOkCheck(writer, kernel, skipLabel, isLongBranch, epilogueOnly=False):
     module.add(_weaveEpilogueOk(writer, kernel, skipLabel, isLongBranch))
     _releaseEpilogueRegs(writer, checkIn=False)
     return module
-  module.addComment1("%s: weave_ok = no run-time epilogue, GSU == 1, beta == 0, no M / N edge, no K tail" % WEAVE_KEY)
+  module.addComment1("%s: weave_ok = no run-time epilogue, GSU == 1, beta == 0, no M / N edge (not with TDMStoreInst), no K tail" % WEAVE_KEY)
   # First, on the registers loaded at the NLL start, which go back to the pool before the other terms take theirs.
   module.add(_weaveEpilogueOk(writer, kernel, skipLabel, isLongBranch))
   _releaseEpilogueRegs(writer, checkIn=False)  # weaveSplit returned them to the pool before the body
@@ -447,9 +454,10 @@ def _weaveOkCheck(writer, kernel, skipLabel, isLongBranch, epilogueOnly=False):
       else:
         module.add(SCBranchSCC0(labelName=skipLabel.getLabelName(), comment="branch if GSU != 1"))
     module.add(writer.checkIsBetaZero(kernel, tmpSgprInfo, skipLabel, isLongBranch=isLongBranch, posNeg=1))
-    module.add(writer.checkIsEdge(kernel, tmpSgprInfo, skipLabel, kernel["MacroTile0"], isLongBranch=isLongBranch))
-    module.add(writer.checkIsEdge(kernel, tmpSgprInfo, skipLabel, kernel["MacroTile1"], isSize1=True,
-                                  isLongBranch=isLongBranch))
+    if not _edgeByTdm(kernel):
+      module.add(writer.checkIsEdge(kernel, tmpSgprInfo, skipLabel, kernel["MacroTile0"], isLongBranch=isLongBranch))
+      module.add(writer.checkIsEdge(kernel, tmpSgprInfo, skipLabel, kernel["MacroTile1"], isSize1=True,
+                                    isLongBranch=isLongBranch))
     if isPersistent(kernel):
       module.add(_persistentWeaveOk(writer, kernel, tmpSgpr, skipLabel, branchScc0, branchScc1))
     if not kernel["NoTailLoop"]:
@@ -1127,7 +1135,7 @@ def _weaveOkValue(writer, kernel, sIter, okValue, failValue):
   term sets SCC and an s_cselect folds it in; the terms are the ones _weaveOkCheck branches on."""
   assert not isPersistent(kernel), "%s: HalfPLR weave_ok is non-persistent only" % WEAVE_KEY
   module = Module("weave_ok value")
-  module.addComment1("%s: weave_ok = no run-time epilogue, GSU == 1, beta == 0, no M / N edge, no K tail" % WEAVE_KEY)
+  module.addComment1("%s: weave_ok = no run-time epilogue, GSU == 1, beta == 0, no M / N edge (not with TDMStoreInst), no K tail" % WEAVE_KEY)
   module.add(SMovB32(dst=sgpr(sIter), src=okValue, comment="%s: weave unless a term fails" % WEAVE_KEY))
   okIf = lambda c: SCSelectB32(dst=sgpr(sIter), src0=sgpr(sIter), src1=failValue, comment="fail unless " + c)
   failIf = lambda c: SCSelectB32(dst=sgpr(sIter), src0=failValue, src1=sgpr(sIter), comment="fail if " + c)
@@ -1151,7 +1159,7 @@ def _weaveOkValue(writer, kernel, sIter, okValue, failValue):
     if kernel["ProblemType"]["UseBeta"]:
       module.add(writer.checkIsBetaZero(kernel, tmpSgprInfo, unused, placeHolder="weave_ok beta"))
       module.add(okIf("beta == 0"))
-    if writer.do["EdgeWrite"]:
+    if writer.do["EdgeWrite"] and not _edgeByTdm(kernel):
       module.add(writer.checkIsEdge(kernel, tmpSgprInfo, unused, kernel["MacroTile0"], placeHolder="weave_ok edge M"))
       module.add(failIf("M edge"))
       module.add(writer.checkIsEdge(kernel, tmpSgprInfo, unused, kernel["MacroTile1"], isSize1=True,
