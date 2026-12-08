@@ -92,6 +92,9 @@ def weaveOffReason(state):
   # copied sub-iterations, and the copy issues them in one burst there.
   if state["HalfPLR"] and state["ProblemType"]["TLUA"] and state["ProblemType"]["TLUB"]:
     return "HalfPLR with A and B not unroll-major (NT): most of the last sub-iteration's ds_loads would follow the copy"
+  # EXPERIMENT alpha 1 only: weave_ok cannot see alpha x scaleA x scaleB before the store prep.
+  if state["ProblemType"]["UseScaleAB"] == "Scalar":
+    return "EXPERIMENT alpha 1 only: ScaleAB Scalar folds the scales into alpha"
   # Not validated: these kernels give wrong results on the GPU without the weave store too.
   if state.get("AdaptiveGemmNTAB", 0) or state["ProblemType"].get("GroupedGemm", False):
     return "AdaptiveGemmNTAB / GroupedGemm: not validated"
@@ -459,6 +462,8 @@ def _weaveOkCheck(writer, kernel, skipLabel, isLongBranch, epilogueOnly=False):
       module.add(writer.checkIsEdge(kernel, tmpSgprInfo, skipLabel, kernel["MacroTile0"], isLongBranch=isLongBranch))
       module.add(writer.checkIsEdge(kernel, tmpSgprInfo, skipLabel, kernel["MacroTile1"], isSize1=True,
                                     isLongBranch=isLongBranch))
+    module.add(_alphaIsOne(kernel, tmpSgpr))
+    module.add(branchScc0("EXPERIMENT alpha 1 only: alpha != 1"))
     if isPersistent(kernel):
       module.add(_persistentWeaveOk(writer, kernel, tmpSgpr, skipLabel, branchScc0, branchScc1))
     if not kernel["NoTailLoop"]:
@@ -1081,7 +1086,7 @@ def weaveSplit(writer, kernel, tPA, tPB, lastSubIter, where="ord"):
     writer.states.weaveOptNllOnly = not weaveEpilogueTerms(kernel)
   else:
     # OptNLL in front takes the alpha == 1 tiles; without one, alpha == 1 picks the store without alpha.
-    alphaMode = "N" if writer.states.weaveOptNll else "split"
+    alphaMode = "1"  # EXPERIMENT alpha 1 only: weave_ok holds alpha == 1
   body = _weaveBody(writer, kernel, tPA, tPB, lastSubIter, alphaMode=alphaMode, tag=tag)
   isLongBranch = countInstruction(body) > _SHORT_BRANCH_MAX_INSTS
   module.add(_weaveOkCheck(writer, kernel, skipLabel, isLongBranch, epilogueOnly=(where == "opt")))
@@ -1161,6 +1166,8 @@ def _weaveOkValue(writer, kernel, sIter, okValue, failValue):
     if kernel["ProblemType"]["UseBeta"]:
       module.add(writer.checkIsBetaZero(kernel, tmpSgprInfo, unused, placeHolder="weave_ok beta"))
       module.add(okIf("beta == 0"))
+    module.add(_alphaIsOne(kernel, tmpSgpr))
+    module.add(okIf("EXPERIMENT alpha 1 only: alpha == 1"))
     if writer.do["EdgeWrite"] and not _edgeByTdm(kernel):
       module.add(writer.checkIsEdge(kernel, tmpSgprInfo, unused, kernel["MacroTile0"], placeHolder="weave_ok edge M"))
       module.add(failIf("M edge"))
@@ -1283,7 +1290,7 @@ def weaveHplrBlock(writer, kernel, tPA, tPB, loopModule, loopExitCode):
                      "(sub-iterations 0..%u of the last k step)" % (WEAVE_KEY, prefixWmmas, kernel["LoopIters"] - 2))
   shared.addComment1("%s: sub-iteration %u of the last k step (woven)" % (WEAVE_KEY, kernel["LoopIters"] - 1))
   # No OptNLL here (no NLL): alpha == 1 picks the store without alpha.
-  body = _weaveBody(writer, kernel, tPA, tPB, mac, alphaMode="split")
+  body = _weaveBody(writer, kernel, tPA, tPB, mac, alphaMode="1")  # EXPERIMENT alpha 1 only
   stubs = Module("WeaveNLL HalfPLR stubs")
   for lc in (1, 2):
     stubs.add(_stubLabel(lc))
