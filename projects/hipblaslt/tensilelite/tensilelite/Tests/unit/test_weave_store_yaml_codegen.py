@@ -13,6 +13,8 @@ pytestmark = pytest.mark.unit
 _DIR = Path(__file__).resolve().parents[1] / "common/gemm/gfx12"
 _CONFIGS = ("weave_store_gfx1250.yaml", "weave_store_alpha_gfx1250.yaml")
 _GROUPS = [(config, index) for config in _CONFIGS for index, _ in config_harness.benchmark_problem_fingerprints(_DIR / config)]
+# weave_ok's M / N edge terms: a branch to the ordinary path (HalfPLR 0) or an s_cselect (HalfPLR 1 / 2)
+_EDGE_TERM = re.compile(r"label_WeaveNLL_End\w*\s+// jump if edges required|// fail if [MN] edge")
 _ALPHA_VALU = re.compile(r"^\s*v_\w+ .*sgprAlpha\b", re.M)  # an instruction that multiplies by alpha
 
 
@@ -80,6 +82,8 @@ def test_every_weave_store_configuration_generates(config, index):
   for (name, source, error), kernel in zip(results, kernels):
     assert error == 0 and "label_Summation_End_WeaveNLL" in source, (config, index, name, error)
     _checkWeaveStores(kernel, (config, index, name), source)
+    # TDMStoreInst bounds the D store to D per tile, so edge tiles weave too
+    assert len(_EDGE_TERM.findall(source)) == (0 if kernel["TDMStoreInst"] else 2), (config, index, name)
     if kernel["LDSSegmentBRotate"]:
       odd = source.index("label_WeaveNLL_End_Odd:")
       assert odd > source.index("label_Summation_End_WeaveNLL"), (config, index, name)
