@@ -82,6 +82,17 @@ BenchmarkProblems:
         - Exact: [520, 264, 1, 1000]
         - Exact: [512, 512, 2, 1024]
         - Exact: [256, 256, 1, 256]
+        - Exact: [512, 509, 1, 512]
+        - Exact: [264, 136, 1, 512]
+        - Exact: [64, 512, 1, 512]
+        - Exact: [512, 40, 1, 512]
+        - Exact: [8, 8, 1, 256]
+        - Exact: [520, 264, 3, 512]
+        # ldd = ceil(2^32 / s), s = the largest column step of the store's SGPR offset (G0: 65 / 79 by SourceSwap):
+        # MT1 x ldd x bpe >= 2^32 -> weave_ok sends the kernel to the ordinary path; without that term the offset of step s
+        # would wrap below ldd and the store would overwrite column 0
+        - Exact: {sizes: [256, 1, 1, 512], stridesC: [1, 66076420, 66076420], stridesD: [1, 66076420, 66076420]}
+        - Exact: {sizes: [256, 1, 1, 512], stridesC: [1, 54366675, 54366675], stridesD: [1, 54366675, 54366675]}
   # G2 NN
   - - {OperationType: GEMM, DataType: F8, DestDataType: F8, ComputeDataType: s, HighPrecisionAccumulate: true, TransposeA: false,
       TransposeB: false, UseBeta: true, Batched: true, Activation: false, SupportUserArgs: true, UseBias: 0}
@@ -415,6 +426,12 @@ BenchmarkProblems:
         - Exact: [520, 264, 1, 1000]
         - Exact: [512, 512, 2, 512]
         - Exact: [256, 256, 1, 128]
+        - Exact: [512, 509, 1, 512]
+        - Exact: [264, 136, 1, 512]
+        - Exact: [64, 512, 1, 512]
+        - Exact: [512, 40, 1, 512]
+        - Exact: [8, 8, 1, 256]
+        - Exact: [520, 264, 3, 512]
   # G7 f16 in / out
   - - {OperationType: GEMM, DataType: h, DestDataType: h, ComputeDataType: s, HighPrecisionAccumulate: true, TransposeA: true,
       TransposeB: false, UseBeta: true, Batched: true, Activation: false, SupportUserArgs: true, UseBias: 0}
@@ -751,6 +768,19 @@ BenchmarkProblems:
         - Exact: [520, 264, 1, 1000]
         - Exact: [512, 512, 2, 1024]
         - Exact: [256, 256, 1, 256]
+        - Exact: [512, 509, 1, 512]
+        - Exact: [264, 136, 1, 512]
+        - Exact: [64, 512, 1, 512]
+        - Exact: [512, 40, 1, 512]
+        - Exact: [8, 8, 1, 256]
+        - Exact: [520, 264, 3, 512]
+        - Exact: [520, 264, 1, 768]
+        - Exact: [520, 264, 1, 1024]
+        # ldd = ceil(2^32 / s), s = the largest column step of the store's SGPR offset (G11: 131 / 159 by SourceSwap):
+        # MT1 x ldd x bpe >= 2^32 -> weave_ok sends the kernel to the ordinary path; without that term the offset of step s
+        # would wrap below ldd and the store would overwrite column 0
+        - Exact: {sizes: [256, 1, 1, 512], stridesC: [1, 32786010, 32786010], stridesD: [1, 32786010, 32786010]}
+        - Exact: {sizes: [256, 1, 1, 512], stridesC: [1, 27012373, 27012373], stridesD: [1, 27012373, 27012373]}
   # G12 stores per WMMA 4:1 and 2:1, HalfPLR 1
   - - {OperationType: GEMM, DataType: F8, DestDataType: F8, ComputeDataType: s, HighPrecisionAccumulate: true, TransposeA: true,
       TransposeB: false, UseBeta: true, Batched: true, Activation: false, SupportUserArgs: true, UseBias: 0}
@@ -1499,6 +1529,14 @@ BenchmarkProblems:
         - Exact: [448, 512, 1, 768]
         - Exact: [448, 448, 1, 1024]
         - Exact: [512, 448, 2, 1024]
+        - Exact: [512, 509, 1, 512]
+        - Exact: [264, 136, 1, 512]
+        - Exact: [64, 512, 1, 512]
+        - Exact: [512, 40, 1, 512]
+        - Exact: [8, 8, 1, 256]
+        - Exact: [520, 264, 3, 512]
+        - Exact: [520, 264, 1, 768]
+        - Exact: [520, 264, 1, 1024]
   # G24 bias / activation / ScaleAlphaVec compiled in (OOB kernel), HalfPLR 2 + TDMStoreInst: used at run time -> ordinary path
   - - {Activation: true, ActivationType: hipblaslt_all, Batched: true, ComputeDataType: 0, DataType: 7, DestDataType: 7, HighPrecisionAccumulate: true,
       OperationType: GEMM, SupportUserArgs: true, TransposeA: true, TransposeB: false, UseBeta: true, UseBias: 1, UseScaleAlphaVec: 1}
@@ -1635,6 +1673,12 @@ BenchmarkProblems:
         - Exact: [520, 264, 1, 1000]
         - Exact: [512, 512, 2, 512]
         - Exact: [256, 256, 1, 128]
+        - Exact: [512, 509, 1, 512]
+        - Exact: [264, 136, 1, 512]
+        - Exact: [64, 512, 1, 512]
+        - Exact: [512, 40, 1, 512]
+        - Exact: [8, 8, 1, 256]
+        - Exact: [520, 264, 3, 512]
   # G26 bf16 CompactLoopStore, no run-time epilogue (the weave store has no loop), HalfPLR 1
   - - {OperationType: GEMM, DataType: b, DestDataType: b, ComputeDataType: s, HighPrecisionAccumulate: true, TransposeA: true,
       TransposeB: false, UseBeta: true, Batched: true, Activation: false, SupportUserArgs: true, UseBias: 0}
@@ -1700,3 +1744,11 @@ BenchmarkProblems:
         - Exact: [520, 264, 1, 1000]
         - Exact: [512, 512, 2, 512]
         - Exact: [256, 256, 1, 128]
+        - Exact: [512, 509, 1, 512]
+        - Exact: [264, 136, 1, 512]
+        - Exact: [64, 512, 1, 512]
+        - Exact: [512, 40, 1, 512]
+        - Exact: [8, 8, 1, 256]
+        - Exact: [520, 264, 3, 512]
+        - Exact: [520, 264, 1, 768]
+        - Exact: [520, 264, 1, 1024]

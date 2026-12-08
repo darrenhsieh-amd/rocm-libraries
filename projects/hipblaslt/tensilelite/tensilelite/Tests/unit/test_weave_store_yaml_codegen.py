@@ -13,7 +13,7 @@ pytestmark = pytest.mark.unit
 _DIR = Path(__file__).resolve().parents[1] / "common/gemm/gfx12"
 _CONFIGS = ("weave_store_gfx1250.yaml", "weave_store_alpha_gfx1250.yaml")
 _GROUPS = [(config, index) for config in _CONFIGS for index, _ in config_harness.benchmark_problem_fingerprints(_DIR / config)]
-# weave_ok's M / N edge terms: a branch to the ordinary path (HalfPLR 0) or an s_cselect (HalfPLR 1 / 2)
+# weave_ok's M / N edge terms (none any more): a branch to the ordinary path (HalfPLR 0) or an s_cselect (HalfPLR 1 / 2)
 _EDGE_TERM = re.compile(r"label_WeaveNLL_End\w*\s+// jump if edges required|// fail if [MN] edge")
 _ALPHA_VALU = re.compile(r"^\s*v_\w+ .*sgprAlpha\b", re.M)  # an instruction that multiplies by alpha
 
@@ -71,6 +71,30 @@ def _checkWeaveStores(kernel, name, source):
       assert not (kernel["CompactLoopStore"] and "v_movrel" in store), (name, suffix, opt)
 
 
+def _checkEdgeStore(kernel, name, source):
+  """Without TDMStoreInst the weave store bounds its edge tiles (weave_ok has no M / N edge term, only M % store width
+  and the store span): every D store of the ordinary NLL / HalfPLR split takes the store's SGPR offset (SrdD's base
+  stays, num_records ends at column N) and a lane address bounded at M."""
+  assert not _EDGE_TERM.findall(source), name
+  if kernel["TDMStoreInst"]:
+    return
+  assert "M % store width" in source and "num_records ends at column N" in source, name
+  # the store offset steps over all MT1 columns: weave_ok holds MT1 x ldd x bpe < 2^32 (branch or s_cselect form)
+  assert re.search(r"MT1 x ldd x bpe (>= 2\^32: the store offset would wrap|< 2\^32)", source), name
+  span = kernel["MacroTile1"] * int(kernel["ProblemType"]["DestDataType"].numBytes())
+  assert set(re.findall(r"s_mul_hi_u32 s\d+, s\[sgprStrideD\w+\], (\d+)\s+// MT1 x ldd x bpe", source)) == {str(span)}, name
+  for m in re.finditer(r"^label_Summation_End_WeaveNLL(\w*):", source, re.M):
+    if m.group(1).endswith("_Opt"):
+      continue  # OptNLL takes no edge tile
+    store = source[m.end():_storeEnd(source, m.end())]
+    stores = re.findall(r"^\s*buffer_store_\w+ v\[[^\]]+\], (v\[[^\]]+\]|v\d+), s\[sgprSrdD:sgprSrdD\+3\], (\S+) offen", store, re.M)
+    assert stores and all(soff != "null" for _, soff in stores), (name, m.group(1))
+    assert "store offset" in store, (name, m.group(1))
+    # every D store takes an address bounded at M (one v_cndmask per row offset, none left unbounded)
+    bounded = set(re.findall(r"^\s*v_cndmask_b32 (v\[[^\]]+\]|v\d+), BufferOOB, .*past M", store, re.M))
+    assert bounded and {vaddr for vaddr, _ in stores} <= bounded, (name, m.group(1), bounded)
+
+
 @pytest.mark.parametrize("config, index", _GROUPS, ids=["%s:%u" % group for group in _GROUPS])
 def test_every_weave_store_configuration_generates(config, index):
   """A benchmark run drops a configuration the solution checks reject or whose weave key is turned off without failing,
@@ -82,8 +106,8 @@ def test_every_weave_store_configuration_generates(config, index):
   for (name, source, error), kernel in zip(results, kernels):
     assert error == 0 and "label_Summation_End_WeaveNLL" in source, (config, index, name, error)
     _checkWeaveStores(kernel, (config, index, name), source)
-    # TDMStoreInst bounds the D store to D per tile, so edge tiles weave too
-    assert len(_EDGE_TERM.findall(source)) == (0 if kernel["TDMStoreInst"] else 2), (config, index, name)
+    # edge tiles weave too: TDMStoreInst bounds its store by tensor_dim, the buffer_store weave bounds its own
+    _checkEdgeStore(kernel, (config, index, name), source)
     if kernel["LDSSegmentBRotate"]:
       odd = source.index("label_WeaveNLL_End_Odd:")
       assert odd > source.index("label_Summation_End_WeaveNLL"), (config, index, name)
