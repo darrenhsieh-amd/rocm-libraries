@@ -23283,6 +23283,25 @@ class KernelWriterAssembly(KernelWriter):
         if kernel["BufferStore"]:
           addr0 = vgpr(addrCalc.addrDVgpr)
           addr1 = sgpr("SrdPeerD" if peerD else "SrdD", 4)
+          weaveEdge = self.states.weaveEdgeStore
+          if weaveEdge is not None and not peerD:
+            # WeaveStoreInNll edge store: columns past N fall outside num_records (counted with the SGPR offset);
+            # a row past M gets the address BufferOOB, once per row offset.
+            wsOffset = sgpr(weaveEdge["soffset"])
+            key = (addrCalc.addrDVgpr, addrCalc.globalOffset)
+            if key not in weaveEdge["addr"]:
+              bounded = self.vgprPool.checkOut(1, "weaveEdgeAddr")
+              rows = addrCalc.globalOffset // int(self.states.bpeCexternal)
+              sizeM = sgpr("PackedSize0") if len(kernel["PackedC0IndicesX"]) > 1 else self.sizeRef(kernel["ProblemType"]["Index0"])
+              row = vgpr(self.vgprs.coord0)
+              if rows:
+                module.add(VAddU32(dst=vgpr(bounded), src0=rows, src1=row, comment="row of offset +%u" % rows))
+                row = vgpr(bounded)
+              module.add(VCmpLtU32(dst=VCC(), src0=row, src1=sizeM, comment="row < M ?"))
+              module.add(VCndMaskB32(dst=vgpr(bounded), src0="BufferOOB", src1=vgpr(addrCalc.addrDVgpr), src2=VCC(),
+                                     comment="past M: out of range"))
+              weaveEdge["addr"][key] = bounded
+            addr0 = vgpr(weaveEdge["addr"][key])
         else:
           addr0 = vgpr(addrCalc.addrDVgpr,2)
           addr1 = ""
