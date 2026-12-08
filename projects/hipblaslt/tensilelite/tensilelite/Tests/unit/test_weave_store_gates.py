@@ -1,8 +1,8 @@
 # Copyright Advanced Micro Devices, Inc., or its affiliates.
 # SPDX-License-Identifier: MIT
-"""WeaveStoreInNll gates on gfx1250: each case takes a group of weave_store_gfx1250.yaml, flips one knob and checks
-that the weave key is turned off (the kernel is still built, without the weave path) or that the solution is rejected
-with the weave diagnostic."""
+"""WeaveStoreInNll gates on gfx1250: each case takes a group of weave_store_gfx1250.yaml (or the StreamK one), flips one
+knob and checks that the weave key is turned off (the kernel is still built, without the weave path) or that the solution
+is rejected with the weave diagnostic."""
 import copy
 from pathlib import Path
 
@@ -14,7 +14,7 @@ from tensilelite.Components.WeaveStoreInNll import weaveOffReason, weaveRejectRe
 
 pytestmark = pytest.mark.unit
 _DIR = Path(__file__).resolve().parents[1] / "common/gemm/gfx12"
-_MAIN = "weave_store_gfx1250.yaml"
+_MAIN, _SK = "weave_store_gfx1250.yaml", "weave_store_streamk_gfx1250.yaml"
 _NLL, _HPLR = 0, 10  # group indices in _MAIN: HalfPLR 0 (fp8 MT256x128), HalfPLR 1 / 2 (fp8 MT256x256)
 _TDM_HPLR, _TDM_NLL = 19, 20  # bf16 TDMStoreInst, HalfPLR 2 / HalfPLR 0
 _NT = {"LDSTrInst": True, "LDSSegmentBRotate": 0, "LDSSegmentInterleave": 0, "SourceSwap": False, "StoreVectorWidth": 8}
@@ -62,12 +62,14 @@ REJECT = [  # (id, config, group, ProblemType changes, fork changes, diagnostic)
   ("halfplr_sia0", _MAIN, _HPLR, None, {"ScheduleIterAlg": 0}, "HalfPLR needs ScheduleIterAlg 4"),
   ("streamk_halfplr", _MAIN, _HPLR, None, {"StreamK": 3}, "HalfPLR with a persistent kernel is not implemented yet"),
   ("streamk_tdm_store", _MAIN, _TDM_NLL, None, {"StreamK": 3}, "TDMStoreInst with a persistent kernel is not implemented yet"),
-  ("streamk", _MAIN, _NLL, None, {"StreamK": 3}, "persistent kernels (StreamK) are not implemented yet"),
+  ("data_parallel_persistent", _SK, 0, None, {"TileProcessingStrategy": "DataParallel"},
+   "persistent kernels other than StreamK are not implemented"),
+  ("streamk_pap", _SK, 0, None, {"PrefetchAcrossPersistent": 1}, "PrefetchAcrossPersistent with StreamK is on hold"),
 ]
 
 
-@pytest.mark.parametrize("config, index", [(_MAIN, _NLL), (_MAIN, _HPLR), (_MAIN, _TDM_HPLR), (_MAIN, _TDM_NLL)],
-                         ids=["nll", "halfplr", "tdm_store_halfplr", "tdm_store_nll"])
+@pytest.mark.parametrize("config, index", [(_MAIN, _NLL), (_MAIN, _HPLR), (_MAIN, _TDM_HPLR), (_MAIN, _TDM_NLL), (_SK, 0)],
+                         ids=["nll", "halfplr", "tdm_store_halfplr", "tdm_store_nll", "streamk"])
 def test_weave_store_accepted(capsys, config, index):
   solutions, out = _solve(capsys, config, index)
   assert len(solutions) == 1 and solutions[0]["WeaveStoreInNll"], out
@@ -122,3 +124,14 @@ def test_weave_store_reason(capsys, problemType, state, check, why):
   s.update(state or {})
   reason = (weaveOffReason if check == "off" else weaveRejectReason)(s)
   assert reason is not None and reason.startswith(why), reason
+
+
+@pytest.mark.parametrize("key, value", [("StreamKAtomic", 1), ("WorkAssignment", "DynamicWorkQueue")], ids=["atomic", "dynamic"])
+def test_weave_store_rejects_other_streamk(capsys, key, value):
+  """StreamKAtomic and the dynamic assignments (SK4 / SK5) are rejected; the solution checks stop most such
+  configurations earlier, so the reason is read from a copy of an accepted StreamK solution's state."""
+  solutions, out = _solve(capsys, _SK, 0)
+  assert len(solutions) == 1, out
+  state = copy.deepcopy(solutions[0]._state)
+  state[key] = value
+  assert weaveRejectReason(state) == "StreamK needs StreamKAtomic 0 and the StaticGrid assignment (not SK4 / SK5)"
