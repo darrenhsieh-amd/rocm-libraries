@@ -11,7 +11,7 @@ import config_harness
 
 pytestmark = pytest.mark.unit
 _DIR = Path(__file__).resolve().parents[1] / "common/gemm/gfx12"
-_CONFIGS = ("weave_store_gfx1250.yaml", "weave_store_alpha_gfx1250.yaml")
+_CONFIGS = ("weave_store_gfx1250.yaml", "weave_store_streamk_gfx1250.yaml", "weave_store_alpha_gfx1250.yaml")
 _GROUPS = [(config, index) for config in _CONFIGS for index, _ in config_harness.benchmark_problem_fingerprints(_DIR / config)]
 # weave_ok's M / N edge terms (none any more): a branch to the ordinary path (HalfPLR 0) or an s_cselect (HalfPLR 1 / 2)
 _EDGE_TERM = re.compile(r"label_WeaveNLL_End\w*\s+// jump if edges required|// fail if [MN] edge")
@@ -113,10 +113,11 @@ def test_every_weave_store_configuration_generates(config, index):
       assert odd > source.index("label_Summation_End_WeaveNLL"), (config, index, name)
 
 
-@pytest.mark.parametrize("config, index", [("weave_store_gfx1250.yaml", 0), ("weave_store_gfx1250.yaml", 10)], ids=["nll", "halfplr"])
+@pytest.mark.parametrize("config, index", [("weave_store_gfx1250.yaml", 0), ("weave_store_gfx1250.yaml", 10),
+                                           ("weave_store_streamk_gfx1250.yaml", 5)], ids=["nll", "halfplr", "streamk_epilogue"])
 def test_weave_store_long_branches(monkeypatch, config, index):
   """A weave path past the reach of s_cbranch: every weave_ok branch to the ordinary path is a long branch (HalfPLR:
-  the dispatch to the stubs)."""
+  the dispatch to the stubs; StreamK with a run-time epilogue: the epilogue and K-tail terms too)."""
   from tensilelite.Components import WeaveStoreInNll
   monkeypatch.setattr(WeaveStoreInNll, "_SHORT_BRANCH_MAX_INSTS", 0)
   kernels, results = _emit(config, index)
