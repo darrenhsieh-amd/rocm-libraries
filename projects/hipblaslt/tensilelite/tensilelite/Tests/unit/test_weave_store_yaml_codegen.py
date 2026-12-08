@@ -11,7 +11,7 @@ import config_harness
 
 pytestmark = pytest.mark.unit
 _DIR = Path(__file__).resolve().parents[1] / "common/gemm/gfx12"
-_CONFIGS = ("weave_store_gfx1250.yaml", "weave_store_alpha_gfx1250.yaml")
+_CONFIGS = ("weave_store_gfx1250.yaml", "weave_store_streamk_gfx1250.yaml", "weave_store_alpha_gfx1250.yaml")
 _GROUPS = [(config, index) for config in _CONFIGS for index, _ in config_harness.benchmark_problem_fingerprints(_DIR / config)]
 # weave_ok's M / N edge terms: a branch to the ordinary path (HalfPLR 0) or an s_cselect (HalfPLR 1 / 2)
 _EDGE_TERM = re.compile(r"label_WeaveNLL_End\w*\s+// jump if edges required|// fail if [MN] edge")
