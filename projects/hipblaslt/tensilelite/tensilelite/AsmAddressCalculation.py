@@ -474,6 +474,8 @@ class AddrCalculation:
                         ss.singleColGateAddrUpdated = True
                     else:
                         ss.singleColDAddrUpdated    = True
+                        if kw.states.weaveEdgeStore is not None:
+                            kw.states.weaveEdgeStore["addr"] = {}  # the bounded copies of the old address are stale
                     module.add(vectorAddMultiplyBpe(addrVgpr, rowPtr, elementVgpr, bpe, \
                         comment="optSingleColVgpr scaleToBpe: sharedAddrVgpr <- cinRowPtr + coord0, scaled by BPE. BSHERE:coord0=%d, coord0Vgpr=%d"%(kw.vgprs.coord0, self.coord0Vgpr)))
         elif ss.optSharedColVgpr:
@@ -1003,7 +1005,14 @@ class AddrCalculation:
                     dstLow = dst+0
                     dstHigh = dst+1
 
-                if numRows >= 0:
+                weaveEdge = self.kernelWriter.states.weaveEdgeStore
+                if weaveEdge is not None and tc == 'D' and dst == -1:
+                    # WeaveStoreInNll edge store: SrdD's base stays at the tile (its num_records ends at column N), the
+                    # column step goes to the store's SGPR offset, which the range check counts.
+                    op = SAddU32 if numRows >= 0 else SSubU32
+                    module.add(op(dst=sgpr(weaveEdge["soffset"]), src0=sgpr(weaveEdge["soffset"]), src1=sgpr(incSrc), \
+                                  comment="incToNextRow(%u): store offset %s= inc" % (numRows, "+" if numRows >= 0 else "-")))
+                elif numRows >= 0:
                     module.add(SAddU32(dst=sgpr(dstLow), \
                                         src0=sgpr(dstLow), \
                                         src1=sgpr(incSrc), \
