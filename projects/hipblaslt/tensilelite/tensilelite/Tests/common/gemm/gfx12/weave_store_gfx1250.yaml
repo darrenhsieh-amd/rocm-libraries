@@ -12,8 +12,8 @@ GlobalParameters: {PrintSolutionRejectionReason: true, SyncsPerBenchmark: 0, Num
 BenchmarkProblems:
   ########################################
   # WeaveStoreInNll: the D store is woven into the WMMAs of the last k step (gfx1250). Every configuration
-  # below gives a weave kernel (test_weave_store_yaml_codegen.py checks it). Edge tiles, a K tail, batch > 1
-  # and a single k step take the ordinary store path at run time; the other tiles take the weave path.
+  # below gives a weave kernel (test_weave_store_yaml_codegen.py checks it). Edge tiles (except with TDMStoreInst),
+  # a K tail, batch > 1 and a single k step take the ordinary store path at run time; the other tiles weave.
   ########################################
   # G0 HalfPLR 0 (NLL), fp8 MT256x128: PGR x shadow init (on: OptNLL with its own weave split) x SourceSwap
   - - {OperationType: GEMM, DataType: F8, DestDataType: F8, ComputeDataType: s, HighPrecisionAccumulate: true, TransposeA: true,
@@ -1283,7 +1283,7 @@ BenchmarkProblems:
         - Exact: [520, 264, 1, 1000]
         - Exact: [512, 512, 2, 1024]
         - Exact: [256, 256, 1, 256]
-  # G21 bf16 TDMStoreInst, HalfPLR 2
+  # G21 bf16 TDMStoreInst, HalfPLR 2 (edge tiles weave too: M / N / both edges, M < MT0, M % VW != 0, a wave past N)
   - - {Activation: false, ActivationType: hipblaslt_all, Batched: true, ComputeDataType: 0, DataType: 7, DestDataType: 7, HighPrecisionAccumulate: true,
       OperationType: GEMM, SupportUserArgs: true, TransposeA: true, TransposeB: false, UseBeta: true, UseBias: 0, UseScaleAlphaVec: 0}
     - InitialSolutionParameters: null
@@ -1350,7 +1350,13 @@ BenchmarkProblems:
         - Exact: [330, 520, 1, 1000]
         - Exact: [320, 512, 2, 512]
         - Exact: [160, 256, 1, 128]
-  # G22 bf16 TDMStoreInst, HalfPLR 0
+        - Exact: [330, 512, 1, 512]
+        - Exact: [320, 520, 1, 512]
+        - Exact: [330, 520, 1, 512]
+        - Exact: [160, 512, 1, 384]
+        - Exact: [333, 512, 1, 256]
+        - Exact: [320, 100, 1, 256]
+  # G22 bf16 TDMStoreInst, HalfPLR 0 (edge tiles weave too: M / N / both edges, M < MT0, M % VW != 0, a wave past N)
   - - {Activation: false, ActivationType: hipblaslt_all, Batched: true, ComputeDataType: 0, DataType: 7, DestDataType: 7, HighPrecisionAccumulate: true,
       OperationType: GEMM, SupportUserArgs: true, TransposeA: true, TransposeB: false, UseBeta: true, UseBias: 0, UseScaleAlphaVec: 0}
     - InitialSolutionParameters: null
@@ -1417,6 +1423,12 @@ BenchmarkProblems:
         - Exact: [330, 520, 1, 1000]
         - Exact: [320, 512, 2, 512]
         - Exact: [160, 256, 1, 128]
+        - Exact: [330, 512, 1, 512]
+        - Exact: [320, 520, 1, 512]
+        - Exact: [330, 520, 1, 512]
+        - Exact: [160, 512, 1, 384]
+        - Exact: [333, 512, 1, 256]
+        - Exact: [320, 100, 1, 256]
   # G23 ClusterDim 2x2, HalfPLR 1; edge sizes mix weaving and ordinary workgroups in a cluster (loop copy 1 / 2 / 0)
   - - {OperationType: GEMM, DataType: F8, DestDataType: F8, ComputeDataType: s, HighPrecisionAccumulate: true, TransposeA: true,
       TransposeB: false, UseBeta: true, Batched: true, Activation: false, SupportUserArgs: true, UseBias: 0}
