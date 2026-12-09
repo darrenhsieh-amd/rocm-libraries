@@ -17,6 +17,7 @@ _DIR = Path(__file__).resolve().parents[1] / "common/gemm/gfx12"
 _MAIN, _SK = "weave_store_gfx1250.yaml", "weave_store_streamk_gfx1250.yaml"
 _NLL, _HPLR = 0, 10  # group indices in _MAIN: HalfPLR 0 (fp8 MT256x128), HalfPLR 1 / 2 (fp8 MT256x256)
 _TDM_HPLR, _TDM_NLL = 19, 20  # bf16 TDMStoreInst, HalfPLR 2 / HalfPLR 0
+_TDM_BROT_HPLR, _TDM_BROT_NLL = 25, 26  # fp8 TDMStoreInst + B-rotate, HalfPLR 1 / 2 and HalfPLR 0 PGR 2
 _NT = {"LDSTrInst": True, "LDSSegmentBRotate": 0, "LDSSegmentInterleave": 0, "SourceSwap": False, "StoreVectorWidth": 8}
 
 
@@ -50,8 +51,6 @@ def _solve(capsys, config, index, problemType=None, **forks):
 
 OFF = [  # (id, config, group, ProblemType changes, fork changes): the kernel is built without the weave path
   ("nt_halfplr", _MAIN, _HPLR, {"TransposeA": False, "TransposeB": True}, _NT),
-  ("halfplr_tdmsi_brotate", _MAIN, _HPLR, None, {"TDMStoreInst": True, "LDSSegmentBRotate": 1}),
-  ("nll_tdmsi_brotate", _MAIN, _NLL, None, {"TDMStoreInst": True, "LDSSegmentBRotate": 1, "PrefetchGlobalRead": 2}),
   ("eight_stores_per_wmma", _MAIN, _NLL, None, {"StoreVectorWidth": 1}),
   ("scale_ab_scalar", _MAIN, _NLL, {"UseScaleAB": "Scalar"}, {}),
   ("grouped_gemm", _MAIN, _NLL, {"GroupedGemm": True}, {}),
@@ -68,8 +67,10 @@ REJECT = [  # (id, config, group, ProblemType changes, fork changes, diagnostic)
 ]
 
 
-@pytest.mark.parametrize("config, index", [(_MAIN, _NLL), (_MAIN, _HPLR), (_MAIN, _TDM_HPLR), (_MAIN, _TDM_NLL), (_SK, 0)],
-                         ids=["nll", "halfplr", "tdm_store_halfplr", "tdm_store_nll", "streamk"])
+@pytest.mark.parametrize("config, index", [(_MAIN, _NLL), (_MAIN, _HPLR), (_MAIN, _TDM_HPLR), (_MAIN, _TDM_NLL),
+                                           (_MAIN, _TDM_BROT_HPLR), (_MAIN, _TDM_BROT_NLL), (_SK, 0)],
+                         ids=["nll", "halfplr", "tdm_store_halfplr", "tdm_store_nll", "tdm_store_brotate_halfplr",
+                              "tdm_store_brotate_nll", "streamk"])
 def test_weave_store_accepted(capsys, config, index):
   solutions, out = _solve(capsys, config, index)
   assert len(solutions) == 1 and solutions[0]["WeaveStoreInNll"], out

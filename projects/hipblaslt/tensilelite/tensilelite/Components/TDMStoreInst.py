@@ -398,8 +398,9 @@ def emitTDMStoreSetup(gwb, keepFence=False) -> Module:
   tile is written; in-flight tensor_load_to_lds are drained first when A or B is loaded with them. On ISA 12.5
   (isLdsNoopAtomicIsa) a block that loads C runs the LDS no-op atomic (_cLoadNoopAtomic) before the fence.
   keepFence: the barrier planner cannot see the LDS reads in front of it (the HalfPLR weave path, whose copy of
-  the loop StinkyTofu adds later), so the barrier is marked for it to keep. It has no memory token: StinkyTofu
-  then drains every DS and tensor op in flight in front of it, the copy's local reads included.
+  the loop StinkyTofu adds later), or would place it once in front of the B-rotate even / odd split and then again in
+  the odd arm, so the barrier is marked for it to keep (one in each arm). It has no memory token: StinkyTofu then
+  drains every DS and tensor op in flight in front of it, the copy's local reads included.
   """
   module = Module("TDMStoreSetup")
   kw = gwb.parentWriter
@@ -750,7 +751,11 @@ def emitTDMStoreFlush(gwb) -> Module:
       _tdmStoreDescriptor(gwb, module, tdm, group0.idx, group1.idx, tmp, "D")
       module.add(SWaitCnt(dscnt=0, comment="staging stores and the no-op atomic done" if noopAtomic
                           else "staging stores done"))
-      module.add(kw._syncThreads(gwb.kernel, "every wave has staged its part of the tile"))
+      # The weave store of a B-rotate kernel stages and stores inside the even / odd wave split, where the planner
+      # cannot rebuild this barrier: it is kept, and both arms hold one.
+      comment = "every wave has staged its part of the tile"
+      keep = kw.states.weaveTdmSetup is not None and gwb.kernel["LDSSegmentBRotate"]
+      module.add(kw._syncThreads(gwb.kernel, "%s: %s" % (WEAVE_KEPT_BARRIER, comment) if keep else comment))
       module.add(_skipTest(gwb, sizeJ, tmp))
       module.add(SCBranchSCC1(labelName=skipStore.getLabelName(), comment="skip the store"))
       module.add(tdm.issueStore(group0.idx, group1.idx, tensor=tdmStoreModifiers(kw.states.asmCaps, gwb.kernel)))

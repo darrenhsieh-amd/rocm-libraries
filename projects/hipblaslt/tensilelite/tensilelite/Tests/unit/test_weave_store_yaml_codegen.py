@@ -111,6 +111,19 @@ def test_every_weave_store_configuration_generates(config, index):
     if kernel["LDSSegmentBRotate"]:
       odd = source.index("label_WeaveNLL_End_Odd:")
       assert odd > source.index("label_Summation_End_WeaveNLL"), (config, index, name)
+      for opt in ("", "_Opt") if "label_Summation_End_WeaveNLL_Opt:" in source else ("",):
+        # every wave meets the same workgroup barriers: as many in pair 0's arm as in pair 1's
+        branch = source.index("s_cbranch_scc1 label_WeaveNLL_End_Odd%s " % opt)
+        odd = source.index("label_WeaveNLL_End_Odd%s:" % opt)
+        oddEnd = _storeEnd(source, odd)
+        assert source.count("s_barrier_wait", branch, odd) == source.count("s_barrier_wait", odd, oddEnd), \
+          (config, index, name, opt)
+      if kernel["TDMStoreInst"]:
+        # both TDM store barriers sit in each SIMD pair path, kept (not placed by the planner)
+        for m in re.finditer(r"^label_Summation_End_WeaveNLL(\w*):", source, re.M):
+          store = source[m.end():_storeEnd(source, m.end())]
+          assert "WeaveStoreInNll fence: all waves are done with the main-loop LDS" in store, (config, index, name, m.group(1))
+          assert "WeaveStoreInNll fence: every wave has staged" in store, (config, index, name, m.group(1))
 
 
 @pytest.mark.parametrize("config, index", [("weave_store_gfx1250.yaml", 0), ("weave_store_gfx1250.yaml", 10),
