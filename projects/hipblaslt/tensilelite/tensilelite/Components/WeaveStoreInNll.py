@@ -86,10 +86,6 @@ def weaveOffReason(state):
   if weaveStoresPerWmma(state) > _MAX_STORES_PER_WMMA:
     return "%u stores per WMMA (StoreVectorWidth %u); weave measured up to %u" \
       % (weaveStoresPerWmma(state), state["StoreVectorWidth"], _MAX_STORES_PER_WMMA)
-  # The barrier planner cannot place the TDM store's staging barrier inside the B-rotate even / odd split (HalfPLR 1 / 2;
-  # HalfPLR 0 with PrefetchGlobalRead 2 too).
-  if state["TDMStoreInst"] and state.get("LDSSegmentBRotate", 0):
-    return "TDMStoreInst with LDSSegmentBRotate: the TDM store barrier would sit in the even / odd wave split"
   # NT reads A and B with ds_load_tr8: the loop schedule puts 24-40 of the last sub-iteration's loads after the
   # copied sub-iterations, and the copy issues them in one burst there.
   if state["HalfPLR"] and state["ProblemType"]["TLUA"] and state["ProblemType"]["TLUB"]:

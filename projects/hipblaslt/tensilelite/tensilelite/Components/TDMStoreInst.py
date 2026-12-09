@@ -750,7 +750,11 @@ def emitTDMStoreFlush(gwb) -> Module:
       _tdmStoreDescriptor(gwb, module, tdm, group0.idx, group1.idx, tmp, "D")
       module.add(SWaitCnt(dscnt=0, comment="staging stores and the no-op atomic done" if noopAtomic
                           else "staging stores done"))
-      module.add(kw._syncThreads(gwb.kernel, "every wave has staged its part of the tile"))
+      # The weave store of a B-rotate kernel stages and stores inside the even / odd wave split, where the planner
+      # cannot rebuild this barrier: it is kept, and both arms hold one.
+      comment = "every wave has staged its part of the tile"
+      keep = kw.states.weaveTdmSetup is not None and gwb.kernel["LDSSegmentBRotate"]
+      module.add(kw._syncThreads(gwb.kernel, "%s: %s" % (WEAVE_KEPT_BARRIER, comment) if keep else comment))
       module.add(_skipTest(gwb, sizeJ, tmp))
       module.add(SCBranchSCC1(labelName=skipStore.getLabelName(), comment="skip the store"))
       module.add(tdm.issueStore(group0.idx, group1.idx, tensor=tdmStoreModifiers(kw.states.asmCaps, gwb.kernel)))

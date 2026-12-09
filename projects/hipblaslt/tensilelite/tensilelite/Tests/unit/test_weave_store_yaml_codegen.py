@@ -111,6 +111,11 @@ def test_every_weave_store_configuration_generates(config, index):
     if kernel["LDSSegmentBRotate"]:
       odd = source.index("label_WeaveNLL_End_Odd:")
       assert odd > source.index("label_Summation_End_WeaveNLL"), (config, index, name)
+      if kernel["TDMStoreInst"]:
+        # the staging barrier in front of the TDM store sits in each SIMD pair path, kept (not rebuilt by the planner)
+        for m in re.finditer(r"^label_Summation_End_WeaveNLL(\w*):", source, re.M):
+          store = source[m.end():_storeEnd(source, m.end())]
+          assert "WeaveStoreInNll fence: every wave has staged" in store, (config, index, name, m.group(1))
 
 
 @pytest.mark.parametrize("config, index", [("weave_store_gfx1250.yaml", 0), ("weave_store_gfx1250.yaml", 10),
