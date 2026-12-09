@@ -52,6 +52,20 @@ def _storeEnd(source, start):
   return min(i for i in (source.find("s_endpgm", start), source.find("PersistentLoopClose", start), len(source)) if i >= 0)
 
 
+def _weaveStores(kernel, source):
+  """(split, pair, store code) of every weave store. Each split (ordinary NLL / HalfPLR "", OptNLL "_Opt") has one store
+  prep; with B-rotate it is followed by the SIMD pair branch, and pair 1's store starts at its own label."""
+  stores = []
+  for opt in ("", "_Opt") if "label_Summation_End_WeaveNLL_Opt:" in source else ("",):
+    starts = [("", "label_Summation_End_WeaveNLL%s:" % opt)]
+    if kernel["LDSSegmentBRotate"]:
+      starts.append(("_Odd", "label_WeaveNLL_End_Odd%s:" % opt))
+    for pair, label in starts:
+      start = source.index(label) + len(label)
+      stores.append((opt, pair, source[start:_storeEnd(source, start)]))
+  return stores
+
+
 def _checkWeaveStores(kernel, name, source):
   """The weave store has no alpha multiply: weave_ok holds alpha == 1 (OptNLL's guard does for its own split), and each
   weave copy is a single store. With OptNLL code, its split comes in front of the OptNLL store when a run-time epilogue
@@ -62,13 +76,10 @@ def _checkWeaveStores(kernel, name, source):
   if "label_Summation_End_WeaveNLL_Opt:" in source:
     # the OptNLL store stays only for tiles a run-time epilogue keeps off the weave path
     assert bool(weaveEpilogueTerms(kernel)) == ("label_Summation_End_OptNLL" in source), name
-  for opt in ("", "_Opt") if "label_Summation_End_WeaveNLL_Opt:" in source else ("",):
-    for suffix in ("", "_Odd") if kernel["LDSSegmentBRotate"] else ("",):
-      start = source.index("label_Summation_End_WeaveNLL%s%s:" % (suffix, opt))
-      store = source[start:_storeEnd(source, start)]
-      assert not _ALPHA_VALU.search(store), (name, suffix, opt)
-      # CompactLoopStore: the weave store reads the accumulators with plain v_mov (no M0-indexed loop copy)
-      assert not (kernel["CompactLoopStore"] and "v_movrel" in store), (name, suffix, opt)
+  for opt, pair, store in _weaveStores(kernel, source):
+    assert not _ALPHA_VALU.search(store), (name, pair, opt)
+    # CompactLoopStore: the weave store reads the accumulators with plain v_mov (no M0-indexed loop copy)
+    assert not (kernel["CompactLoopStore"] and "v_movrel" in store), (name, pair, opt)
 
 
 def _checkEdgeStore(kernel, name, source):
@@ -83,25 +94,23 @@ def _checkEdgeStore(kernel, name, source):
   assert re.search(r"MT1 x ldd x bpe (>= 2\^32: the store offset would wrap|< 2\^32)", source), name
   span = kernel["MacroTile1"] * int(kernel["ProblemType"]["DestDataType"].numBytes())
   assert set(re.findall(r"s_mul_hi_u32 s\d+, s\[sgprStrideD\w+\], (\d+)\s+// MT1 x ldd x bpe", source)) == {str(span)}, name
-  for m in re.finditer(r"^label_Summation_End_WeaveNLL(\w*):", source, re.M):
-    if m.group(1).endswith("_Opt"):
+  for opt, pair, store in _weaveStores(kernel, source):
+    if opt:
       continue  # OptNLL takes no edge tile
-    store = source[m.end():_storeEnd(source, m.end())]
     stores = re.findall(r"^\s*buffer_store_\w+ v\[[^\]]+\], (v\[[^\]]+\]|v\d+), s\[sgprSrdD:sgprSrdD\+3\], (\S+) offen", store, re.M)
-    assert stores and all(soff != "null" for _, soff in stores), (name, m.group(1))
-    assert "store offset" in store, (name, m.group(1))
+    assert stores and all(soff != "null" for _, soff in stores), (name, pair)
+    assert "store offset" in store, (name, pair)
     # every D store takes an address bounded at M (one v_cndmask per row offset, none left unbounded)
     bounded = set(re.findall(r"^\s*v_cndmask_b32 (v\[[^\]]+\]|v\d+), BufferOOB, .*past M", store, re.M))
-    assert bounded and {vaddr for vaddr, _ in stores} <= bounded, (name, m.group(1), bounded)
+    assert bounded and {vaddr for vaddr, _ in stores} <= bounded, (name, pair, bounded)
 
 
 @pytest.mark.parametrize("config, index", _GROUPS, ids=["%s:%u" % group for group in _GROUPS])
 def test_every_weave_store_configuration_generates(config, index):
   """A benchmark run drops a configuration the solution checks reject or whose weave key is turned off without failing,
   so here every configuration of the group gives a WeaveStoreInNll solution no other configuration gives, and every
-  kernel generates without an error code and contains the weave path. With B-rotate the path has one copy per SIMD pair,
-  and the second copy assembles with the symbols from before the first. The weave store has no alpha multiply
-  (_checkWeaveStores)."""
+  kernel generates without an error code and contains the weave path. With B-rotate one store prep is followed by one
+  copy + store per SIMD pair. The weave store has no alpha multiply (_checkWeaveStores)."""
   kernels, results = _emit(config, index)
   for (name, source, error), kernel in zip(results, kernels):
     assert error == 0 and "label_Summation_End_WeaveNLL" in source, (config, index, name, error)
@@ -109,21 +118,22 @@ def test_every_weave_store_configuration_generates(config, index):
     # edge tiles weave too: TDMStoreInst bounds its store by tensor_dim, the buffer_store weave bounds its own
     _checkEdgeStore(kernel, (config, index, name), source)
     if kernel["LDSSegmentBRotate"]:
-      odd = source.index("label_WeaveNLL_End_Odd:")
-      assert odd > source.index("label_Summation_End_WeaveNLL"), (config, index, name)
+      # one store prep per split, in front of the SIMD pair branch
+      assert "label_Summation_End_WeaveNLL_Odd" not in source, (config, index, name)
       for opt in ("", "_Opt") if "label_Summation_End_WeaveNLL_Opt:" in source else ("",):
-        # every wave meets the same workgroup barriers: as many in pair 0's arm as in pair 1's
+        prep = source.index("label_Summation_End_WeaveNLL%s:" % opt)
         branch = source.index("s_cbranch_scc1 label_WeaveNLL_End_Odd%s " % opt)
+        assert prep < branch < source.index("label_WeaveNLL_End_Odd%s:" % opt), (config, index, name, opt)
+        # every wave meets the same workgroup barriers: as many in pair 0's arm as in pair 1's
         odd = source.index("label_WeaveNLL_End_Odd%s:" % opt)
         oddEnd = _storeEnd(source, odd)
         assert source.count("s_barrier_wait", branch, odd) == source.count("s_barrier_wait", odd, oddEnd), \
           (config, index, name, opt)
       if kernel["TDMStoreInst"]:
         # both TDM store barriers sit in each SIMD pair path, kept (not placed by the planner)
-        for m in re.finditer(r"^label_Summation_End_WeaveNLL(\w*):", source, re.M):
-          store = source[m.end():_storeEnd(source, m.end())]
-          assert "WeaveStoreInNll fence: all waves are done with the main-loop LDS" in store, (config, index, name, m.group(1))
-          assert "WeaveStoreInNll fence: every wave has staged" in store, (config, index, name, m.group(1))
+        for opt, pair, store in _weaveStores(kernel, source):
+          assert "WeaveStoreInNll fence: all waves are done with the main-loop LDS" in store, (config, index, name, opt, pair)
+          assert "WeaveStoreInNll fence: every wave has staged" in store, (config, index, name, opt, pair)
 
 
 @pytest.mark.parametrize("config, index", [("weave_store_gfx1250.yaml", 0), ("weave_store_gfx1250.yaml", 10),
