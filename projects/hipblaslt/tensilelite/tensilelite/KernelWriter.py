@@ -571,6 +571,7 @@ class StateValues:
   weaveOptNllLent: object                = None    # WeaveStoreInNll: lent SGPR variables at the OptNLL start
   weaveTdmSetup: object                  = None    # WeaveStoreInNll + TDMStoreInst: Module that takes the store setup
   weaveTdmFolds: object                  = None    # WeaveStoreInNll + TDMStoreInst: {64 KiB step: VGPR = staged base + step}
+  weaveTdmPrep: Optional[dict]           = None    # WeaveStoreInNll + TDMStoreInst: staged-tile base / descriptor registers the store prep set
   weaveIterSgpr: object                  = None    # WeaveStoreInNll + HalfPLR: SGPR the loop copies compare LoopCounterL with
   weaveHplrMac: object                   = None    # WeaveStoreInNll + HalfPLR: loop copy 0's last-sub-iteration MAC code
   weaveHplrCopySgpr: object              = None    # WeaveStoreInNll + HalfPLR: SGPR = loop copy of the last k step

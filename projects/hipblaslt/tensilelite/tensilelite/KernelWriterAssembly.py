@@ -20077,7 +20077,9 @@ class KernelWriterAssembly(KernelWriter):
                 edgeModule.add(SLongBranch(endLabel, tmpPair, tmpOff, posLabel, comment="jump to end"))
           else:
             tdmStoreBlock = vectorWidth in tdmVectorWidths
-            tdmStoreLdsBase = self.vgprPool.checkOut(1, "tdmStoreLdsBase") if tdmStoreBlock else None
+            weaveTdmPrep = self.states.weaveTdmPrep if tdmStoreBlock else None
+            tdmStoreLdsBase = weaveTdmPrep["base"] if weaveTdmPrep else \
+              (self.vgprPool.checkOut(1, "tdmStoreLdsBase") if tdmStoreBlock else None)
             currentInstLength, activationTypeStr = \
             self.globalWriteElementBatch(kernel, tPA, tPB, activation,
                                           applyAlpha, beta, edge, atomic,
@@ -20089,7 +20091,7 @@ class KernelWriterAssembly(KernelWriter):
                                           emitGateResidual=emitGateResidual,
                                           hasMultipleGlobalWriteModes=hasMultipleGlobalWriteModes,
                                           tdmStoreLdsBase=tdmStoreLdsBase)
-            if tdmStoreBlock:
+            if tdmStoreBlock and not weaveTdmPrep:
               self.vgprPool.checkIn(tdmStoreLdsBase)
           # Edge conditions and branches
           if edge == True:

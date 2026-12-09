@@ -890,16 +890,12 @@ def _alphaIsOne(kernel, tmpSgpr):
   return module
 
 
-def _weaveStore(writer, kernel, tPA, tPB, lastSubIter, copy, oddWave, edge):
+def _weaveStore(writer, kernel, tPA, tPB, lastSubIter, copy, oddWave, edge, sOff):
   """The weave path after its prep: the woven copy of the last sub-iteration and the full-tile beta-0 store,
   without the alpha multiply (weave_ok holds alpha == 1). copy None: the copy went in front of the prep (unknown
-  buffer layout), so every store follows its last WMMA. edge: the store bounds M / N edge tiles itself (see
-  _weaveEdgePrep)."""
+  buffer layout), so every store follows its last WMMA. edge: the store bounds M / N edge tiles itself, column
+  offset in SGPR sOff (see _weaveEdgePrep)."""
   module = Module("WeaveNLL store")
-  sOff = None
-  if edge:
-    prep, sOff = _weaveEdgePrep(writer, kernel)
-    module.add(prep)
   writer.states.weaveEdgeStore = {"soffset": sOff, "addr": {}} if edge else None
   # TDMStoreInst: the store's setup (the barrier after every wave's last LDS read, the lane's address in the
   # staged tile) goes here, before the copy, which reads no LDS; GlobalWriteBatch fills it.
@@ -947,15 +943,19 @@ def _weaveStore(writer, kernel, tPA, tPB, lastSubIter, copy, oddWave, edge):
   return module
 
 
-def _weavePath(writer, kernel, tPA, tPB, lastSubIter, oddWave=False, tag=""):
-  """The weave path: store prep, then its own copy of the last sub-iteration with the full-tile beta-0 store.
+# The acc-read / alpha queues endSummation builds and the store pops (_storeReadyOrder reorders them in place).
+_ACC_QUEUES = ("accVgprRead", "accVgprWrite", "mulAlphaMultipleBuffer", "mulAlphaOther")
+
+
+def _weavePaths(writer, kernel, tPA, tPB, lastSubIter, tag=""):
+  """The weave path: store prep, then its own copy of the last sub-iteration with the full-tile beta-0 store; with
+  B-rotate one copy + store per SIMD pair after the one prep (it does not depend on the pair).
 
   Generated like the OptNLL store, in the GSU == 1 view of the kernel, on copies of the register pools so
   the ordinary path allocates as if this code did not exist. The prep (store sgprs, the SrdD start when the
-  kernel has no shadow init, lane addresses) runs before the copy and only takes registers the copy does
-  not read. oddWave: the B-rotate copy for SIMD pair 1 (no un-swap; see _storeReadyOrder). tag keeps the labels of a
-  second weave split (in OptNLL) apart."""
-  module = Module("WeaveNLL path")
+  kernel has no shadow init, lane addresses, edge bounds) runs before the copy and only takes registers the copy
+  does not read. tag keeps the labels of a second weave split (in OptNLL) apart."""
+  module = Module("WeaveNLL paths")
   gsuBackup = kernel["GlobalSplitU"]
   accumBackup = kernel["_GlobalAccumulation"]
   nepbsBackup = kernel["NumElementsPerBatchStore"]
@@ -971,10 +971,9 @@ def _weavePath(writer, kernel, tPA, tPB, lastSubIter, oddWave=False, tag=""):
   # endSummation sees e.g. "SrdD" as defined, skips it, and hands its register to SrdC.
   savedSgprNames = copy_module.copy(writer.sgprs)
   try:
-    suffix = ("_Odd" if oddWave else "") + tag
     dead = _deadVgprRanges(writer, kernel, lastSubIter)
     prep = Module("WeaveNLL store prep")
-    endLabel = WEAVE_SUMMATION_END_LABEL + suffix
+    endLabel = WEAVE_SUMMATION_END_LABEL + tag
     if dead is None:
       # Unknown buffer layout: everything the OptNLL store takes, so the store waits for the last WMMA.
       module.add(deepcopy(lastSubIter))
@@ -987,13 +986,54 @@ def _weavePath(writer, kernel, tPA, tPB, lastSubIter, oddWave=False, tag=""):
       # No shadow init: SrdD is not set up yet. Beta is 0, so only D. The post-loop copy undefines.
       # weave_ok holds GSU == 1 and no StreamK parallel reduction, so no multiple / split buffer offset.
       prep.add(writer.globalWriteWorkGroupInit(kernel, skipUndefine=True, channels=["D"],
-                                               labelSuffix="_WeaveNLL" + suffix, noMultipleBuffer=True))
+                                               labelSuffix="_WeaveNLL" + tag, noMultipleBuffer=True))
     with _withoutRuntimeEpilogue(writer, kernel):
       prep.add(writer.notLocalSplitUGlobalWriteIndices(kernel))
-      module.add(prep)
       # OptNLL takes no edge tile; TDMStoreInst bounds the store by tensor_dim.
-      module.add(_weaveStore(writer, kernel, tPA, tPB, lastSubIter, None if dead is None else deepcopy(lastSubIter),
-                             oddWave, edge=not _edgeByTdm(kernel) and tag != "_Opt"))
+      edge = not _edgeByTdm(kernel) and tag != "_Opt"
+      sOff = None
+      if edge:
+        edgePrep, sOff = _weaveEdgePrep(writer, kernel)
+        prep.add(edgePrep)
+      if kernel["TDMStoreInst"]:
+        from .TDMStoreInst import emitTDMStoreWeavePrep  # TDMStoreInst imports through Components
+        # The staged-tile address and the TDM descriptor read no accumulator: here, not after the last WMMA.
+        tdmPrep, writer.states.weaveTdmPrep = emitTDMStoreWeavePrep(writer, kernel)
+        prep.add(tdmPrep)
+      module.add(prep)
+
+      def store(oddWave):
+        return _weaveStore(writer, kernel, tPA, tPB, lastSubIter, None if dead is None else deepcopy(lastSubIter),
+                           oddWave, edge, sOff)
+
+      if not kernel.get("LDSSegmentBRotate"):
+        module.add(store(False))
+      else:
+        # B-rotate: SIMD pair 1 keeps its accumulators rotated and stores them in another order, so each pair
+        # has its own copy + store (the WMMAs are the same). Pair 1 starts from the state after the prep (the
+        # store reorders the prep's acc-read queues in place).
+        prepVgprPool = deepcopy(writer.vgprPool)
+        prepSgprPool = deepcopy(writer.sgprPool)
+        prepSgprNames = copy_module.copy(writer.sgprs)
+        prepVgprs = deepcopy(writer.vgprs)
+        prepCodes = {n: deepcopy(getattr(writer.codes, n)) for n in _ACC_QUEUES if hasattr(writer.codes, n)}
+        oddLabel = Label(WEAVE_SKIP_LABEL + "_Odd" + tag, "")
+        writer._emitTdmWaveParitySCCAuto(module, kernel, "%s: B-rotate SIMD pair 1 (odd wave)?" % WEAVE_KEY)
+        module.add(SCBranchSCC1(labelName=oddLabel.getLabelName(), comment="odd wave: rotated accumulators"))
+        evenStore = store(False)
+        module.add(evenStore)
+        prepVgprPool.appendPool(writer.vgprPool.size())
+        prepSgprPool.appendPool(writer.sgprPool.size())
+        writer.vgprPool, writer.sgprPool, writer.sgprs, writer.vgprs = \
+          prepVgprPool, prepSgprPool, prepSgprNames, prepVgprs
+        for n, q in prepCodes.items():
+          setattr(writer.codes, n, q)
+        kernel["NumElementsPerBatchStore"] = nepbsBackup
+        kernel["CompactLoopStore"] = clsBackup
+        # Pair 1 assembles with the symbols from after the prep (pair 0's store .sets names in its own pools).
+        module.add(_restoreSymbols(writer, evenStore))
+        module.add(oddLabel)
+        module.add(store(True))
   finally:
     kernel["GlobalSplitU"] = gsuBackup
     kernel["_GlobalAccumulation"] = accumBackup
@@ -1003,6 +1043,7 @@ def _weavePath(writer, kernel, tPA, tPB, lastSubIter, oddWave=False, tag=""):
     writer.states.weaveFullTileStore = False
     writer.states.weaveTdmSetup = None
     writer.states.weaveTdmFolds = None
+    writer.states.weaveTdmPrep = None
     writer.states.weaveEdgeStore = None
     writer.states.bpeCexternal = bpeBackup
     # Keep the larger pool size, as the OptNLL path does (swapBackGprPool).
@@ -1033,22 +1074,9 @@ def _restoreSymbols(writer, body):
 
 
 def _weaveBody(writer, kernel, tPA, tPB, lastSubIter, tag=""):
-  """The weave path, or with B-rotate one per SIMD pair (tag: see _weavePath)."""
+  """The weave path(s) (tag: see _weavePaths)."""
   body = Module("WeaveNLL paths")
-  if kernel.get("LDSSegmentBRotate"):
-    # B-rotate: SIMD pair 1 keeps its accumulators rotated and stores them in another order, so each pair
-    # has its own copy (the WMMAs are the same).
-    oddLabel = Label(WEAVE_SKIP_LABEL + "_Odd" + tag, "")
-    writer._emitTdmWaveParitySCCAuto(body, kernel, "%s: B-rotate SIMD pair 1 (odd wave)?" % WEAVE_KEY)
-    body.add(SCBranchSCC1(labelName=oddLabel.getLabelName(), comment="odd wave: rotated accumulators"))
-    evenPath = _weavePath(writer, kernel, tPA, tPB, lastSubIter, tag=tag)
-    body.add(evenPath)
-    # Pair 1 assembles with the symbols from before pair 0 (the store prep .sets names in its own pools).
-    body.add(_restoreSymbols(writer, evenPath))
-    body.add(oddLabel)
-    body.add(_weavePath(writer, kernel, tPA, tPB, lastSubIter, oddWave=True, tag=tag))
-  else:
-    body.add(_weavePath(writer, kernel, tPA, tPB, lastSubIter, tag=tag))
+  body.add(_weavePaths(writer, kernel, tPA, tPB, lastSubIter, tag=tag))
   # The order chosen here is final (WMMAs, stores, SrdD steps, data VGPR ring): StinkyTofu's DAG scheduler leaves
   # these blocks as they are; its wait insertion and hazard passes still run on them.
   for it in body.flatitems():
