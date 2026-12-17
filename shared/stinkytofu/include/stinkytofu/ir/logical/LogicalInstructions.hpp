@@ -97,6 +97,7 @@ class LogicalInstruction : public IRBase {
     std::optional<VOP3PModifiers> vop3;             ///< VOP3P (op_sel) modifier
     std::optional<True16Modifiers> true16;          ///< True16 (.l/.h half-select) modifier
     std::optional<std::vector<int>> memtoken;  ///< Memory token IDs for LDS dependency tracking
+    bool keeporder = false;  ///< DAG scheduler keeps the block's program order (KeepOrderData)
     std::optional<std::array<int, 7>>
         swaitcnt;  ///< {vlcnt,vscnt,dlcnt,dscnt,kmcnt,maxLgkmcnt,maxVmcnt}
     std::optional<SDelayAluData>
