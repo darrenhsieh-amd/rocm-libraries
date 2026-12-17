@@ -163,6 +163,26 @@ def test_weave_store_long_branches(monkeypatch, config, index):
     assert "alpha != 1: the weave store" not in source, name
 
 
+def test_weave_store_halfplr_block_per_loop_copy():
+  """HalfPLR: every loop copy has a weave block of its own, in loop copy order, each with its own store, so no
+  register moves run in front of a shared block."""
+  kernels, results = _emit("weave_store_gfx1250.yaml", 10)
+  checked = 0
+  for (name, source, error), kernel in zip(results, kernels):
+    assert error == 0, (name, error)
+    if not kernel["HalfPLR"]:
+      continue
+    assert "WeaveNLL_Stub" not in source, name
+    copies = sorted(int(c) for c in re.findall(r"^label_WeaveNLL_Copy(\d+):", source, re.M))
+    assert copies and copies == list(range(1, len(copies) + 1)), (name, copies)
+    starts = [source.index("label_WeaveNLL_Shared:")] + [source.index("label_WeaveNLL_Copy%u:" % c) for c in copies]
+    assert starts == sorted(starts), name
+    for c in copies:
+      assert "label_Summation_End_WeaveNLL_C%u:" % c in source, (name, c)
+    checked += 1
+  assert checked, "no HalfPLR kernel in the group"
+
+
 def test_weave_store_unknown_buffer_layout(monkeypatch):
   """Without the layout of the A / B buffers the last sub-iteration copy goes in front of the store prep, and the
   store follows it."""

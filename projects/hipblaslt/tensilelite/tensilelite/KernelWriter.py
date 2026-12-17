@@ -60,7 +60,7 @@ from .Components.StreamK import StreamKKernelState
 from .Components.CustomSchedule import customMainLoopSchedule
 from .Components.ClusterLoad import ClusterLoadTDM
 from .Components.WeaveStoreInNll import weaveInThisNll, weaveSplit, weaveEpilogueLoad, weaveHalfPlr, weaveHplrInit, \
-  weaveHplrCapture, weaveHplrBlock, WEAVE_SHARED_LABEL
+  weaveHplrCapture, weaveHplrBlock, weaveCopyLabel
 from .Components.Subtile.Kernel import *
 from .Components.Subtile.SubtileLdsLayout import applyLdsLayout
 from .Components.DecouplePGR import decouplePGRBlocks, decoupledSingleBuffered, dcpLdsSide, dcpLateFillIncrements
@@ -573,7 +573,7 @@ class StateValues:
   weaveTdmFolds: object                  = None    # WeaveStoreInNll + TDMStoreInst: {64 KiB step: VGPR = staged base + step}
   weaveTdmPrep: Optional[dict]           = None    # WeaveStoreInNll + TDMStoreInst: staged-tile base / descriptor registers the store prep set
   weaveIterSgpr: object                  = None    # WeaveStoreInNll + HalfPLR: SGPR the loop copies compare LoopCounterL with
-  weaveHplrMac: object                   = None    # WeaveStoreInNll + HalfPLR: loop copy 0's last-sub-iteration MAC code
+  weaveHplrMac: object                   = None    # WeaveStoreInNll + HalfPLR: {loop copy: its last-sub-iteration MAC code}
   weaveHplrCopySgpr: object              = None    # WeaveStoreInNll + HalfPLR: SGPR = loop copy of the last k step
   weaveHplrPrefixWmmas: int              = 0       # WeaveStoreInNll + HalfPLR: WMMAs of loop copy 0's sub-iterations 0..L-2
                                                    # (StinkyTofu copies them into the weave block: WeavePrefixWmmas)
@@ -5480,8 +5480,8 @@ class KernelWriter(PersistentKernelState, StreamKKernelState, metaclass=abc.ABCM
       if not kernel["UseCustomMainLoopSchedule"]:
         subIterCode = self._makeSubIterSchedule(kernel, tensorParametersA, tensorParametersB, localReads, \
                       u, pointerLWCode, pointerLRCode, waitCode, macIterCode, waitLWCode, syncCode, pack[packIdx], packPre[packPreIdx], module, localReadsSecondHalf)
-        if self.states.weaveIterSgpr is not None and lc == 0:
-          weaveHplrCapture(self, kernel, u, subIterCode, macIterCode)
+        if self.states.weaveIterSgpr is not None:
+          weaveHplrCapture(self, kernel, lc, u, subIterCode, macIterCode)
         module.add(subIterCode) # add scheduled "other", local reads, local writes
 
       self.states.SubTileIdx = (self.states.SubTileIdx + 1) % kernel["numSubTiles"]
@@ -7933,13 +7933,16 @@ class KernelWriter(PersistentKernelState, StreamKKernelState, metaclass=abc.ABCM
                                             startLabel="label_LoopBeginL" + self.RAP_ITERN_SUFFIX))
       stinky_module_options["CloneList"] = cloneList
       if self.states.weaveHplrPrefixWmmas:
-        # WeaveStoreInNll + HalfPLR: StinkyTofu copies loop copy 0's sub-iterations 0..L-2, as scheduled, to the
-        # start of the weave block (WeavePrefixClonePass).
+        # WeaveStoreInNll + HalfPLR: StinkyTofu copies loop copy c's sub-iterations 0..L-2, as scheduled, to the
+        # start of weave block c (WeavePrefixClonePass, one per loop copy; copy c starts after c loop exits).
         stinky_module_options["WeavePrefixWmmas"] = self.states.weaveHplrPrefixWmmas
         loopChar = self.states.indexChars[kernel["ProblemType"]["IndicesSummation"][self.states.unrollIdx]]
         stinky_module_options["WeavePrefixStartLabel"] = \
           Label(self.rapLabel("LoopBegin%s" % loopChar), "").getLabelName()
-        stinky_module_options["WeavePrefixInsertLabel"] = Label(WEAVE_SHARED_LABEL, "").getLabelName()
+        stinky_module_options["WeavePrefixInsertLabel"] = ",".join(
+          weaveCopyLabel(c).getLabelName() for c in range(self.states.unrollLoopCopies))
+        stinky_module_options["WeavePrefixExitLabel"] = \
+          Label(self.rapLabel("LoopEnd%s" % loopChar), "").getLabelName()
       # Prefetch lead before its tensor_load, in WMMA windows. With HalfPLR the loop body holds
       # three TDM stages: measured best ~25 when A is sub-byte and ~30 otherwise on gfx1250
       # MAF (it was 40 while the hazard model delayed each prefetch by about 5 windows).
