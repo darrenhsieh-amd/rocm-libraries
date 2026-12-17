@@ -1533,4 +1533,37 @@ void computeSwPrefetchRelPhase1Accum(Function& func,
                 << " accumByte=" << out.accumByte[bp] << " accumExit=" << out.accumExit[bp] << "\n";
     }
 }
+
+std::vector<StinkyInstruction*> insertSwPrefetchInstPcRelAtBlockStart(BasicBlock& bb, int count,
+                                                                      GfxArchID archId,
+                                                                      bool emitXnackWait) {
+    std::vector<StinkyInstruction*> prefetches;
+    const HwInstDesc* pfMc = getMCIDByUOp(GFX::s_prefetch_inst_pc_rel, archId);
+    if (pfMc == nullptr || count <= 0) return prefetches;
+    IRList::iterator pos = bb.begin();
+    while (pos != bb.end()) {
+        auto* inst = dyn_cast<StinkyInstruction>(pos.getNodePtr());
+        if (inst != nullptr && !isPseudoInst(inst)) break;
+        ++pos;
+    }
+    AsmIRBuilder builder(bb, archId);
+    if (needsSwPrefetchXcntWait(bb, pos, emitXnackWait)) {
+        if (const HwInstDesc* xcntMc = getMCIDByUOp(GFX::s_wait_xcnt, archId)) {
+            StinkyInstruction* xcnt = builder.create(xcntMc);
+            xcnt->addSrcReg(StinkyRegister(0));  // xcnt = 0
+            bb.insertIR(pos, xcnt);
+        }
+    }
+    for (int k = 0; k < count; ++k) {
+        StinkyInstruction* prefetch = builder.create(pfMc);
+        addSwPrefetchInstPcRelOperands(*prefetch);
+        bb.insertIR(pos, prefetch);
+        prefetches.push_back(prefetch);
+    }
+    return prefetches;
+}
+
+void setSwPrefetchInstPcRelOffset(StinkyInstruction& prefetch, int64_t offset) {
+    prefetch.setSrcReg(0, StinkyRegister(static_cast<int32_t>(offset)));
+}
 }  // namespace stinkytofu

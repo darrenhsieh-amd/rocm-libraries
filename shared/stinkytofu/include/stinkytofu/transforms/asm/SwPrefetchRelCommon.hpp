@@ -8,6 +8,7 @@
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <vector>
 
 #include "stinkytofu/Export.hpp"
 #include "stinkytofu/hardware/ArchHelper.hpp"
@@ -161,5 +162,15 @@ STINKYTOFU_EXPORT int insertSwPrefetchLabelsDynamicPerBbAnchor(
     const std::unordered_map<std::string, int64_t>* asmSetSymbols, bool emitXnackWait,
     bool allowSwPrefetchInsertion,
     const char* debugPassTag = "SwInstructionPrefetchRelDynamicPassPerBbAnchor");
+
+/// Inserts \p count `s_prefetch_inst_pc_rel` (`koffset` 0, `klength` 31) before the first real
+/// instruction of \p bb, behind the same `s_wait_xcnt 0` a grid insert gets when an SMEM replay
+/// group is open there. Returns the prefetches in order; their offsets are set with
+/// `setSwPrefetchInstPcRelOffset` once the layout is known.
+STINKYTOFU_EXPORT std::vector<StinkyInstruction*> insertSwPrefetchInstPcRelAtBlockStart(
+    BasicBlock& bb, int count, GfxArchID archId, bool emitXnackWait);
+
+/// Sets the `koffset` (bytes from the next instruction) of a prefetch made by the helpers above.
+STINKYTOFU_EXPORT void setSwPrefetchInstPcRelOffset(StinkyInstruction& prefetch, int64_t offset);
 
 }  // namespace stinkytofu

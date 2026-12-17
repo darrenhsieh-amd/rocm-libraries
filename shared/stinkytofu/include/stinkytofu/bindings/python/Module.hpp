@@ -136,6 +136,8 @@
     X(PostLoopPrefixStartLabel, std::string)      \
     X(PostLoopPrefixInsertLabel, std::string)     \
     X(PostLoopPrefixExitLabel, std::string)       \
+    X(SwPrefetchEntryLabel, std::string)          \
+    X(SwPrefetchEntryEndLabel, std::string)       \
     X(DsReadQueueDepth, int)                      \
     X(DsReadDrainLatency, int)                    \
     X(WmmaRefillMode, int)                        \
