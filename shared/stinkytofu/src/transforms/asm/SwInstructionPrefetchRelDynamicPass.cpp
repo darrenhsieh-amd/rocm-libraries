@@ -3,12 +3,14 @@
 
 #include "stinkytofu/transforms/asm/SwInstructionPrefetchRelDynamicPass.hpp"
 
+#include <algorithm>
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include "stinkytofu/bindings/python/Module.hpp"
@@ -19,6 +21,7 @@
 #include "stinkytofu/ir/asm/StinkyAsmIR.hpp"
 #include "stinkytofu/support/LoopDetection.hpp"
 #include "stinkytofu/transforms/asm/AccumulateInstructionSizePass.hpp"
+#include "stinkytofu/transforms/asm/InstructionSizeCosting.hpp"
 #include "stinkytofu/transforms/asm/SwPrefetchRelCommon.hpp"
 
 namespace stinkytofu {
@@ -48,8 +51,12 @@ class SwInstructionPrefetchRelDynamicPass : public StinkyInstPass {
         const int64_t blockGlobalStart = m_byteOffsetBase;
         BasicBlock* bp = &bb;
         const int64_t bbEntryAccum = m_phase1.accumByte.at(bp);
+        // Phase 1 layout -> this block's Phase 2 position (every insert before it is counted).
+        const int64_t layoutShift = blockGlobalStart - m_phase1.layoutStart.at(bp);
+        placeEntryBursts(bb, layoutShift);
         const bool allowIns =
-            !m_skipSwPrefetchInNaturalLoopBodies || (findLoopForBB(m_loops, &bb) == nullptr);
+            (!m_skipSwPrefetchInNaturalLoopBodies || (findLoopForBB(m_loops, &bb) == nullptr)) &&
+            !coveredByEntryBurst(bb, blockGlobalStart + m_phase1.blockLocalBytes.at(bp));
         // XNACK replay is what the drain before a prefetch in an open replay group guards against;
         // where the driver has it off there is nothing to replay and nothing to pay for.
         const bool emitXnackWait = passCtx.getAsmCapsConfig().enableXnackReplay;
@@ -59,10 +66,9 @@ class SwInstructionPrefetchRelDynamicPass : public StinkyInstPass {
             // layout into Phase 2's post-insert coordinates so the per-BB grid stays
             // aligned with this BB's actual emitted offsets.
             const int64_t firstPostCp = m_phase1.firstPostCpLayoutByte.at(bp);
-            const int64_t anchor =
-                firstPostCp == kSwPrefetchNoPerBbGridAnchor
-                    ? kSwPrefetchNoPerBbGridAnchor
-                    : firstPostCp + (blockGlobalStart - m_phase1.layoutStart.at(bp));
+            const int64_t anchor = firstPostCp == kSwPrefetchNoPerBbGridAnchor
+                                       ? kSwPrefetchNoPerBbGridAnchor
+                                       : firstPostCp + layoutShift;
             inserted = insertSwPrefetchLabelsDynamicPerBbAnchor(
                 bb, blockGlobalStart, bbEntryAccum, anchor, 0, archId,
                 m_debug ? m_debugStream : nullptr, &m_asmSetSymbols, emitXnackWait, allowIns,
@@ -105,6 +111,9 @@ class SwInstructionPrefetchRelDynamicPass : public StinkyInstPass {
                 m_debugStream = &std::cerr;
             }
         }
+
+        m_entryBursts.clear();
+        if (!m_entryLabels.empty()) planEntryBursts(func, passCtx);
 
         computeSwPrefetchRelPhase1Accum(func, &m_asmSetSymbols, m_phase1,
                                         m_debug ? m_debugStream : nullptr, getName(),
@@ -165,7 +174,148 @@ class SwInstructionPrefetchRelDynamicPass : public StinkyInstPass {
         m_usePerBbAnchorPrefetchGrid = enable;
     }
 
+    /// Entry bursts: the code from an entry label up to its end label runs once, straight through,
+    /// after the path into it is decided (e.g. a WeaveStoreInNll block). The entry block gets one
+    /// prefetch per 4 KiB of that code past the CP window, so the rest arrives while the entry
+    /// runs instead of when the wave reaches it. A block the CFG reaches from the entry before the
+    /// end, and which the burst fetches in full, gets no grid prefetch of its own; any other block
+    /// keeps the grid. Both lists are comma separated and pair up in order; empty = off.
+    void setEntryBursts(std::string entryLabels, std::string endLabels) {
+        m_entryLabels = std::move(entryLabels);
+        m_endLabels = std::move(endLabels);
+    }
+
    private:
+    /// 32 KiB: what the CP window preloads, so a burst plus that window fit the 64 KiB I$.
+    static constexpr int kEntryBurstMaxPrefetches = 8;
+    /// Sizing only: the burst and earlier bursts push the range back a little. What a burst
+    /// covers is decided in Phase 2 from final addresses, so a short burst only leaves the grid.
+    static constexpr int64_t kEntryBurstSizingSlackBytes = 256;
+    static constexpr int64_t kICacheLineBytes = 128;
+
+    struct EntryBurst {
+        BasicBlock* entry = nullptr;
+        std::vector<StinkyInstruction*> prefetches;
+        std::unordered_set<const BasicBlock*> reachable;  // from the entry, the end block excluded
+        int64_t windowEnd = -1;  // one past the fetched bytes; set when Phase 2 lays out the entry
+    };
+
+    static BasicBlock* findBlockByLabel(Function& func, const std::string& label) {
+        for (BasicBlock& bb : func)
+            if (bb.getLabel() == label) return &bb;
+        return nullptr;
+    }
+
+    static std::vector<std::string> splitLabels(const std::string& list) {
+        std::vector<std::string> out;
+        for (size_t pos = 0; pos <= list.size();) {
+            size_t comma = list.find(',', pos);
+            if (comma == std::string::npos) comma = list.size();
+            if (comma > pos) out.push_back(list.substr(pos, comma - pos));
+            pos = comma + 1;
+        }
+        return out;
+    }
+
+    /// Blocks the CFG (CFGBuilderPass; long branches included) reaches from \p entry without
+    /// passing through \p end.
+    static std::unordered_set<const BasicBlock*> reachableBefore(BasicBlock& entry,
+                                                                 const BasicBlock& end) {
+        std::unordered_set<const BasicBlock*> seen{&entry};
+        std::vector<BasicBlock*> work{&entry};
+        while (!work.empty()) {
+            BasicBlock* bb = work.back();
+            work.pop_back();
+            for (BasicBlock* succ : bb->getSuccessors())
+                if (succ != &end && seen.insert(succ).second) work.push_back(succ);
+        }
+        return seen;
+    }
+
+    /// Before Phase 1, so its layout already holds the bursts. Each burst is sized from the
+    /// layout without bursts: one prefetch per 4 KiB of [max(P(0), entry), end).
+    void planEntryBursts(Function& func, PassContext& passCtx) {
+        const std::vector<std::string> entries = splitLabels(m_entryLabels);
+        const std::vector<std::string> ends = splitLabels(m_endLabels);
+        const auto& archArr = passCtx.getGemmTileConfig().arch;
+        const GfxArchID archId =
+            getGfxArchID(static_cast<uint32_t>(archArr[0]), static_cast<uint32_t>(archArr[1]),
+                         static_cast<uint32_t>(archArr[2]));
+        const bool emitXnackWait = passCtx.getAsmCapsConfig().enableXnackReplay;
+        SwPrefetchRelPhase1Accum layout;
+        computeSwPrefetchRelPhase1Accum(func, &m_asmSetSymbols, layout, nullptr, getName(),
+                                        m_usePerBbAnchorPrefetchGrid);
+        for (size_t i = 0; i < entries.size() && i < ends.size(); ++i) {
+            BasicBlock* entry = findBlockByLabel(func, entries[i]);
+            BasicBlock* end = findBlockByLabel(func, ends[i]);
+            if (entry == nullptr || end == nullptr) continue;
+            const int64_t first =
+                std::max<int64_t>(kSwPrefetchFirstGlobalByte, layout.layoutStart.at(entry));
+            const int64_t last = layout.layoutStart.at(end);
+            if (last <= first) continue;  // all of it is in the CP window
+            const int n = static_cast<int>(std::min<int64_t>(
+                kEntryBurstMaxPrefetches,
+                (last - first + kEntryBurstSizingSlackBytes + kSwPrefetchSpacingBytes - 1) /
+                    kSwPrefetchSpacingBytes));
+            // The entry block must lie inside its own burst, or a grid prefetch would go in
+            // ahead of the burst and move it.
+            if (layout.blockLocalBytes.at(entry) + kICacheLineBytes > n * kSwPrefetchSpacingBytes)
+                continue;
+            EntryBurst burst;
+            burst.entry = entry;
+            burst.reachable = reachableBefore(*entry, *end);
+            burst.prefetches =
+                insertSwPrefetchInstPcRelAtBlockStart(*entry, n, archId, emitXnackWait);
+            if (m_debug)
+                *m_debugStream << "[" << getName() << "] entry burst " << entries[i] << ".."
+                               << ends[i] << ": " << burst.prefetches.size()
+                               << " prefetches for layout bytes [" << first << ", " << last << "), "
+                               << burst.reachable.size() << " blocks reachable\n";
+            if (!burst.prefetches.empty()) m_entryBursts.push_back(std::move(burst));
+        }
+    }
+
+    /// Phase 2, at a burst's entry block. Nothing goes in ahead of the burst (the entry is
+    /// covered), so its prefetches sit at their Phase 1 address plus \p layoutShift. Prefetch k
+    /// fetches the 4 KiB from S + k * 4 KiB, S = the line holding the first byte past the burst, or
+    /// P(0) if that byte is still in the CP window.
+    void placeEntryBursts(const BasicBlock& bb, int64_t layoutShift) {
+        for (EntryBurst& burst : m_entryBursts) {
+            if (burst.entry != &bb) continue;
+            const auto nextPc = [&](StinkyInstruction* prefetch) {
+                return m_phase1.layoutGlobal.at(prefetch) + layoutShift +
+                       getEffectiveBaseSizeInBytes(*prefetch);
+            };
+            const int64_t windowStart =
+                std::max<int64_t>(kSwPrefetchFirstGlobalByte, nextPc(burst.prefetches.back())) &
+                ~(kICacheLineBytes - 1);
+            for (size_t k = 0; k < burst.prefetches.size(); ++k)
+                setSwPrefetchInstPcRelOffset(*burst.prefetches[k],
+                                             windowStart +
+                                                 static_cast<int64_t>(k) * kSwPrefetchSpacingBytes -
+                                                 nextPc(burst.prefetches[k]));
+            burst.windowEnd = windowStart + static_cast<int64_t>(burst.prefetches.size()) *
+                                                kSwPrefetchSpacingBytes;
+            if (m_debug)
+                *m_debugStream << "[" << getName() << "] entry burst at \"" << bb.getLabel()
+                               << "\" fetches [" << windowStart << ", " << burst.windowEnd << ")\n";
+        }
+    }
+
+    /// True when a placed burst reaches \p bb and fetches all of it (\p blockEndGlobal is final:
+    /// a covered block gets no insert).
+    bool coveredByEntryBurst(const BasicBlock& bb, int64_t blockEndGlobal) const {
+        for (const EntryBurst& burst : m_entryBursts)
+            if (burst.windowEnd >= 0 && burst.reachable.count(&bb) != 0 &&
+                blockEndGlobal <= burst.windowEnd)
+                return true;
+        return false;
+    }
+
+    std::string m_entryLabels;
+    std::string m_endLabels;
+    std::vector<EntryBurst> m_entryBursts;
+
     SwPrefetchRelPhase1Accum m_phase1;
     int64_t m_totalCycles = 0;
     int m_totalInstructionCount = 0;
@@ -187,9 +337,12 @@ class SwInstructionPrefetchRelDynamicPass : public StinkyInstPass {
 char SwInstructionPrefetchRelDynamicPass::ID = 0;
 
 std::unique_ptr<Pass> createSwInstructionPrefetchRelDynamicPass(const std::string& debugOutputPath,
-                                                                bool usePerBbAnchorPrefetchGrid) {
+                                                                bool usePerBbAnchorPrefetchGrid,
+                                                                const std::string& entryLabels,
+                                                                const std::string& entryEndLabels) {
     auto p = std::make_unique<SwInstructionPrefetchRelDynamicPass>();
     p->setUsePerBbAnchorPrefetchGrid(usePerBbAnchorPrefetchGrid);
+    p->setEntryBursts(entryLabels, entryEndLabels);
     p->setDebugOutputPath(debugOutputPath);
     if (!debugOutputPath.empty()) p->setDebug(true);
     return p;
@@ -199,6 +352,8 @@ std::unique_ptr<Pass> createSwInstructionPrefetchRelDynamicPass(StinkyAsmModule&
                                                                 bool usePerBbAnchorPrefetchGrid) {
     auto p = std::make_unique<SwInstructionPrefetchRelDynamicPass>();
     p->setUsePerBbAnchorPrefetchGrid(usePerBbAnchorPrefetchGrid);
+    p->setEntryBursts(module.getModuleOptions().SwPrefetchEntryLabel,
+                      module.getModuleOptions().SwPrefetchEntryEndLabel);
     if (!module.getOutputDir().empty()) {
         const std::string costBasename =
             module.getOutputName().empty() ? module.getName() : module.getOutputName();

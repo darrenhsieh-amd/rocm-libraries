@@ -422,3 +422,151 @@ TEST_F(SwInstructionPrefetchRelDynamicPassTest,
     EXPECT_GE(inserted, 1);
     EXPECT_EQ(countPrefetchInstPcRel(*bb), inserted);
 }
+
+// ---------------------------------------------------------------------------------------------
+// Entry bursts. The fixture's "entry" block is the kernel start; it is padded past P(0) so the
+// burst region starts outside the CP window. Successors are wired the way the IR converter does,
+// so reachability comes from the CFG, not from layout fall-through.
+namespace {
+void addVAdds(BasicBlock* bb, GfxArchID arch, int count) {
+    for (int i = 0; i < count; ++i) createVAddInBlock(bb, arch, 0, 1, 2);  // 4 B each
+}
+
+void wire(BasicBlock* from, BasicBlock* to) {
+    from->addSuccessor(to);
+    to->addPredecessor(from);
+}
+
+std::vector<StinkyInstruction*> prefetchesIn(BasicBlock& bb) {
+    std::vector<StinkyInstruction*> out;
+    for (auto it = bb.begin(); it != bb.end(); ++it) {
+        auto* inst = dyn_cast<StinkyInstruction>(it.getNodePtr());
+        if (inst != nullptr && inst->getUnifiedOpcode() == GFX::s_prefetch_inst_pc_rel)
+            out.push_back(inst);
+    }
+    return out;
+}
+}  // namespace
+
+class SwPrefetchEntryBurstTest : public SwInstructionPrefetchRelDynamicPassTest {
+   protected:
+    /// Kernel start padded to 33792 (past P(0)), then the entry block "weave" (400 B).
+    BasicBlock* addEntry() {
+        createVAddInBlock(bb, arch, 0, 1, 2);
+        appendAlignDirective(bb, 33792);
+        BasicBlock* entry = func->createBasicBlock("weave");
+        addVAdds(entry, arch, 100);
+        return entry;
+    }
+
+    void run(bool xnackReplay = false) {
+        PassManager pm;
+        registerAllAnalyses(pm.getAnalysisManager());
+        pm.setGemmTileConfig(gemmConfig);
+        AsmCapsConfig caps;
+        caps.enableXnackReplay = xnackReplay;
+        pm.setAsmCapsConfig(caps);
+        pm.addPass(createSwInstructionPrefetchRelDynamicPass(std::string{}, true, "weave", "skip"));
+        pm.run(*func);
+    }
+};
+
+// 10.4 KiB past the window -> 3 prefetches at the entry, 4 KiB apart, the first one at the line
+// holding the first byte past the burst. The block they fetch has no grid prefetch; the block
+// past the end label keeps its own.
+TEST_F(SwPrefetchEntryBurstTest, FetchesAheadAndDropsTheGridItCovers) {
+    BasicBlock* entry = addEntry();
+    BasicBlock* body = func->createBasicBlock("body");
+    addVAdds(body, arch, 2500);
+    BasicBlock* skip = func->createBasicBlock("skip");
+    addVAdds(skip, arch, 2000);
+    wire(bb, entry);
+    wire(entry, body);
+    wire(body, skip);
+
+    run();
+
+    const std::vector<StinkyInstruction*> burst = prefetchesIn(*entry);
+    ASSERT_EQ(burst.size(), 3u);
+    EXPECT_EQ(countPrefetchInstPcRel(*body), 0);
+    EXPECT_GE(countPrefetchInstPcRel(*skip), 1);
+
+    SwPrefetchRelPhase1Accum layout;
+    computeSwPrefetchRelPhase1Accum(*func, nullptr, layout);
+    const auto target = [&](size_t k) {
+        return layout.layoutGlobal.at(burst[k]) + getEffectiveBaseSizeInBytes(*burst[k]) +
+               burst[k]->getSrcRegs()[0].getLiteralInt();
+    };
+    const int64_t pastBurst =
+        layout.layoutGlobal.at(burst.back()) + getEffectiveBaseSizeInBytes(*burst.back());
+    EXPECT_EQ(target(0), pastBurst & ~int64_t(127));
+    for (size_t k = 1; k < burst.size(); ++k)
+        EXPECT_EQ(target(k), target(0) + static_cast<int64_t>(k) * kSwPrefetchSpacingBytes);
+}
+
+// 44 KiB past the window -> the burst stops at 8 prefetches (32 KiB). The block it fetches in full
+// has no grid prefetch; the block running past the 32 KiB keeps the grid instead of losing both.
+TEST_F(SwPrefetchEntryBurstTest, CappedBurstLeavesTheGridPastItsWindow) {
+    BasicBlock* entry = addEntry();
+    BasicBlock* nearBlock = func->createBasicBlock("near");
+    addVAdds(nearBlock, arch, 7000);  // 28 KiB, inside the 32 KiB
+    BasicBlock* farBlock = func->createBasicBlock("far");
+    addVAdds(farBlock, arch, 4000);  // 16 KiB, runs past it
+    BasicBlock* skip = func->createBasicBlock("skip");
+    addVAdds(skip, arch, 10);
+    wire(bb, entry);
+    wire(entry, nearBlock);
+    wire(nearBlock, farBlock);
+    wire(farBlock, skip);
+
+    run();
+
+    EXPECT_EQ(countPrefetchInstPcRel(*entry), 8);
+    EXPECT_EQ(countPrefetchInstPcRel(*nearBlock), 0);
+    EXPECT_GE(countPrefetchInstPcRel(*farBlock), 1);
+}
+
+// Reachability follows the CFG: "other" sits right after the entry in layout but only another path
+// reaches it, so it keeps its grid prefetch; "target", which the entry branches to, is covered.
+TEST_F(SwPrefetchEntryBurstTest, CoversOnlyWhatTheCfgReachesFromTheEntry) {
+    BasicBlock* entry = addEntry();
+    BasicBlock* other = func->createBasicBlock("other");
+    addVAdds(other, arch, 1000);
+    BasicBlock* targetBlock = func->createBasicBlock("target");
+    addVAdds(targetBlock, arch, 500);
+    BasicBlock* skip = func->createBasicBlock("skip");
+    addVAdds(skip, arch, 10);
+    wire(bb, entry);
+    wire(bb, other);
+    wire(entry, targetBlock);
+    wire(other, skip);
+    wire(targetBlock, skip);
+
+    run();
+
+    EXPECT_EQ(countPrefetchInstPcRel(*entry), 2);
+    EXPECT_GE(countPrefetchInstPcRel(*other), 1);
+    EXPECT_EQ(countPrefetchInstPcRel(*targetBlock), 0);
+}
+
+// The burst follows the grid's XNACK rule: an SMEM replay group open across the fall-through into
+// the entry gets one s_wait_xcnt 0 ahead of the burst, and none when replay is off.
+TEST_F(SwPrefetchEntryBurstTest, FollowsTheGridXnackRule) {
+    for (bool replay : {true, false}) {
+        SetUp();
+        createVAddInBlock(bb, arch, 0, 1, 2);
+        appendAlignDirective(bb, 33792);
+        createSLoadB32InBlock(bb, arch, 4, 0);
+        BasicBlock* entry = func->createBasicBlock("weave");
+        addVAdds(entry, arch, 100);
+        BasicBlock* skip = func->createBasicBlock("skip");
+        addVAdds(skip, arch, 10);
+        wire(bb, entry);
+        wire(entry, skip);
+
+        run(replay);
+
+        EXPECT_EQ(countPrefetchInstPcRel(*entry), 1) << "replay=" << replay;
+        EXPECT_EQ(countSWaitXcnt(*entry), replay ? 1 : 0) << "replay=" << replay;
+    }
+}
