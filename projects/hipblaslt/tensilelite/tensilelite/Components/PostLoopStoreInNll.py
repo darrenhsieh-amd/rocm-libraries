@@ -1000,6 +1000,7 @@ def plsinSplit(writer, kernel, tPA, tPB, lastSubIter, where="ord"):
     # plsin_ok here = the run-time epilogue terms; none compiled in: every OptNLL tile takes the PLSIN path.
     writer.states.plsinOptNllOnly = not plsinEpilogueTerms(kernel)
   body = _plsinBody(writer, kernel, tPA, tPB, lastSubIter, tag=tag)
+  writer.states.plsinEntryLabels.append((PLSIN_SUMMATION_END_LABEL + tag, PLSIN_SKIP_LABEL + tag))
   isLongBranch = countInstruction(body) > _SHORT_BRANCH_MAX_INSTS
   module.add(_plsinOkCheck(writer, kernel, skipLabel, isLongBranch, epilogueOnly=(where == "opt")))
   module.add(body)
