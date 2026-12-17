@@ -78,10 +78,13 @@ class WeavePrefixClonePass : public StinkyInstPass {
    public:
     static char ID;
 
-    WeavePrefixClonePass(std::string startLabel, std::string insertLabel, int numWmmas)
+    WeavePrefixClonePass(std::string startLabel, std::string insertLabel, int numWmmas,
+                         std::string exitLabel, int skipExits)
         : startLabel_(std::move(startLabel)),
           insertLabel_(std::move(insertLabel)),
-          numWmmas_(numWmmas) {}
+          numWmmas_(numWmmas),
+          exitLabel_(std::move(exitLabel)),
+          skipExits_(skipExits) {}
 
     const char* getName() const override {
         return "WeavePrefixClonePass";
@@ -103,15 +106,21 @@ class WeavePrefixClonePass : public StinkyInstPass {
         if (hasGirFrameContract(func))
             report_fatal_error("WeavePrefixClonePass: the GIR frame pipeline is not supported");
 
-        // The first loop copy in program order, up to its first branch (the copy's exit test).
+        // Loop copy skipExits_ in program order (it starts after the skipExits_-th branch to
+        // exitLabel_, the loop exit of the copy before it), up to its first branch.
         std::vector<StinkyInstruction*> copy;
         size_t cut = 0;
         int wmmas = 0;
+        int exitsSeen = 0;
         for (BasicBlock* bb = start; bb != nullptr; bb = bb->getNext()) {
             bool branched = false;
             for (IRBase& node : *bb) {
                 auto* inst = dyn_cast<StinkyInstruction>(&node);
                 if (inst == nullptr || isPseudoInst(inst)) continue;
+                if (exitsSeen < skipExits_) {
+                    if (isBranch(*inst) && getBranchTarget(*inst) == exitLabel_) ++exitsSeen;
+                    continue;
+                }
                 if (isBranch(*inst)) {
                     branched = true;
                     break;
@@ -264,6 +273,8 @@ class WeavePrefixClonePass : public StinkyInstPass {
     std::string startLabel_;
     std::string insertLabel_;
     int numWmmas_;
+    std::string exitLabel_;
+    int skipExits_;
 };
 
 char WeavePrefixClonePass::ID = 0;
@@ -271,8 +282,9 @@ char WeavePrefixClonePass::ID = 0;
 
 namespace stinkytofu {
 std::unique_ptr<Pass> createWeavePrefixClonePass(std::string startLabel, std::string insertLabel,
-                                                 int numWmmas) {
+                                                 int numWmmas, std::string exitLabel,
+                                                 int skipExits) {
     return std::make_unique<WeavePrefixClonePass>(std::move(startLabel), std::move(insertLabel),
-                                                  numWmmas);
+                                                  numWmmas, std::move(exitLabel), skipExits);
 }
 }  // namespace stinkytofu

@@ -134,10 +134,20 @@ void addGfx1250RegionPasses(PassManager& pm, const StinkyAsmModule& module, OptL
     // WeaveStoreInNll + HalfPLR: the weave block's copy of the loop's first sub-iterations, taken
     // from the scheduled loop and placed before wait insertion, which then sees every path in.
     const auto& options = module.getModuleOptions();
-    if (options.WeavePrefixWmmas > 0)
-        pm.addPass(createWeavePrefixClonePass(options.WeavePrefixStartLabel,
-                                              options.WeavePrefixInsertLabel,
-                                              options.WeavePrefixWmmas));
+    // WeavePrefixInsertLabel may list one weave block per loop copy ("a,b,c"): block i gets loop
+    // copy i's sub-iterations (the copies end with a branch to WeavePrefixExitLabel).
+    if (options.WeavePrefixWmmas > 0) {
+        std::string labels = options.WeavePrefixInsertLabel;
+        int copyIdx = 0;
+        for (size_t pos = 0; pos <= labels.size(); ++copyIdx) {
+            size_t comma = labels.find(',', pos);
+            if (comma == std::string::npos) comma = labels.size();
+            pm.addPass(createWeavePrefixClonePass(
+                options.WeavePrefixStartLabel, labels.substr(pos, comma - pos),
+                options.WeavePrefixWmmas, options.WeavePrefixExitLabel, copyIdx));
+            pos = comma + 1;
+        }
+    }
 }
 
 /// A fresh entry-scoped PassManager with analyses + standard instrumentation.

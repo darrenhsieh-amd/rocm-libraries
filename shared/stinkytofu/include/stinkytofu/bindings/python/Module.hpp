@@ -133,6 +133,7 @@
     X(WeavePrefixWmmas, int)                      \
     X(WeavePrefixStartLabel, std::string)         \
     X(WeavePrefixInsertLabel, std::string)        \
+    X(WeavePrefixExitLabel, std::string)          \
     X(DsReadQueueDepth, int)                      \
     X(DsReadDrainLatency, int)                    \
     X(WmmaRefillMode, int)                        \
