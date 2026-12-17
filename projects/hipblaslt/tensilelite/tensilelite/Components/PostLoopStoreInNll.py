@@ -12,10 +12,13 @@ copy of that sub-iteration, with the store of every B tile placed after the WMMA
   last sub-iteration copy + D store  -->  kernel end
 
 plsin_ok is decided at run time per workgroup: GSU == 1, beta == 0, alpha == 1 and K needs no tail loop. Every other
-tile keeps today's path. Edge tiles take the PLSIN path too: the store backend bounds them (_StoreBackend). The PLSIN path replaces
-OptNLL, so the solution turns OptNoLoadLoop off when the key is on. The PLSIN store has no alpha multiply: one store
-only, so the code after it stays where it was (a second store with alpha moved the code behind it by thousands of
-instructions and cost more than it saved).
+tile keeps today's path. Edge tiles take the PLSIN path too: the store backend bounds them (_StoreBackend).
+The PLSIN store has no alpha multiply: one store only, so the code after it stays where it was (a second store with
+alpha moved the code behind it by thousands of instructions and cost more than it saved).
+
+OptNLL stays. Its guard already holds GSU == 1, beta == 0, alpha == 1, no edge and no K tail, so it gets its own split
+in front of its last sub-iteration, with only the run-time epilogue left to check; the rest keep the OptNLL store.
+The split in the ordinary NLL checks every term and takes the alpha == 1 tiles OptNLL does not (edge tiles).
 
 HalfPLR (1 or 2) has no NLL: the main loop's last k step plays its part. A workgroup that takes the PLSIN path leaves the loop one
 k step early, at the loop's own entry / exit tests, so the loop code and its schedule do not change; the PLSIN block
@@ -253,8 +256,8 @@ def plsinRejectReason(state):
 
 
 def assignPlsinGfx1250(state, reject, printRejectionReason):
-  """Resolve the key once derivation is done: turn it off where it cannot exist, reject what v1
-  does not implement, and turn OptNLL off where it stays on (the PLSIN path replaces it)."""
+  """Resolve the key once derivation is done: turn it off where it cannot exist and reject what v1
+  does not implement. OptNLL stays as the solution has it (plsinInThisNll splits it too)."""
   if tuple(state["ISA"]) != (12, 5, 0):
     return  # gfx950's PLSIN is the subtile store (Solution.assignPostLoopStoreInNll)
   if state.get(PLSIN_KEY, -1) != 1:
@@ -266,14 +269,14 @@ def assignPlsinGfx1250(state, reject, printRejectionReason):
   why = plsinRejectReason(state)
   if why is not None:
     reject(state, printRejectionReason, "%s: %s" % (PLSIN_KEY, why))
-    return
-  state["OptNoLoadLoop"] = 0
 
 
-def plsinInThisNll(kernel, isOptNLL, isNGLL, NLLindex, NLLnum, useTailloopInNll) -> bool:
-  """The PLSIN split goes into the ordinary NLL only (not NGLL, OptNLL or a tail loop in the NLL)."""
-  return isPlsinGfx1250Path(kernel) and not (isOptNLL or isNGLL or useTailloopInNll) \
-    and NLLindex == NLLnum - 1
+def plsinInThisNll(kernel, isOptNLL, isNGLL, NLLindex, NLLnum, useTailloopInNll):
+  """Where this NLL takes a PLSIN split: "opt" (OptNLL: its tiles take the PLSIN store without alpha), "ord" (the ordinary NLL), or
+  None (NGLL, a tail loop in the NLL, an NLL that is not the last)."""
+  if not isPlsinGfx1250Path(kernel) or isNGLL or useTailloopInNll or NLLindex != NLLnum - 1:
+    return None
+  return "opt" if isOptNLL else "ord"
 
 
 # Run-time epilogue: features a kernel carries but a call may leave off. The PLSIN path is generated without
@@ -323,15 +326,20 @@ def plsinSharedStoreSgprs(writer, kernel) -> bool:
     and not writer._plsinFusedFlagEligible(kernel)
 
 
-def plsinEpilogueLoad(writer, kernel):
+def plsinEpilogueLoad(writer, kernel, where="ord"):
   """At the start of the NLL that holds the PLSIN split, issue the kernarg loads plsin_ok needs, without
   waiting; the NLL sub-iterations in front of the split hide the latency.
 
   Shared (plsinSharedStoreSgprs): release the main-loop SGPRs here instead of in endSummation and load all
   store kernargs into the SGPRs endSummation would have taken; neither endSummation (PLSIN path, ordinary
   path) loads them again. Otherwise (a tail loop still reads main-loop SGPRs): load only the run-time
-  epilogue kernargs into temporaries that go back to the pool after plsin_ok."""
+  epilogue kernargs into temporaries that go back to the pool after plsin_ok.
+
+  where "opt" (OptNLL, generated on copies of the register pools): no UNDEFs, the ordinary NLL follows in the file; the
+  set of lent SGPR variables is put back when OptNLL ends (plsinOptNllEnd)."""
   writer.states.plsinEpilogueRegs = None
+  if where == "opt":
+    writer.states.plsinOptNllLent = set(writer.states.freeSgprVarPool)
   if plsinSharedStoreSgprs(writer, kernel):
     module = Module("PostLoopStore store kernargs")
     module.addComment1("%s: store kernargs for plsin_ok and both paths (no wait here)" % PLSIN_KEY)
@@ -339,7 +347,7 @@ def plsinEpilogueLoad(writer, kernel):
     writer.removeSgprVarFromPool("SrdWS")
     for tc in ("A", "B", "MXSA", "MXSB"):
       writer.removeSgprVarFromPool("GlobalReadIncs%s" % tc)
-    module.add(writer.releasePostLoopSgprs(writer.postLoopKeptSgprs(kernel)))
+    module.add(writer.releasePostLoopSgprs(writer.postLoopKeptSgprs(kernel), emit=(where != "opt")))
     module.addModuleAsFlatItems(writer.loadStoreSgprs(kernel, noSkipLoad=False))
     writer.states.plsinStoreSgprsLoaded = True
     return module
@@ -459,9 +467,15 @@ def _withoutRuntimeEpilogue(writer, kernel):
       writer.states.pureGemmArgBit = saved
 
 
-def _plsinOkCheck(writer, kernel, skipLabel, isLongBranch):
-  """plsin_ok: fall through when this workgroup takes the PLSIN path, else branch to skipLabel."""
+def _plsinOkCheck(writer, kernel, skipLabel, isLongBranch, epilogueOnly=False):
+  """plsin_ok: fall through when this workgroup takes the PLSIN path, else branch to skipLabel. epilogueOnly (OptNLL):
+  its guard holds the other terms."""
   module = Module("plsin_ok")
+  if epilogueOnly:
+    module.addComment1("%s: plsin_ok in OptNLL = no run-time epilogue (the OptNLL guard holds the rest)" % PLSIN_KEY)
+    module.add(_plsinEpilogueOk(writer, kernel, skipLabel, isLongBranch))
+    _releaseEpilogueRegs(writer, checkIn=False)
+    return module
   module.addComment1("%s: plsin_ok = no run-time epilogue, GSU == 1, beta == 0, alpha == 1, no K tail (the store bounds edge tiles)" % PLSIN_KEY)
   # First, on the registers loaded at the NLL start, which go back to the pool before the other terms take theirs.
   module.add(_plsinEpilogueOk(writer, kernel, skipLabel, isLongBranch))
@@ -800,13 +814,13 @@ def _plsinStore(writer, kernel, tPA, tPB, lastSubIter, copy):
   return module
 
 
-def _plsinPaths(writer, kernel, tPA, tPB, lastSubIter):
+def _plsinPaths(writer, kernel, tPA, tPB, lastSubIter, tag=""):
   """The PLSIN path: store prep, then its own copy of the last sub-iteration with the full-tile beta-0 store.
 
   Generated like the OptNLL store, in the GSU == 1 view of the kernel, on copies of the register pools so
   the ordinary path allocates as if this code did not exist. The prep (store sgprs, the SrdD start when the
   kernel has no shadow init, lane addresses) runs before the copy and only takes registers the copy
-  does not read."""
+  does not read. tag keeps the labels of a second PLSIN split (in OptNLL) apart."""
   module = Module("PostLoopStore paths")
   gsuBackup = kernel["GlobalSplitU"]
   accumBackup = kernel["_GlobalAccumulation"]
@@ -825,7 +839,7 @@ def _plsinPaths(writer, kernel, tPA, tPB, lastSubIter):
   try:
     dead = _deadVgprRanges(writer, kernel, lastSubIter)
     prep = Module("PostLoopStore store prep")
-    endLabel = PLSIN_SUMMATION_END_LABEL
+    endLabel = PLSIN_SUMMATION_END_LABEL + tag
     if dead is None:
       # Unknown buffer layout: everything the OptNLL store takes, so the store waits for the last WMMA.
       module.add(deepcopy(lastSubIter))
@@ -838,7 +852,7 @@ def _plsinPaths(writer, kernel, tPA, tPB, lastSubIter):
       # No shadow init: SrdD is not set up yet. Beta is 0, so only D. The post-loop copy undefines.
       # plsin_ok holds GSU == 1, so no multiple / split buffer offset.
       prep.add(writer.globalWriteWorkGroupInit(kernel, skipUndefine=True, channels=["D"],
-                                               labelSuffix="_PostLoopStore", noMultipleBuffer=True))
+                                               labelSuffix="_PostLoopStore" + tag, noMultipleBuffer=True))
     with _withoutRuntimeEpilogue(writer, kernel):
       prep.add(writer.notLocalSplitUGlobalWriteIndices(kernel))
       prep.add(_storeBackend(kernel).prep(writer, kernel))
@@ -880,10 +894,10 @@ def _restoreSymbols(writer, body):
   return module
 
 
-def _plsinBody(writer, kernel, tPA, tPB, lastSubIter):
-  """The PLSIN path."""
+def _plsinBody(writer, kernel, tPA, tPB, lastSubIter, tag=""):
+  """The PLSIN path(s) (tag: see _plsinPaths)."""
   body = Module("PostLoopStore paths")
-  body.add(_plsinPaths(writer, kernel, tPA, tPB, lastSubIter))
+  body.add(_plsinPaths(writer, kernel, tPA, tPB, lastSubIter, tag=tag))
   # The order chosen here is final (WMMAs, stores, data VGPR ring): StinkyTofu's DAG scheduler leaves
   # these blocks as they are; its wait insertion and hazard passes still run on them.
   for it in body.flatitems():
@@ -892,24 +906,41 @@ def _plsinBody(writer, kernel, tPA, tPB, lastSubIter):
   return body
 
 
-def plsinSplit(writer, kernel, tPA, tPB, lastSubIter):
+def plsinSplit(writer, kernel, tPA, tPB, lastSubIter, where="ord"):
   """plsin_ok check, the PLSIN path, and the label the ordinary path resumes at.
 
-  Emitted in front of the ordinary NLL's last sub-iteration; lastSubIter is that sub-iteration's code,
-  which the PLSIN path copies."""
+  Emitted in front of the NLL's last sub-iteration; lastSubIter is that sub-iteration's code, which the PLSIN path
+  copies. where "opt" (OptNLL, generated first): only the run-time epilogue is checked; when the kernel has none
+  every OptNLL tile takes the PLSIN path, and its own last sub-iteration and store are left out (plsinOptNllOnly)."""
+  tag = "_Opt" if where == "opt" else ""
   module = Module("PostLoopStore split")
-  skipLabel = Label(PLSIN_SKIP_LABEL, "")
+  skipLabel = Label(PLSIN_SKIP_LABEL + tag, "")
   # The epilogue kernargs are dead once plsin_ok (emitted first) has compared them: the body may take their
   # registers, or its store kernargs miss the slots the ordinary path gives them.
   if writer.states.plsinEpilogueRegs:
     writer.sgprPool.checkIn(writer.states.plsinEpilogueRegs[0])
-  body = _plsinBody(writer, kernel, tPA, tPB, lastSubIter)
+  if where == "opt":
+    writer.states.plsinOptNll = True
+    # plsin_ok here = the run-time epilogue terms; none compiled in: every OptNLL tile takes the PLSIN path.
+    writer.states.plsinOptNllOnly = not plsinEpilogueTerms(kernel)
+  body = _plsinBody(writer, kernel, tPA, tPB, lastSubIter, tag=tag)
   isLongBranch = countInstruction(body) > _SHORT_BRANCH_MAX_INSTS
-  module.add(_plsinOkCheck(writer, kernel, skipLabel, isLongBranch))
+  module.add(_plsinOkCheck(writer, kernel, skipLabel, isLongBranch, epilogueOnly=(where == "opt")))
   module.add(body)
   module.add(_restoreSymbols(writer, body))
   module.add(skipLabel)
   return module
+
+
+def plsinOptNllEnd(writer):
+  """At the end of OptNLL (its register pools are swapped back): the lent SGPR variables OptNLL's split took back go to
+  the pool again, and the ordinary NLL starts its own kernarg loads."""
+  if writer.states.plsinOptNllLent is not None:
+    writer.states.freeSgprVarPool = writer.states.plsinOptNllLent
+    writer.states.plsinOptNllLent = None
+  writer.states.plsinStoreSgprsLoaded = False
+  writer.states.plsinEpilogueRegs = None
+  writer.states.plsinOptNllOnly = False
 
 
 # HalfPLR: no NLL. The PLSIN path leaves the main loop in front of the last sub-iteration of its last k step.

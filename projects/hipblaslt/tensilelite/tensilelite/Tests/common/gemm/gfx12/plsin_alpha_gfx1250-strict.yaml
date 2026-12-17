@@ -15,7 +15,7 @@ BenchmarkProblems:
   # ordinary path of a kernel that has the PLSIN path; plsin_gfx1250.yaml runs the same kernels with alpha 1.
   # Groups are copies of the ones named in each title.
   ########################################
-  # A0 HalfPLR 0 (= G0): PGR x shadow init x SourceSwap
+  # A0 HalfPLR 0 (= G0): PGR x shadow init (on: alpha 2 skips OptNLL and the PLSIN path) x SourceSwap
   - - {OperationType: GEMM, DataType: F8, DestDataType: F8, ComputeDataType: s, HighPrecisionAccumulate: true, TransposeA: true,
       TransposeB: false, UseBeta: true, Batched: true, Activation: false, SupportUserArgs: true, UseBias: 0}
     - InitialSolutionParameters: null

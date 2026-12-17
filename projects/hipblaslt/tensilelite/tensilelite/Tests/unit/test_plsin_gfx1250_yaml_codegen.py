@@ -55,21 +55,30 @@ def _storeEnd(source, start):
   return min(i for i in (source.find("s_endpgm", start), source.find("PersistentLoopClose", start), len(source)) if i >= 0)
 
 
-def _plsinStore(source):
-  """The code of the PLSIN store."""
-  label = "label_Summation_End_PostLoopStore:"
-  start = source.index(label) + len(label)
-  return source[start:_storeEnd(source, start)]
+def _plsinStores(kernel, source):
+  """(split, store code) of every PLSIN store, one per split (ordinary NLL / HalfPLR "", OptNLL "_Opt")."""
+  stores = []
+  for opt in ("", "_Opt") if "label_Summation_End_PostLoopStore_Opt:" in source else ("",):
+    label = "label_Summation_End_PostLoopStore%s:" % opt
+    start = source.index(label) + len(label)
+    stores.append((opt, source[start:_storeEnd(source, start)]))
+  return stores
 
 
 def _checkPlsinStores(kernel, name, source):
-  """The PLSIN store has no alpha multiply: plsin_ok holds alpha == 1, and each PLSIN copy is a single store."""
+  """The PLSIN store has no alpha multiply: plsin_ok holds alpha == 1 (OptNLL's guard does for its own split), and each
+  PLSIN copy is a single store. With OptNLL code, its split comes in front of the OptNLL store when a run-time epilogue
+  is compiled in, instead of it otherwise."""
+  from tensilelite.Components.PostLoopStoreInNll import plsinEpilogueTerms
   assert "label_PostLoopStore_AlphaN" not in source, name
   assert "alpha != 1: the PLSIN store" in source or "fail unless alpha == 1" in source, name
-  store = _plsinStore(source)
-  assert not _ALPHA_VALU.search(store), name
-  # CompactLoopStore: the PLSIN store reads the accumulators with plain v_mov (no M0-indexed loop copy)
-  assert not (kernel["CompactLoopStore"] and "v_movrel" in store), name
+  if "label_Summation_End_PostLoopStore_Opt:" in source:
+    # the OptNLL store stays only for tiles a run-time epilogue keeps off the PLSIN path
+    assert bool(plsinEpilogueTerms(kernel)) == ("label_Summation_End_OptNLL" in source), name
+  for opt, store in _plsinStores(kernel, source):
+    assert not _ALPHA_VALU.search(store), (name, opt)
+    # CompactLoopStore: the PLSIN store reads the accumulators with plain v_mov (no M0-indexed loop copy)
+    assert not (kernel["CompactLoopStore"] and "v_movrel" in store), (name, opt)
 
 
 @pytest.mark.parametrize("config, index", _GROUPS, ids=["%s:%u" % group for group in _GROUPS])
@@ -84,10 +93,10 @@ def test_every_plsin_gfx1250_configuration_generates(config, index):
     _checkPlsinStores(kernel, (config, index, name), source)
     # the TDM store bounds the D store to D per tile, so edge tiles take the PLSIN path too
     assert kernel["TDMStoreInst"] and not _EDGE_TERM.findall(source), (config, index, name)
-    # the TDM descriptor reads no accumulator: built once, in the store prep, before the first staging store
-    store = _plsinStore(source)
-    assert store.count("set type field to 2(image)") == 1, (config, index, name)
-    assert store.index("set type field to 2(image)") < store.index("// stage D element"), (config, index, name)
+    # the TDM descriptor reads no accumulator: built once per split, in the store prep, before the first staging store
+    for opt, store in _plsinStores(kernel, source):
+      assert store.count("set type field to 2(image)") == 1, (config, index, name, opt)
+      assert store.index("set type field to 2(image)") < store.index("// stage D element"), (config, index, name, opt)
 
 
 @pytest.mark.parametrize("config, index", [("plsin_gfx1250.yaml", 0), ("plsin_gfx1250.yaml", 10)], ids=["nll", "halfplr"])

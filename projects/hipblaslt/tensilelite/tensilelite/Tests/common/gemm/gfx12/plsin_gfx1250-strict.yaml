@@ -16,7 +16,7 @@ BenchmarkProblems:
   # which bounds edge tiles, so they take the PLSIN path too. A K tail (and, with HalfPLR 1 / 2, a single k step)
   # takes the ordinary store path at run time.
   ########################################
-  # G0 HalfPLR 0 (NLL), fp8 MT256x128: PGR x shadow init x SourceSwap
+  # G0 HalfPLR 0 (NLL), fp8 MT256x128: PGR x shadow init (on: OptNLL with its own PLSIN split) x SourceSwap
   - - {OperationType: GEMM, DataType: F8, DestDataType: F8, ComputeDataType: s, HighPrecisionAccumulate: true, TransposeA: true,
       TransposeB: false, UseBeta: true, Batched: true, Activation: false, SupportUserArgs: true, UseBias: 0}
     - InitialSolutionParameters: null

@@ -658,6 +658,9 @@ class StateValues:
   plsinFullTileStore: bool               = False   # PostLoopStoreInNll store: full tile, beta 0
   plsinEpilogueRegs: object              = None    # PostLoopStoreInNll: (base, [(name, sgpr, dwords)]) loaded at the NLL start
   plsinStoreSgprsLoaded: bool            = False   # PostLoopStoreInNll: store kernargs loaded at the NLL start
+  plsinOptNll: bool                      = False   # PostLoopStoreInNll: OptNLL has its split (the ordinary one stores x alpha)
+  plsinOptNllOnly: bool                  = False   # PostLoopStoreInNll: every OptNLL tile takes the PLSIN path (no OptNLL store)
+  plsinOptNllLent: object                = None    # PostLoopStoreInNll: lent SGPR variables at the OptNLL start
   plsinTdmSetup: object                  = None    # PostLoopStoreInNll + TDMStoreInst: Module that takes the store setup
   plsinTdmFolds: object                  = None    # PostLoopStoreInNll + TDMStoreInst: {64 KiB step: VGPR = staged base + step}
   plsinTdmPrep: Optional[dict]           = None    # PostLoopStoreInNll + TDMStoreInst: staged-tile base / descriptor registers the store prep set
@@ -4773,8 +4776,9 @@ class KernelWriter(PersistentKernelState, StreamKKernelState, metaclass=abc.ABCM
                         module, NLLlast=NLLlast, tailloopInNll=useTailloopInNll, isNLLorNGLL=True)
         if plsin and u == kernel["LoopIters"] - 1:
           # Full tiles with beta 0 branch off here into their own copy of this sub-iteration.
-          module.add(plsinSplit(self, kernel, tensorParametersA, tensorParametersB, subIterCode))
-        module.add(subIterCode)
+          module.add(plsinSplit(self, kernel, tensorParametersA, tensorParametersB, subIterCode, plsin))
+        if not (plsin == "opt" and self.states.plsinOptNllOnly and u == kernel["LoopIters"] - 1):
+          module.add(subIterCode)
       self.states.SubTileIdx = (self.states.SubTileIdx + 1) % kernel["numSubTiles"]
       pack[packIdx] = Module()
       packPre[packPreIdx] = Module()
@@ -4910,7 +4914,7 @@ class KernelWriter(PersistentKernelState, StreamKKernelState, metaclass=abc.ABCM
     # generate no Load Loop Body code
     plsin = plsinInThisNll(kernel, isOptNLL, isNGLL, NLLindex, NLLnum, useTailloopInNll)
     if plsin:
-      module.add(plsinEpilogueLoad(self, kernel))
+      module.add(plsinEpilogueLoad(self, kernel, plsin))
     body = self.noLoadLoopBody(kernel, tensorParametersA, tensorParametersB, pack, packPre, isOptNLL, isNGLL, NLLfirst, NLLlast, NLLindex=NLLindex, \
                                NLLnum=NLLnum, useTailloopInNll=useTailloopInNll, remainPgr=remainPgr, plsin=plsin)
     if _loopReadsFeedOwnTrip(kernel, self.states.numItersPLR):

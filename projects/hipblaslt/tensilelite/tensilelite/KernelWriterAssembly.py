@@ -107,7 +107,7 @@ from .Components.TDMFuse import TDM_SCALE_TENSORS, tdmFusePaired, tdmFusedGroups
                                 tdmRidesEveryWave, \
                                 tdmStashedMembers, tdmWaveComponents, tdmWaveGuard, \
                                 tdmWavePartition, tdmWaveRangeText, tdmWaveResident
-from .Components.PostLoopStoreInNll import PLSIN_SUMMATION_END_LABEL, plsinHplrEpilogueLoad
+from .Components.PostLoopStoreInNll import PLSIN_SUMMATION_END_LABEL, plsinHplrEpilogueLoad, plsinOptNllEnd
 from .Components.TDMStoreInst import storeRemapVectorWidth, tdmStoreBlocks, tdmStoreSinglePath
 from .SolutionStructs import isPackedIndex
 from .SolutionStructs.segment_interleave import b_rotate_mid_group as segBRotateMidGroup, \
@@ -15586,7 +15586,10 @@ class KernelWriterAssembly(KernelWriter):
           if not tailloopInNll:
             # generate toPGR1end label except for tailloopInNll case
             module.add(toPGR1end)
-          if isOptNLL:
+          if isOptNLL and self.states.plsinOptNllOnly:
+              module.addComment0("PostLoopStoreInNll: every OptNLL tile took its PLSIN path (no OptNLL store)")
+              module.add(Label("OptNLL_End", ""))
+          elif isOptNLL:
               endSumLabel = "Summation_End_OptNLL"
 
               module.addComment0("Stores for OptNLL")
@@ -15629,6 +15632,8 @@ class KernelWriterAssembly(KernelWriter):
 
     self.vgprPool, self.savedVgprPool = swapBackGprPool(self.vgprPool, self.savedVgprPool, isNotLast)
     self.sgprPool, self.savedSgprPool = swapBackGprPool(self.sgprPool, self.savedSgprPool, isNotLast)
+    if not prefetch and isOptNLL and not isNGLL and not isNotLast:
+      plsinOptNllEnd(self)
     return module
 
   ##############################################################################
