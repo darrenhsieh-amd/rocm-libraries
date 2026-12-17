@@ -107,7 +107,7 @@ from .Components.TDMFuse import TDM_SCALE_TENSORS, tdmFusePaired, tdmFusedGroups
                                 tdmRidesEveryWave, \
                                 tdmStashedMembers, tdmWaveComponents, tdmWaveGuard, \
                                 tdmWavePartition, tdmWaveRangeText, tdmWaveResident
-from .Components.PostLoopStoreInNll import PLSIN_SUMMATION_END_LABEL
+from .Components.PostLoopStoreInNll import PLSIN_SUMMATION_END_LABEL, plsinHplrEpilogueLoad
 from .Components.TDMStoreInst import storeRemapVectorWidth, tdmStoreBlocks, tdmStoreSinglePath
 from .SolutionStructs import isPackedIndex
 from .SolutionStructs.segment_interleave import b_rotate_mid_group as segBRotateMidGroup, \
@@ -5065,6 +5065,7 @@ class KernelWriterAssembly(KernelWriter):
 
     # define the rest of sgprs
     module.addModuleAsFlatItems(self.defineVariableSgprs(kernel))
+    module.add(plsinHplrEpilogueLoad(self, kernel))
 
     needPackK16  = False
     needPackK8Lw = False
@@ -12466,6 +12467,16 @@ class KernelWriterAssembly(KernelWriter):
   ##############################################################################
   # Open Loop
   ##############################################################################
+  def _plsinLoopEnd(self, loopIdx, tailLoop, endCounter):
+    """PostLoopStoreInNll + HalfPLR: the SGPR the unroll loop's exit tests compare LoopCounterL with (<=), 0 or 1 in a
+    workgroup that takes the PLSIN path, which leaves the loop with one k step left and runs it in the PLSIN block. None otherwise.
+    The loop entry test keeps 0: initC zeroes the accumulators only when that test skips the loop (InitCIterWmma),
+    so a workgroup on the PLSIN path with a single k step runs it in the loop and takes the ordinary path."""
+    if self.states.plsinIterSgpr is not None and not tailLoop and loopIdx == self.states.unrollIdx:
+      assert endCounter == 0, "PostLoopStoreInNll: HalfPLR loop end count %d" % endCounter
+      return sgpr(self.states.plsinIterSgpr)
+    return None
+
   def openLoop(self, kernel, tPA, tPB, loopIdx, noLabelGen=False, beginLabelOnly=False, nta=0, ntb=0):
     strNta = "" if kernel["AdaptiveGemmNTAB"] == 0 else "_NTA%s"%nta
     strNtb = "" if kernel["AdaptiveGemmNTAB"] == 0 else "_NTB%s"%ntb
@@ -12831,10 +12842,19 @@ class KernelWriterAssembly(KernelWriter):
           module.add(self.a2aSwitchInLoop(kernel, tPA, tPB))
 
         if not rapNoBackEdge:
-          module.add(SCmpEQI32(
-              src0=loopCounter, \
-              src1=hex(endCounter), \
-              comment="counter%s==%d"%(loopChar,endCounter) ))
+          plsinExit = self._plsinLoopEnd(loopIdx, tailLoop, endCounter)
+          if plsinExit is None:
+            module.add(SCmpEQI32(
+                src0=loopCounter, \
+                src1=hex(endCounter), \
+                comment="counter%s==%d"%(loopChar,endCounter) ))
+          else:
+            # counter <= plsinExit: == 0 for every other workgroup; a one on the PLSIN path leaves with one k step left (or,
+            # with a single k step, after it, and takes the ordinary path).
+            module.add(SCmpLeU32(
+                src0=loopCounter, \
+                src1=plsinExit, \
+                comment="counter%s<=plsinExit (PostLoopStoreInNll: 1 when this workgroup takes the PLSIN path the last k step)"%loopChar ))
 
     jumpLabel = loopLabelEnd
     if not tailLoop and not kernel["SuppressNoLoadLoop"] and kernel["ExpandPointerSwap"]:

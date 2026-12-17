@@ -89,3 +89,7 @@ CHeader = """/******************************************************************
 
 """
 
+
+# Comment that marks a workgroup barrier the token barrier planner (postMainLoopBarrierCheckAndReset) keeps:
+# the HalfPLR PLSIN path's fence before staging D, whose LDS reads (the StinkyTofu copy) the planner cannot see.
+PLSIN_KEPT_BARRIER: str = "PostLoopStoreInNll fence"

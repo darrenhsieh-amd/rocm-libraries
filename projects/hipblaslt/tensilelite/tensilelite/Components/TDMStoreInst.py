@@ -61,6 +61,7 @@ from rocisa.instruction import DSLoadD16HIU16, DSLoadU8, SAddCU32, SAddU32, SCBr
   SWaitTensorcnt, VAddU32, VLShiftLeftB32, VMulLOU32, VReadfirstlaneB32, VSubU32
 
 from ..AsmMemoryHelpers import DS_STORE_WIDTHS, dsLoad, dsStore, isLdsNoopAtomicIsa, ldsNoopAtomic, stinkyTofuSchedules
+from ..Common.Constants import PLSIN_KEPT_BARRIER
 from ..Common import persistentSpatialCluster
 from ..ExecutionPolicy import isPersistent
 from ..SolutionStructs.Problem import isFusedA2A
@@ -390,13 +391,16 @@ def _cLoadNoopAtomic(gwb, saveExec) -> Module:
                        "no-op atomic before the TDM load of C", stinkyTofuSchedules(gwb.kernel))
 
 
-def emitTDMStoreSetup(gwb) -> Module:
+def emitTDMStoreSetup(gwb, keepFence=False) -> Module:
   """Fence the main-loop LDS and compute this thread's byte address in the staged D tile.
 
   The tile is staged M-contiguous, its columns tdmStorePitch elements apart, from LDS offset _TDMStoreLdsOffset,
   after the epilogue vectors. It lies over the main-loop buffers, so every wave is fenced here before the staged
   tile is written; in-flight tensor_load_to_lds are drained first when A or B is loaded with them. On ISA 12.5
   (isLdsNoopAtomicIsa) a block that loads C runs the LDS no-op atomic (_cLoadNoopAtomic) before the fence.
+  keepFence: the barrier planner cannot see the LDS reads in front of it (the HalfPLR PLSIN path, whose copy of
+  the loop StinkyTofu adds later), so the barrier is marked for it to keep. It has no memory token: StinkyTofu
+  then drains every DS and tensor op in flight in front of it, the copy's local reads included.
   """
   module = Module("TDMStoreSetup")
   kw = gwb.parentWriter
@@ -407,7 +411,8 @@ def emitTDMStoreSetup(gwb) -> Module:
     with kw.allocTmpSgpr(gwb.kernel["WavefrontSize"] // 32, tag="TDMStoreInst load-C no-op atomic exec") as saveExec:
       module.add(_cLoadNoopAtomic(gwb, saveExec.idx))
     module.add(SWaitCnt(dscnt=0, comment="DS stores and the no-op atomic done before the TDM load of C"))
-  module.add(kw._syncThreads(gwb.kernel, "all waves are done with the main-loop LDS"))
+  comment = "all waves are done with the main-loop LDS"
+  module.add(kw._syncThreads(gwb.kernel, "%s: %s" % (PLSIN_KEPT_BARRIER, comment) if keepFence else comment))
   if kw.states.plsinTdmPrep is None:  # else the PLSIN path's store prep computed it (emitTDMStorePlsinPrep)
     module.add(_tdmStoreLdsBaseAddress(kw, gwb.kernel, gwb.tdmStoreLdsBase, gwb.tmpS01))
   return module

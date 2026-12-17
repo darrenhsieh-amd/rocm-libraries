@@ -64,7 +64,8 @@ from .Components.CustomSchedule import customMainLoopSchedule
 from .Components.ClusterLoad import ClusterLoadTDM
 from .Components.TDMFuse import (tdmFusedGroups, tdmGroupWaveRanges, tdmGrouping,
                                  tdmLiveScales, tdmStashedMembers, TDM_GROUPING_DEFAULT)
-from .Components.PostLoopStoreInNll import plsinInThisNll, plsinSplit, plsinEpilogueLoad
+from .Components.PostLoopStoreInNll import plsinInThisNll, plsinSplit, plsinEpilogueLoad, plsinHalfPlr, plsinHplrInit, \
+  plsinHplrCapture, plsinHplrBlock, PLSIN_SHARED_LABEL
 from .Components.Subtile.Kernel import *
 from .Components.Subtile.SubtileLdsLayout import applyLdsLayout
 from .Components.Subtile.SubtileLsu import emitLsuTileReduction, releaseLsuTileReduction
@@ -91,6 +92,7 @@ from .Common import printWarning, roundUp, print2, DebugConfig, DataDirection, \
   INDEX_CHARS, IsaVersion, log2, clusterEnabled, persistentSpatialCluster, \
   swizzleGeometry, isMxf4SubtilePath
 from .Common.GlobalParameters import globalParameters
+from .Common.Constants import PLSIN_KEPT_BARRIER
 from .Common.ScaleAlphaVec import scaleAlphaSupportsDeviceScalar, scaleAlphaVectorMode
 from .Common.Capabilities import archCapOverrides
 from .Common.MxScaleLayout import mxFreePhase, mxFreeTile, mxsbRotateMidGroup, mxsbRotateSplit, splatFirst
@@ -659,6 +661,11 @@ class StateValues:
   plsinTdmSetup: object                  = None    # PostLoopStoreInNll + TDMStoreInst: Module that takes the store setup
   plsinTdmFolds: object                  = None    # PostLoopStoreInNll + TDMStoreInst: {64 KiB step: VGPR = staged base + step}
   plsinTdmPrep: Optional[dict]           = None    # PostLoopStoreInNll + TDMStoreInst: staged-tile base / descriptor registers the store prep set
+  plsinIterSgpr: object                  = None    # PostLoopStoreInNll + HalfPLR: SGPR the loop copies compare LoopCounterL with
+  plsinHplrMac: object                   = None    # PostLoopStoreInNll + HalfPLR: loop copy 0's last-sub-iteration MAC code
+  plsinHplrCopySgpr: object              = None    # PostLoopStoreInNll + HalfPLR: SGPR = loop copy of the last k step
+  plsinHplrPrefixWmmas: int              = 0       # PostLoopStoreInNll + HalfPLR: WMMAs of loop copy 0's sub-iterations 0..L-2
+                                                   # (StinkyTofu copies them into the PLSIN block: PostLoopPrefixWmmas)
   subtileFusedStoreNoActivation: bool    = False   # fused arm emits only the no-activation store body
   subtileM32ValidBlocksSgpr: Optional[int] = None  # SubtileMGuard SGPR
   subtileN16ValidBlocksSgpr: Optional[int] = None  # SubtileNGuard SGPR
@@ -812,7 +819,8 @@ def _emitGlobalReadsSplatFirst(kernel, tP1st, tP2nd, emit1st, emitMx, emit2nd):
 # Workgroup barriers postMainLoopBarrierCheckAndReset keeps, matched on their comments.
 _PLANNER_KEPT_BARRIERS = ("SDMA handshake sync",
                           "ticket published", "ticket read",
-                          "every wave passed its last flag wait")
+                          "every wave passed its last flag wait",
+                          PLSIN_KEPT_BARRIER)  # HalfPLR PLSIN fence, in front of LDS reads the planner cannot see
 
 
 ################################################################################
@@ -4929,6 +4937,16 @@ class KernelWriter(PersistentKernelState, StreamKKernelState, metaclass=abc.ABCM
   # dsWriteBA is to do ds_write B first.
   # grBA is to do buffer_load B first.
   ##############################################################################
+  def _loopExitSchedMode(self, kernel):
+    """The scheduling-mode setregs at the main loop's exit (PostLoopStoreInNll's HalfPLR stubs leave the loop
+    early and run them too)."""
+    module = Module("loop exit scheduling mode")
+    if kernel["ExpertSchedulingMode"] > 0:
+      module.add(SSetRegIMM32B32(dst=HWRegContainer(reg="26", value=[0,2]), src=0x0, comment="enable hardware dependency checking"))
+    if kernel["enableTDMA"] and kernel["enableTDMB"] and kernel["_ScheduleIterAlg"] == 0 and kernel["PrefetchGlobalRead"] == 2:
+      module.add(SSetRegIMM32B32(dst=HWRegContainer(reg="26", value=[0,2]), src=0x0, comment="disable expert scheduling mode = 0"))
+    return module
+
   def _loopBody( self, kernel, tensorParametersA, tensorParametersB, pack, packPre, lc, loopCopies, finalLoop, firstIter=False, dsWriteBA=False, grBA=False, isDTVGRSecondBuf=False, skipClose=False, nta=0, ntb=0, rapKTile=0 ):
     module = Module("loopBody")
     expand = kernel["ExpandPointerSwap"]
@@ -5732,6 +5750,8 @@ class KernelWriter(PersistentKernelState, StreamKKernelState, metaclass=abc.ABCM
       elif not kernel["UseCustomMainLoopSchedule"]:
         subIterCode = self._makeSubIterSchedule(kernel, tensorParametersA, tensorParametersB, localReads, \
                       u, pointerLWCode, pointerLRCode, waitCode, macIterCode, waitLWCode, syncCode, pack[packIdx], packPre[packPreIdx], module, localReadsSecondHalf)
+        if self.states.plsinIterSgpr is not None and lc == 0:
+          plsinHplrCapture(self, kernel, u, subIterCode, macIterCode)
         module.add(subIterCode) # add scheduled "other", local reads, local writes
 
       self.states.SubTileIdx = (self.states.SubTileIdx + 1) % kernel["numSubTiles"]
@@ -6951,6 +6971,8 @@ class KernelWriter(PersistentKernelState, StreamKKernelState, metaclass=abc.ABCM
                                      preLoopLocalReadDrainEmitted):
         module.add(SWaitCnt(dscnt=0, vlcnt=-1, vscnt=-1,
                             comment="complete one-time pre-loop local reads"))
+      if plsinHalfPlr(kernel):
+        module.add(plsinHplrInit(self, kernel))
       module.add(self.openLoop(kernel, tensorParametersA, tensorParametersB, self.states.unrollIdx, beginLabelOnly=False, nta=nta, ntb=ntb))
 
       loop = Module("loopBody")
@@ -7044,6 +7066,8 @@ class KernelWriter(PersistentKernelState, StreamKKernelState, metaclass=abc.ABCM
         # on by a WMMA of the same trip (an exposed s_wait_dscnt), as in the no-load loop.
         moveIntoNoDsSpread(loop)
       module.add(loop)
+      if plsinHalfPlr(kernel):
+        module.add(plsinHplrBlock(self, kernel, tensorParametersA, tensorParametersB, loop, self._loopExitSchedMode(kernel)))
       module.add(self.a2aNextSegment(kernel, tensorParametersA, tensorParametersB,
                                      stepBack=kernel["PrefetchGlobalRead"] >= 2,
                                      targetLabel=self.a2aLoopLabel(kernel, "LoopBegin", nta, ntb),
@@ -7151,10 +7175,7 @@ class KernelWriter(PersistentKernelState, StreamKKernelState, metaclass=abc.ABCM
         tensorParametersA["TemporalHint"] = originalThA
         tensorParametersB["TemporalHint"] = originalThB
 
-    if kernel["ExpertSchedulingMode"] > 0:
-      module.add(SSetRegIMM32B32(dst=HWRegContainer(reg="26", value=[0,2]), src=0x0, comment="enable hardware dependency checking"))
-    if kernel["enableTDMA"] and kernel["enableTDMB"] and kernel["_ScheduleIterAlg"] == 0 and kernel["PrefetchGlobalRead"] == 2:
-      module.add(SSetRegIMM32B32(dst=HWRegContainer(reg="26", value=[0,2]), src=0x0, comment="disable expert scheduling mode = 0"))
+    module.add(self._loopExitSchedMode(kernel))
     module.addComment1("Before NLL: Check VGPR.checkin for INT8 LW")
 
     # swap local write, read again before noLoadLoop if PrefetchGlobalRead and DirectToLds is enabled
@@ -8850,6 +8871,14 @@ class KernelWriter(PersistentKernelState, StreamKKernelState, metaclass=abc.ABCM
           cloneList.append(rocisa.CloneSpec(name="InitCIterWmma",
                                             startLabel="label_LoopBeginL" + self.RAP_ITERN_SUFFIX))
       stinky_module_options["CloneList"] = cloneList
+      if self.states.plsinHplrPrefixWmmas:
+        # PostLoopStoreInNll + HalfPLR: StinkyTofu copies loop copy 0's sub-iterations 0..L-2, as scheduled, to the
+        # start of the PLSIN block (PostLoopPrefixClonePass).
+        stinky_module_options["PostLoopPrefixWmmas"] = self.states.plsinHplrPrefixWmmas
+        loopChar = self.states.indexChars[kernel["ProblemType"]["IndicesSummation"][self.states.unrollIdx]]
+        stinky_module_options["PostLoopPrefixStartLabel"] = \
+          Label(self.rapLabel("LoopBegin%s" % loopChar), "").getLabelName()
+        stinky_module_options["PostLoopPrefixInsertLabel"] = Label(PLSIN_SHARED_LABEL, "").getLabelName()
       # Prefetch lead before its tensor_load, in WMMA windows. With HalfPLR the loop body holds
       # three TDM stages: measured best ~25 when A is sub-byte and ~30 otherwise on gfx1250
       # MAF (it was 40 while the hazard model delayed each prefetch by about 5 windows).

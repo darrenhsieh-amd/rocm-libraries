@@ -15,7 +15,9 @@ from tensilelite.Components.PostLoopStoreInNll import plsinOffReason, plsinRejec
 pytestmark = pytest.mark.unit
 _DIR = Path(__file__).resolve().parents[1] / "common/gemm/gfx12"
 _MAIN = "plsin_gfx1250.yaml"
-_NLL, _TDM_NLL = 0, 10  # group indices in _MAIN: fp8 MT256x128, bf16 MT320x256
+_NLL, _HPLR = 0, 10  # group indices in _MAIN: HalfPLR 0 (fp8 MT256x128), HalfPLR 1 / 2 (fp8 MT256x256)
+_TDM_HPLR, _TDM_NLL = 19, 20  # bf16 TDMStoreInst, HalfPLR 2 / HalfPLR 0
+_NT = {"LDSTrInst": True, "LDSSegmentBRotate": 0, "LDSSegmentInterleave": 0, "SourceSwap": False, "StoreVectorWidth": 8}
 
 
 def _solve(capsys, config, index, problemType=None, **forks):
@@ -49,17 +51,22 @@ def _solve(capsys, config, index, problemType=None, **forks):
 
 
 OFF = [  # (id, config, group, ProblemType changes, fork changes): the kernel is built without the PLSIN path
+  ("nt_halfplr", _MAIN, _HPLR, {"TransposeA": False, "TransposeB": True}, _NT),
   ("eight_stores_per_wmma", _MAIN, _NLL, None, {"StoreVectorWidth": 1}),
   ("scale_ab_scalar", _MAIN, _NLL, {"UseScaleAB": "Scalar"}, {}),
   ("grouped_gemm", _MAIN, _NLL, {"GroupedGemm": True}, {}),
   ("adaptive_gemm_ntab", _MAIN, _NLL, None, {"AdaptiveGemmNTAB": 1, "TDMFuse": 1, "LDSSegmentBRotate": 0}),
 ]
 REJECT = [  # (id, config, group, ProblemType changes, fork changes, diagnostic)
+  ("halfplr_3", _MAIN, _HPLR, None, {"HalfPLR": 3}, "HalfPLR 3 is not implemented yet"),
+  ("halfplr_sia0", _MAIN, _HPLR, None, {"ScheduleIterAlg": 0}, "HalfPLR needs ScheduleIterAlg 4"),
+  ("streamk_halfplr", _MAIN, _HPLR, None, {"StreamK": 3}, "HalfPLR with a persistent kernel is not implemented yet"),
   ("streamk", _MAIN, _NLL, None, {"StreamK": 3}, "TDMStoreInst with a persistent kernel is not implemented yet"),
 ]
 
 
-@pytest.mark.parametrize("config, index", [(_MAIN, _NLL), (_MAIN, _TDM_NLL)], ids=["nll", "tdm_store_nll"])
+@pytest.mark.parametrize("config, index", [(_MAIN, _NLL), (_MAIN, _HPLR), (_MAIN, _TDM_HPLR), (_MAIN, _TDM_NLL)],
+                         ids=["nll", "halfplr", "tdm_store_halfplr", "tdm_store_nll"])
 def test_plsin_gfx1250_accepted(capsys, config, index):
   solutions, out = _solve(capsys, config, index)
   assert len(solutions) == 1 and solutions[0]["PostLoopStoreInNll"] is True, out
@@ -119,7 +126,6 @@ REASONS = [
   ("tail_in_nll", None, {"TailloopInNll": True}, "reject", "TailloopInNll and custom main-loop schedules"),
   ("fused_a2a", {"FusedA2A": "Enabled"}, None, "reject", "FusedA2A is not supported"),
   ("loop_model", None, {"UseLoopModel": True}, "reject", "UseLoopModel (its own NLL) is not implemented yet"),
-  ("halfplr", None, {"HalfPLR": 1}, "reject", "HalfPLR is not implemented yet"),
   ("buffer_store", None, {"TDMStoreInst": False}, "reject", "buffer_store is not implemented yet: needs TDMStoreInst"),
   ("brotate", None, {"LDSSegmentBRotate": 1}, "reject", "LDSSegmentBRotate is not implemented yet"),
 ]

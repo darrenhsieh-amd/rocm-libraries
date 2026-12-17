@@ -90,15 +90,18 @@ def test_every_plsin_gfx1250_configuration_generates(config, index):
     assert store.index("set type field to 2(image)") < store.index("// stage D element"), (config, index, name)
 
 
-@pytest.mark.parametrize("config, index", [("plsin_gfx1250.yaml", 0)], ids=["nll"])
+@pytest.mark.parametrize("config, index", [("plsin_gfx1250.yaml", 0), ("plsin_gfx1250.yaml", 10)], ids=["nll", "halfplr"])
 def test_plsin_gfx1250_long_branches(monkeypatch, config, index):
-  """A PLSIN path past the reach of s_cbranch: every plsin_ok branch to the ordinary path is a long branch."""
+  """A PLSIN path past the reach of s_cbranch: every plsin_ok branch to the ordinary path is a long branch (HalfPLR:
+  the dispatch to the stubs)."""
   from tensilelite.Components import PostLoopStoreInNll
   monkeypatch.setattr(PostLoopStoreInNll, "_SHORT_BRANCH_MAX_INSTS", 0)
   kernels, results = _emit(config, index)
   for (name, source, error), kernel in zip(results, kernels):
     assert error == 0 and "label_Summation_End_PostLoopStore" in source, (name, error)
     assert not re.search(r"s_cbranch_scc[01] label_PostLoopStore_End(_Opt)?\s", source), name
+    if kernel["HalfPLR"]:
+      continue
     lines = source.split("\n")
     after = [lines[i + 1] for i, line in enumerate(lines[:-1]) if line.startswith("s_cmp_eq_u32 s[sgprAlpha]")]
     # plsin_ok's alpha term: skip the s_setpc_b64 to the ordinary path when alpha == 1

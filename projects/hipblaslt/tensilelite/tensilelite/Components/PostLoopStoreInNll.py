@@ -17,6 +17,18 @@ OptNLL, so the solution turns OptNoLoadLoop off when the key is on. The PLSIN st
 only, so the code after it stays where it was (a second store with alpha moved the code behind it by thousands of
 instructions and cost more than it saved).
 
+HalfPLR (1 or 2) has no NLL: the main loop's last k step plays its part. A workgroup that takes the PLSIN path leaves the loop one
+k step early, at the loop's own entry / exit tests, so the loop code and its schedule do not change; the PLSIN block
+after the loop runs that k step (plsinHplrBlock):
+
+  before the loop        plsinExit = plsin_ok ? 1 : 0;  lastCopy = (k steps - 1) % 3        (two SGPRs)
+  loop exits             LoopCounterL <= plsinExit   (== 0 before: the same test for every other workgroup; the entry
+                         test keeps 0, so a single k step runs in the loop and takes the ordinary path)
+  after the loop         LoopCounterL == 0 -> ordinary path; else stub lastCopy: move the halved side's groups of
+                         sub-iteration 0 to copy 0's places -> copy 0's sub-iterations 0 .. L-2 as the loop schedule has
+                         them (WMMAs and local reads; StinkyTofu copies them in) -> its last sub-iteration with the D
+                         store interleaved in
+
 The key is resolved by assignPlsinGfx1250: it is turned off where the kernel has no NLL or the store
 does not fit (plsinOffReason), and a solution asking for it in a configuration v1 does not implement is
 rejected (plsinRejectReason).
@@ -34,8 +46,9 @@ from rocisa import countInstruction
 from rocisa.code import Label, Module, RegSet, ValueSet
 from rocisa.container import ContinuousRegister, sgpr, vgpr
 from rocisa.functions import scalarStaticDivideAndRemainder
-from rocisa.instruction import DSOrB32, DSStoreInstruction, Instruction, MFMAInstruction, MXMFMAInstruction, SAndB32, \
-  SBranch, SCBranchSCC0, SCBranchSCC1, SCmpEQU32, SCmpEQU64, SMovB32, SOrB32, SWaitCnt
+from rocisa.instruction import DSLoadInstruction, DSOrB32, DSStoreInstruction, Instruction, MFMAInstruction, \
+  MXMFMAInstruction, SAndB32, SBranch, SCBranchSCC0, SCBranchSCC1, SCmpEQU32, SCmpEQU64, SCSelectB32, SSubU32, \
+  SMovB32, SOrB32, SWaitCnt, VMovB32, VMovB64
 
 from ..Activation import ActivationType
 from ..Common import DataDirection
@@ -155,6 +168,10 @@ def plsinOffReason(state):
   if plsinStoresPerWmma(state) > _MAX_STORES_PER_WMMA:
     return "%u stores per WMMA (StoreVectorWidth %u); PLSIN measured up to %u" \
       % (plsinStoresPerWmma(state), state["StoreVectorWidth"], _MAX_STORES_PER_WMMA)
+  # NT reads A and B with ds_load_tr8: the loop schedule puts 24-40 of the last sub-iteration's loads after the
+  # copied sub-iterations, and the copy issues them in one burst there.
+  if state["HalfPLR"] and state["ProblemType"]["TLUA"] and state["ProblemType"]["TLUB"]:
+    return "HalfPLR with A and B not unroll-major (NT): most of the last sub-iteration's ds_loads would follow the copy"
   # plsin_ok holds alpha == 1; with ScaleAB the store multiplies by alpha x scaleA x scaleB, read only in the store prep.
   if state["ProblemType"]["UseScaleAB"] == "Scalar":
     return "UseScaleAB Scalar: the PLSIN store has no alpha multiply, and alpha x scaleA x scaleB is unknown at plsin_ok"
@@ -206,7 +223,12 @@ def plsinRejectReason(state):
   if state.get("LDSTrStoreShuffle", 0):
     return "LDSTrStoreShuffle (accumulators shuffled before the store) is not supported"
   if state["HalfPLR"]:
-    return "HalfPLR is not implemented yet"
+    if state["HalfPLR"] == 3:
+      return "HalfPLR 3 is not implemented yet"
+    if isPersistent(state):
+      return "HalfPLR with a persistent kernel is not implemented yet"
+    if state.get("_StinkyTofuOptLevel") != 3:
+      return "HalfPLR needs ScheduleIterAlg 4: StinkyTofu copies the loop's sub-iterations 0..L-2 into the PLSIN block"
   backend = _storeBackend(state)
   if backend is None:
     return "buffer_store is not implemented yet: needs TDMStoreInst"
@@ -296,7 +318,7 @@ def plsinSharedStoreSgprs(writer, kernel) -> bool:
   them, and be shared by plsin_ok and both paths. Needs every main-loop SGPR dead from the NLL start on: no
   tail loop or other summation loop after this NLL."""
   return bool(writer.states.numStoreSgprToLoad) and kernel["NoTailLoop"] and not writer.states.tailloopInNll \
-    and writer.states.otherSummationLoops == 0 \
+    and not kernel["HalfPLR"] and writer.states.otherSummationLoops == 0 \
     and writer.states.actualSummationLoops == 1 and not writer.states.rapDeferSgprUndef \
     and not writer._plsinFusedFlagEligible(kernel)
 
@@ -476,13 +498,17 @@ _VALU_BLOCK_RE = re.compile(r"Valu([AB])_(X\d+_I\d+|G\d+)\b")
 
 
 def _valuBlocks(writer, kernel, tc):
-  """{block name: (firstVgpr, numVgpr)} of ValuA or ValuB ("X<buffer>_I<innerUnroll>"), or None when the blocks
-  are not laid out back to back (the layouts macroAndSet resets or grows)."""
+  """{block name: (firstVgpr, numVgpr)} of ValuA or ValuB ("X<buffer>_I<innerUnroll>", or the three half-block
+  groups "G<n>" of a HalfPLR side), or None when the blocks are not laid out back to back (the layouts
+  macroAndSet resets or grows)."""
   st = writer.states.a if tc == "A" else writer.states.b
   if st.numVgprValu == 0:
     return {}
   if kernel["DirectToVgpr%s" % tc] or kernel["ReuseAcrossPersistent"]:
     return None
+  if kernel.get("HalfPLR%s" % tc):
+    half = st.numVgprValuPerBlock // 2
+    return {"G%u" % g: (st.startVgprValu + g * half, half) for g in range(3)}
   bpe = kernel["ProblemType"]["DataType%s" % tc].numBytes()
   if getattr(writer.states, "lrvwTile%s" % tc) > 1 and bpe < 4 and not kernel["UnrollMajorLDS%s" % tc]:
     return None
@@ -884,3 +910,204 @@ def plsinSplit(writer, kernel, tPA, tPB, lastSubIter):
   module.add(_restoreSymbols(writer, body))
   module.add(skipLabel)
   return module
+
+
+# HalfPLR: no NLL. The PLSIN path leaves the main loop in front of the last sub-iteration of its last k step.
+
+
+def plsinHalfPlr(kernel) -> bool:
+  return isPlsinGfx1250Path(kernel) and bool(kernel["HalfPLR"])
+
+
+@contextmanager
+def _keepLentSgprVars(writer):
+  """The prologue lends some defined SGPR variables (e.g. SrdD before the shadow init) to the pool and takes them
+  back later. Registers checked out here live past that point, so they must not take those slots."""
+  lent = [n for n in sorted(writer.states.freeSgprVarPool) if n in writer.sgprs]
+  for n in lent:
+    writer.sgprPool.removeFromCheckOut(writer.sgprs[n])
+  try:
+    yield
+  finally:
+    for n in lent:
+      writer.sgprPool.addFromCheckOut(writer.sgprs[n])
+
+
+def plsinHplrEpilogueLoad(writer, kernel):
+  """Early in the prologue (once the kernarg SGPRs are defined): issue the run-time epilogue kernarg loads that
+  plsinHplrInit checks in front of the main loop, so the prologue hides their latency."""
+  if not plsinHalfPlr(kernel):
+    return Module("PostLoopStore HalfPLR epilogue kernargs (none)")
+  with _keepLentSgprVars(writer):
+    return plsinEpilogueLoad(writer, kernel)
+
+
+def _plsinOkValue(writer, kernel, sIter, okValue, failValue):
+  """plsin_ok as a value, without branches (HalfPLR): sIter = okValue when every term holds, else failValue. Each
+  term sets SCC and an s_cselect folds it in; the terms are the ones _plsinOkCheck branches on."""
+  assert not isPersistent(kernel), "%s: HalfPLR plsin_ok is non-persistent only" % PLSIN_KEY
+  module = Module("plsin_ok value")
+  module.addComment1("%s: plsin_ok = no run-time epilogue, GSU == 1, beta == 0, alpha == 1, no K tail (the store bounds edge tiles)" % PLSIN_KEY)
+  module.add(SMovB32(dst=sgpr(sIter), src=okValue, comment="%s: PLSIN unless a term fails" % PLSIN_KEY))
+  okIf = lambda c: SCSelectB32(dst=sgpr(sIter), src0=sgpr(sIter), src1=failValue, comment="fail unless " + c)
+  if writer.states.plsinEpilogueRegs:
+    base, regs = writer.states.plsinEpilogueRegs
+    words = [(name, reg + d, d) for name, reg, n in regs for d in range(n)]
+    acc = words[-1][1]
+    module.add(SWaitCnt(kmcnt=0, comment="%s: epilogue kernargs (issued by plsinEpilogueLoad)" % PLSIN_KEY))
+    for name, reg, d in words[:-1]:
+      module.add(SOrB32(dst=sgpr(acc), src0=sgpr(reg), src1=sgpr(acc), comment="|= %s[%u]" % (name, d)))
+    module.add(SCmpEQU32(src0=sgpr(acc), src1=0, comment="bias / ScaleAlphaVec null, activation none ?"))
+    module.add(okIf("no run-time epilogue"))
+  _releaseEpilogueRegs(writer)
+  unused = Label("PostLoopStore_unused", "")  # the checks below emit their compare only (placeHolder)
+  with writer.allocTmpSgpr(4, tag="plsinOkValue") as tmpSgprInfo:
+    tmpSgpr = tmpSgprInfo.idx
+    if kernel["GlobalSplitU"] != 0:
+      module.add(SAndB32(dst=sgpr(tmpSgpr), src0=sgpr("GSU"), src1=writer.gsuMaskHex(kernel), comment="Restore GSU"))
+      module.add(SCmpEQU32(src0=sgpr(tmpSgpr), src1=1, comment="GSU == 1 ?"))
+      module.add(okIf("GSU == 1"))
+    if kernel["ProblemType"]["UseBeta"]:
+      module.add(writer.checkIsBetaZero(kernel, tmpSgprInfo, unused, placeHolder="plsin_ok beta"))
+      module.add(okIf("beta == 0"))
+    module.add(_alphaIsOne(kernel, tmpSgpr))
+    module.add(okIf("alpha == 1"))
+    if not kernel["NoTailLoop"]:
+      loopChar = writer.states.indexChars[kernel["ProblemType"]["IndicesSummation"][writer.states.unrollIdx]]
+      module.add(scalarStaticDivideAndRemainder(tmpSgpr, tmpSgpr+1, "SizesSum+%u" % writer.states.unrollIdx,
+                                                kernel["DepthU"], ContinuousRegister(tmpSgpr+2, 2), 2))
+      module.add(SCmpEQU32(src0=sgpr(tmpSgpr+1), src1=0, comment="numIter%s == 0" % loopChar))
+      module.add(okIf("no K tail (the tail loop runs after the last k step)"))
+  return module
+
+
+def plsinHplrInit(writer, kernel):
+  """In front of the main loop, without branches:
+    plsinExit = 1 when this workgroup takes the PLSIN path (plsin_ok), else 0. The loop's exit tests compare LoopCounterL <=
+      plsinExit in place of == 0 (KernelWriterAssembly._plsinLoopEnd), so a workgroup on the PLSIN path leaves the loop one k
+      step early, at a test the loop already has: the loop code and its schedule do not change.
+    lastCopy = (k steps - 1) % 3: the loop copy that would have run the last k step (its register layout).
+  Both stay checked out until plsinHplrBlock. The epilogue kernargs were loaded by plsinHplrEpilogueLoad."""
+  copies = writer.states.unrollLoopCopies if writer.states.unrollLoopCopies else 3
+  with _keepLentSgprVars(writer):
+    sExit = writer.sgprPool.checkOut(1, "plsinExit", preventOverflow=False)
+    sCopy = writer.sgprPool.checkOut(1, "plsinLastCopy", preventOverflow=False)
+  writer.states.plsinIterSgpr = sExit
+  writer.states.plsinHplrCopySgpr = sCopy
+  writer.states.plsinHplrPrefixWmmas = 0
+  writer.states.plsinHplrMac = None
+  module = Module("PostLoopStore HalfPLR loop exit")
+  module.add(_plsinOkValue(writer, kernel, sExit, 1, 0))
+  with writer.allocTmpSgpr(4, tag="plsinLastCopy") as tmpSgprInfo:
+    t = tmpSgprInfo.idx
+    module.add(SSubU32(dst=sgpr(t), src0=sgpr("LoopCounterL"), src1=1, comment="k steps - 1"))
+    module.add(scalarStaticDivideAndRemainder(t + 1, sCopy, t, copies, ContinuousRegister(t + 2, 2), 2))
+    module.addComment0("%s: s%u = loop copy of the last k step" % (PLSIN_KEY, sCopy))
+  return module
+
+
+def _stubLabel(lc):
+  return Label("PostLoopStore_Stub%u" % lc, "")
+
+
+def plsinHplrCapture(writer, kernel, u, subIterCode, macIterCode):
+  """Loop copy 0: count the WMMAs of sub-iterations 0 .. L-2 (StinkyTofu copies them into the PLSIN block, as
+  scheduled) and keep the last sub-iteration's MAC code (the interleaved one)."""
+  if u < kernel["LoopIters"] - 1:
+    writer.states.plsinHplrPrefixWmmas += sum(1 for it in subIterCode.flatitems() if isinstance(it, _WMMA))
+  else:
+    mac = Module("PostLoopStore HalfPLR last sub-iteration")
+    for it in deepcopy(macIterCode).flatitems():
+      if isinstance(it, (SWaitCnt, DSLoadInstruction, DSStoreInstruction)):
+        continue
+      mac.add(it)
+    writer.states.plsinHplrMac = mac
+
+
+def _hplrMoves(writer, kernel, lc, u):
+  """Move the halved side's two groups from where loop copy lc's sub-iteration u reads them to where copy 0's reads
+  them. Each move goes to a group no pending move still reads (the third group is free), so no temporary."""
+  src = writer.getHalfPLRGroups(kernel, lc, u)
+  dst = writer.getHalfPLRGroups(kernel, 0, u)
+  pending = [(s, d) for s, d in zip(src, dst) if s != d]
+  order = []
+  while pending:
+    move = next(m for m in pending if all(m[1] != o[0] for o in pending if o is not m))
+    order.append(move)
+    pending.remove(move)
+  module = Module("PostLoopStore HalfPLR stub %u moves" % lc)
+  for tc in ("A", "B"):
+    if not kernel["HalfPLR%s" % tc]:
+      continue
+    st = writer.states.a if tc == "A" else writer.states.b
+    half = st.numVgprValuPerBlock // 2
+    wide = writer.states.asmCaps.get("v_mov_b64", False) and half % 2 == 0 and st.startVgprValu % 2 == 0
+    for s, d in order:
+      for i in range(0, half, 2 if wide else 1):
+        comment = "G%u -> G%u" % (s, d) if i == 0 else ""
+        if wide:
+          module.add(VMovB64(dst=vgpr("Valu%s_G%u+%u" % (tc, d, i), 2), src=vgpr("Valu%s_G%u+%u" % (tc, s, i), 2),
+                             comment=comment))
+        else:
+          module.add(VMovB32(dst=vgpr("Valu%s_G%u+%u" % (tc, d, i)), src=vgpr("Valu%s_G%u+%u" % (tc, s, i)),
+                             comment=comment))
+  return module
+
+
+def plsinHplrBlock(writer, kernel, tPA, tPB, loopModule, loopExitCode):
+  """After the main loop (label LoopEndL). A workgroup that takes the PLSIN path left the loop with LoopCounterL == 1, one k step
+  early (plsinHplrInit); the others with 0 and branch over this block.
+
+  Stub c (c = the loop copy that would have run the last k step) turns the loop's scheduling mode back as the loop
+  exit does and moves the halved side's groups of sub-iteration 0 to copy 0's places. The shared block then runs copy
+  0's last k step: sub-iterations 0 .. L-2 as the loop schedule has them (StinkyTofu copies them in after scheduling,
+  PostLoopPrefixClonePass), then the last one with the D store interleaved in. The block is a Module("noLoadLoopBody"), so
+  StinkyTofu schedules it and inserts its waits on every path into it."""
+  mac = writer.states.plsinHplrMac
+  assert mac is not None and countInstruction(mac), "%s: HalfPLR: no last sub-iteration captured" % PLSIN_KEY
+  prefixWmmas = writer.states.plsinHplrPrefixWmmas
+  assert prefixWmmas, "%s: HalfPLR: no WMMA counted in sub-iterations 0..L-2" % PLSIN_KEY
+  sExit, sCopy = writer.states.plsinIterSgpr, writer.states.plsinHplrCopySgpr
+  module = Module("PostLoopStore HalfPLR")
+  skipLabel = Label(PLSIN_SKIP_LABEL, "")
+  sharedLabel = Label(PLSIN_SHARED_LABEL, "")
+  module.add(SCmpEQU32(src0=sgpr("LoopCounterL"), src1=0, comment="%s: the loop ran every k step?" % PLSIN_KEY))
+  dispatch = Module("PostLoopStore HalfPLR dispatch")
+  dispatch.add(deepcopy(loopExitCode))
+  dispatch.add(SWaitCnt(dscnt=0, comment="%s: the local reads the loop issued for the last k step" % PLSIN_KEY))
+  for lc in (1, 2):
+    dispatch.add(SCmpEQU32(src0=sgpr(sCopy), src1=lc, comment="%s: loop copy %u would run it?" % (PLSIN_KEY, lc)))
+    dispatch.add(SCBranchSCC1(labelName=_stubLabel(lc).getLabelName(), comment="%s: its register layout" % PLSIN_KEY))
+  writer.sgprPool.checkIn(sExit)
+  writer.sgprPool.checkIn(sCopy)
+  writer.states.plsinIterSgpr = None
+  writer.states.plsinHplrCopySgpr = None
+  writer.states.plsinHplrMac = None
+  shared = Module("PostLoopStore HalfPLR shared")
+  shared.addComment1("%s: StinkyTofu puts loop copy 0's WMMAs 1..%u here, with their local reads, as scheduled "
+                     "(sub-iterations 0..%u of the last k step)" % (PLSIN_KEY, prefixWmmas, kernel["LoopIters"] - 2))
+  shared.addComment1("%s: sub-iteration %u of the last k step (interleaved)" % (PLSIN_KEY, kernel["LoopIters"] - 1))
+  body = _plsinBody(writer, kernel, tPA, tPB, mac)
+  stubs = Module("PostLoopStore HalfPLR stubs")
+  for lc in (1, 2):
+    stubs.add(_stubLabel(lc))
+    stubs.add(_hplrMoves(writer, kernel, lc, 0))
+    stubs.add(SBranch(labelName=sharedLabel.getLabelName(), comment="%s: PLSIN path" % PLSIN_KEY))
+  # s_cbranch reaches +-32K instructions; the copy adds about two instructions per WMMA.
+  span = countInstruction(dispatch) + 2 * prefixWmmas + countInstruction(body) + countInstruction(stubs)
+  if span > _SHORT_BRANCH_MAX_INSTS:
+    with writer.allocTmpSgpr(3, tag="plsinSkip") as tmpSgprInfo:
+      module.add(writer.longBranchScc1(skipLabel, posNeg=1, tmpSgprInfo=tmpSgprInfo, comment="%s: ordinary path" % PLSIN_KEY))
+  else:
+    module.add(SCBranchSCC1(labelName=skipLabel.getLabelName(), comment="%s: ordinary path" % PLSIN_KEY))
+  module.add(dispatch)
+  module.add(sharedLabel)
+  module.add(shared)
+  module.add(body)
+  module.add(stubs)
+  module.add(_restoreSymbols(writer, body))
+  module.add(skipLabel)
+  # The region StinkyTofu schedules and inserts waits in: prologue through the last Module("noLoadLoopBody").
+  region = Module("noLoadLoopBody")
+  region.add(module)
+  return region
