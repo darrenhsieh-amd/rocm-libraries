@@ -65,7 +65,7 @@ from .Components.ClusterLoad import ClusterLoadTDM
 from .Components.TDMFuse import (tdmFusedGroups, tdmGroupWaveRanges, tdmGrouping,
                                  tdmLiveScales, tdmStashedMembers, TDM_GROUPING_DEFAULT)
 from .Components.PostLoopStoreInNll import plsinInThisNll, plsinSplit, plsinEpilogueLoad, plsinHalfPlr, plsinHplrInit, \
-  plsinHplrCapture, plsinHplrBlock, PLSIN_SHARED_LABEL
+  plsinHplrCapture, plsinHplrBlock, plsinCopyLabel
 from .Components.Subtile.Kernel import *
 from .Components.Subtile.SubtileLdsLayout import applyLdsLayout
 from .Components.Subtile.SubtileLsu import emitLsuTileReduction, releaseLsuTileReduction
@@ -665,7 +665,7 @@ class StateValues:
   plsinTdmFolds: object                  = None    # PostLoopStoreInNll + TDMStoreInst: {64 KiB step: VGPR = staged base + step}
   plsinTdmPrep: Optional[dict]           = None    # PostLoopStoreInNll + TDMStoreInst: staged-tile base / descriptor registers the store prep set
   plsinIterSgpr: object                  = None    # PostLoopStoreInNll + HalfPLR: SGPR the loop copies compare LoopCounterL with
-  plsinHplrMac: object                   = None    # PostLoopStoreInNll + HalfPLR: loop copy 0's last-sub-iteration MAC code
+  plsinHplrMac: object                   = None    # PostLoopStoreInNll + HalfPLR: {loop copy: its last-sub-iteration MAC code}
   plsinHplrCopySgpr: object              = None    # PostLoopStoreInNll + HalfPLR: SGPR = loop copy of the last k step
   plsinHplrPrefixWmmas: int              = 0       # PostLoopStoreInNll + HalfPLR: WMMAs of loop copy 0's sub-iterations 0..L-2
                                                    # (StinkyTofu copies them into the PLSIN block: PostLoopPrefixWmmas)
@@ -5754,8 +5754,8 @@ class KernelWriter(PersistentKernelState, StreamKKernelState, metaclass=abc.ABCM
       elif not kernel["UseCustomMainLoopSchedule"]:
         subIterCode = self._makeSubIterSchedule(kernel, tensorParametersA, tensorParametersB, localReads, \
                       u, pointerLWCode, pointerLRCode, waitCode, macIterCode, waitLWCode, syncCode, pack[packIdx], packPre[packPreIdx], module, localReadsSecondHalf)
-        if self.states.plsinIterSgpr is not None and lc == 0:
-          plsinHplrCapture(self, kernel, u, subIterCode, macIterCode)
+        if self.states.plsinIterSgpr is not None:
+          plsinHplrCapture(self, kernel, lc, u, subIterCode, macIterCode)
         module.add(subIterCode) # add scheduled "other", local reads, local writes
 
       self.states.SubTileIdx = (self.states.SubTileIdx + 1) % kernel["numSubTiles"]
@@ -8876,13 +8876,16 @@ class KernelWriter(PersistentKernelState, StreamKKernelState, metaclass=abc.ABCM
                                             startLabel="label_LoopBeginL" + self.RAP_ITERN_SUFFIX))
       stinky_module_options["CloneList"] = cloneList
       if self.states.plsinHplrPrefixWmmas:
-        # PostLoopStoreInNll + HalfPLR: StinkyTofu copies loop copy 0's sub-iterations 0..L-2, as scheduled, to the
-        # start of the PLSIN block (PostLoopPrefixClonePass).
+        # PostLoopStoreInNll + HalfPLR: StinkyTofu copies loop copy c's sub-iterations 0..L-2, as scheduled, to the
+        # start of PLSIN block c (PostLoopPrefixClonePass, one per loop copy; copy c starts after c loop exits).
         stinky_module_options["PostLoopPrefixWmmas"] = self.states.plsinHplrPrefixWmmas
         loopChar = self.states.indexChars[kernel["ProblemType"]["IndicesSummation"][self.states.unrollIdx]]
         stinky_module_options["PostLoopPrefixStartLabel"] = \
           Label(self.rapLabel("LoopBegin%s" % loopChar), "").getLabelName()
-        stinky_module_options["PostLoopPrefixInsertLabel"] = Label(PLSIN_SHARED_LABEL, "").getLabelName()
+        stinky_module_options["PostLoopPrefixInsertLabel"] = ",".join(
+          plsinCopyLabel(c).getLabelName() for c in range(self.states.unrollLoopCopies))
+        stinky_module_options["PostLoopPrefixExitLabel"] = \
+          Label(self.rapLabel("LoopEnd%s" % loopChar), "").getLabelName()
       # Prefetch lead before its tensor_load, in WMMA windows. With HalfPLR the loop body holds
       # three TDM stages: measured best ~25 when A is sub-byte and ~30 otherwise on gfx1250
       # MAF (it was 40 while the hazard model delayed each prefetch by about 5 windows).
