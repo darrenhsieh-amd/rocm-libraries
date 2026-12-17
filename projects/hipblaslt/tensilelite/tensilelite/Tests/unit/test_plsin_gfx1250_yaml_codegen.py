@@ -169,3 +169,41 @@ def test_plsin_gfx1250_unknown_buffer_layout(monkeypatch):
   for (name, source, error), kernel in zip(results, kernels):
     assert error == 0 and "label_Summation_End_PostLoopStore" in source, (name, error)
     _checkPlsinStores(kernel, name, source)
+
+
+def test_plsin_gfx1250_halfplr_block_entry_prefetch():
+  """HalfPLR with SwInstructionPrefetch: a workgroup runs its PLSIN block once, straight through, so StinkyTofu
+  prefetches the block's code from its entry (SwPrefetchEntryLabel): the block starts with s_prefetch_inst_pc_rel."""
+  kernels, results = _emit("plsin_gfx1250.yaml", 10)
+  checked = 0
+  for (name, source, error), kernel in zip(results, kernels):
+    assert error == 0, (name, error)
+    if not (kernel["HalfPLR"] and kernel["SwInstructionPrefetch"]):
+      continue
+    for c in re.findall(r"^label_PostLoopStore_Copy(\d+):", source, re.M):
+      lines = source[source.index("label_PostLoopStore_Copy%s:" % c):].split("\n")[1:]
+      # the first instruction of the block (an s_wait_xcnt the XNACK rule puts in front of the burst aside)
+      first = next(l for l in lines if l.strip() and not l.lstrip().startswith(("//", "/*", "s_wait_xcnt")))
+      assert first.startswith("s_prefetch_inst_pc_rel"), (name, c, first)
+    checked += 1
+  assert checked, "no HalfPLR kernel with SwInstructionPrefetch in the group"
+
+
+def test_plsin_gfx1250_path_entry_prefetch():
+  """Without HalfPLR the PLSIN path also runs once, straight through: StinkyTofu prefetches its code past the CP
+  preload from its entry (SwPrefetchEntryLabel). Group 9 puts the NLL's PLSIN path ~129 KB into the kernel: it starts
+  with a burst of s_prefetch_inst_pc_rel (the per-BB grid would put one there)."""
+  kernels, results = _emit("plsin_gfx1250.yaml", 9)
+  checked = 0
+  for (name, source, error), kernel in zip(results, kernels):
+    assert error == 0, (name, error)
+    if kernel["HalfPLR"] or not kernel["SwInstructionPrefetch"] or "label_Summation_End_PostLoopStore:" not in source:
+      continue
+    lines = source[source.index("label_Summation_End_PostLoopStore:"):].split("\n")[1:]
+    body = [l.strip() for l in lines if l.strip() and not l.lstrip().startswith(("//", "/*", ".set", "s_wait_xcnt", "s_nop"))]
+    burst = 0
+    while body[burst].startswith("s_prefetch_inst_pc_rel"):
+      burst += 1
+    assert burst >= 2, (name, body[:4])
+    checked += 1
+  assert checked, "no HalfPLR 0 kernel with SwInstructionPrefetch in the group"
