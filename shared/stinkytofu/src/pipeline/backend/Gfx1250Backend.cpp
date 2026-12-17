@@ -139,10 +139,20 @@ void addGfx1250RegionPasses(PassManager& pm, const StinkyAsmModule& module, OptL
     // taken from the scheduled loop and placed before wait insertion, which then sees every path
     // in.
     const auto& options = module.getModuleOptions();
-    if (options.PostLoopPrefixWmmas > 0)
-        pm.addPass(createPostLoopPrefixClonePass(options.PostLoopPrefixStartLabel,
-                                                 options.PostLoopPrefixInsertLabel,
-                                                 options.PostLoopPrefixWmmas));
+    // PostLoopPrefixInsertLabel may list one PLSIN block per loop copy ("a,b,c"): block i gets loop
+    // copy i's sub-iterations (the copies end with a branch to PostLoopPrefixExitLabel).
+    if (options.PostLoopPrefixWmmas > 0) {
+        std::string labels = options.PostLoopPrefixInsertLabel;
+        int copyIdx = 0;
+        for (size_t pos = 0; pos <= labels.size(); ++copyIdx) {
+            size_t comma = labels.find(',', pos);
+            if (comma == std::string::npos) comma = labels.size();
+            pm.addPass(createPostLoopPrefixClonePass(
+                options.PostLoopPrefixStartLabel, labels.substr(pos, comma - pos),
+                options.PostLoopPrefixWmmas, options.PostLoopPrefixExitLabel, copyIdx));
+            pos = comma + 1;
+        }
+    }
 }
 
 /// A fresh entry-scoped PassManager with analyses + standard instrumentation.
