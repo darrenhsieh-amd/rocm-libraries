@@ -13972,6 +13972,12 @@ class KernelWriter(PersistentKernelState, StreamKKernelState, metaclass=abc.ABCM
       if not isinstance(item, Instruction):
         continue
 
+      if isinstance(item, SBarrier) and PLSIN_KEPT_BARRIER in item.comment:
+        # A kept barrier has no memory token, so StinkyTofu drains every DS and tensor op in front of it: every
+        # LDS access before it is done in every wave.
+        tokenState.clear()
+        continue
+
       branchLabelName = getattr(item, "labelName", None)
       if isinstance(item, BranchInstruction) and branchLabelName is not None and \
          labelDefIndex.get(branchLabelName, -1) > idx:

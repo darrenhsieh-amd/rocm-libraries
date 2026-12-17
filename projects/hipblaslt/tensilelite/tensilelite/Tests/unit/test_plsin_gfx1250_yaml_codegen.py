@@ -56,12 +56,16 @@ def _storeEnd(source, start):
 
 
 def _plsinStores(kernel, source):
-  """(split, store code) of every PLSIN store, one per split (ordinary NLL / HalfPLR "", OptNLL "_Opt")."""
+  """(split, pair, store code) of every PLSIN store. Each split (ordinary NLL / HalfPLR "", OptNLL "_Opt") has one store
+  prep; with B-rotate it is followed by the SIMD pair branch, and pair 1's store starts at its own label."""
   stores = []
   for opt in ("", "_Opt") if "label_Summation_End_PostLoopStore_Opt:" in source else ("",):
-    label = "label_Summation_End_PostLoopStore%s:" % opt
-    start = source.index(label) + len(label)
-    stores.append((opt, source[start:_storeEnd(source, start)]))
+    starts = [("", "label_Summation_End_PostLoopStore%s:" % opt)]
+    if kernel["LDSSegmentBRotate"]:
+      starts.append(("_Odd", "label_PostLoopStore_End_Odd%s:" % opt))
+    for pair, label in starts:
+      start = source.index(label) + len(label)
+      stores.append((opt, pair, source[start:_storeEnd(source, start)]))
   return stores
 
 
@@ -75,28 +79,45 @@ def _checkPlsinStores(kernel, name, source):
   if "label_Summation_End_PostLoopStore_Opt:" in source:
     # the OptNLL store stays only for tiles a run-time epilogue keeps off the PLSIN path
     assert bool(plsinEpilogueTerms(kernel)) == ("label_Summation_End_OptNLL" in source), name
-  for opt, store in _plsinStores(kernel, source):
-    assert not _ALPHA_VALU.search(store), (name, opt)
+  for opt, pair, store in _plsinStores(kernel, source):
+    assert not _ALPHA_VALU.search(store), (name, pair, opt)
     # CompactLoopStore: the PLSIN store reads the accumulators with plain v_mov (no M0-indexed loop copy)
-    assert not (kernel["CompactLoopStore"] and "v_movrel" in store), (name, opt)
+    assert not (kernel["CompactLoopStore"] and "v_movrel" in store), (name, pair, opt)
 
 
 @pytest.mark.parametrize("config, index", _GROUPS, ids=["%s:%u" % group for group in _GROUPS])
 def test_every_plsin_gfx1250_configuration_generates(config, index):
   """A benchmark run drops a configuration the solution checks reject or whose PLSIN key is turned off without failing,
   so here every configuration of the group gives a PostLoopStoreInNll solution no other configuration gives, and every
-  kernel generates without an error code and contains the PLSIN path. The PLSIN store has no alpha multiply
-  (_checkPlsinStores)."""
+  kernel generates without an error code and contains the PLSIN path. With B-rotate one store prep is followed by one
+  copy + store per SIMD pair. The PLSIN store has no alpha multiply (_checkPlsinStores)."""
   kernels, results = _emit(config, index)
   for (name, source, error), kernel in zip(results, kernels):
     assert error == 0 and "label_Summation_End_PostLoopStore" in source, (config, index, name, error)
     _checkPlsinStores(kernel, (config, index, name), source)
     # the TDM store bounds the D store to D per tile, so edge tiles take the PLSIN path too
     assert kernel["TDMStoreInst"] and not _EDGE_TERM.findall(source), (config, index, name)
+    if kernel["LDSSegmentBRotate"]:
+      # one store prep per split, in front of the SIMD pair branch
+      assert "label_Summation_End_PostLoopStore_Odd" not in source, (config, index, name)
+      for opt in ("", "_Opt") if "label_Summation_End_PostLoopStore_Opt:" in source else ("",):
+        prep = source.index("label_Summation_End_PostLoopStore%s:" % opt)
+        branch = source.index("s_cbranch_scc1 label_PostLoopStore_End_Odd%s " % opt)
+        assert prep < branch < source.index("label_PostLoopStore_End_Odd%s:" % opt), (config, index, name, opt)
+        # every wave meets the same workgroup barriers: as many in pair 0's arm as in pair 1's
+        odd = source.index("label_PostLoopStore_End_Odd%s:" % opt)
+        oddEnd = _storeEnd(source, odd)
+        assert source.count("s_barrier_wait", branch, odd) == source.count("s_barrier_wait", odd, oddEnd), \
+          (config, index, name, opt)
+      # both TDM store barriers sit in each SIMD pair path, kept (not placed by the planner)
+      for opt, pair, store in _plsinStores(kernel, source):
+        assert "PostLoopStoreInNll fence: all waves are done with the main-loop LDS" in store, (config, index, name, opt, pair)
+        assert "PostLoopStoreInNll fence: every wave has staged" in store, (config, index, name, opt, pair)
     # the TDM descriptor reads no accumulator: built once per split, in the store prep, before the first staging store
-    for opt, store in _plsinStores(kernel, source):
-      assert store.count("set type field to 2(image)") == 1, (config, index, name, opt)
-      assert store.index("set type field to 2(image)") < store.index("// stage D element"), (config, index, name, opt)
+    for opt, pair, store in _plsinStores(kernel, source):
+      built = store.count("set type field to 2(image)")
+      assert built == (0 if pair else 1), (config, index, name, opt, pair, built)
+      assert pair or store.index("set type field to 2(image)") < store.index("// stage D element"), (config, index, name, opt)
 
 
 @pytest.mark.parametrize("config, index", [("plsin_gfx1250.yaml", 0), ("plsin_gfx1250.yaml", 10)], ids=["nll", "halfplr"])
@@ -108,6 +129,7 @@ def test_plsin_gfx1250_long_branches(monkeypatch, config, index):
   kernels, results = _emit(config, index)
   for (name, source, error), kernel in zip(results, kernels):
     assert error == 0 and "label_Summation_End_PostLoopStore" in source, (name, error)
+    # (B-rotate's branch to the odd-wave copy spans one PLSIN path only and stays short)
     assert not re.search(r"s_cbranch_scc[01] label_PostLoopStore_End(_Opt)?\s", source), name
     if kernel["HalfPLR"]:
       continue

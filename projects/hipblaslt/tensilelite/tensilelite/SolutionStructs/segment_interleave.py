@@ -306,6 +306,22 @@ def b_rotate_mid_group(state):
     nV = wt // vw
     return nV // 2 if nV % 2 == 1 and nV >= 3 else 0
 
+def b_rotate_tile_swaps(state):
+    """LDSSegmentBRotate: the accumulator tile columns SIMD pair 1 holds swapped, [(j, j')]: its tile (i, j) holds
+    C(i, j') and its tile (i, j') holds C(i, j). The middle group of an odd nV is not rotated."""
+    wt1, vwb = state["MIWaveTile"][1], state["VectorWidthB"]
+    mid = b_rotate_mid_group(state)
+    numSwap = mid * vwb if mid else wt1 // 2
+    half = (mid + 1) * vwb if mid else wt1 // 2
+    return [(j, j + half) for j in range(numSwap)]
+
+def b_rotate_tile(state, j):
+    """The accumulator tile column of SIMD pair 1 that holds C column tile j (b_rotate_tile_swaps)."""
+    for a, b in b_rotate_tile_swaps(state):
+        if j in (a, b):
+            return b if j == a else a
+    return j
+
 def b_rotate_col_bytes(state, cols):
     bpe = _bpe(state, "B")
     blk, pad = state["LdsBlockSizePerPadB"], state["LdsPadB"]

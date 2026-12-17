@@ -71,7 +71,7 @@ BenchmarkProblems:
       - SwInstructionPrefetch: [1]
       - PrefetchGL2: [2]
       - ClusterAIDMapping: [-2]
-      - LDSSegmentBRotate: [0]
+      - LDSSegmentBRotate: [1]
       - TDMStoreInst: [true]
       - PostLoopStoreInNll: [true]
       BenchmarkForkParameters: null
@@ -343,7 +343,7 @@ BenchmarkProblems:
       - SwInstructionPrefetch: [1]
       - PrefetchGL2: [2]
       - ClusterAIDMapping: [-2]
-      - LDSSegmentBRotate: [0]
+      - LDSSegmentBRotate: [1]
       - TDMStoreInst: [true]
       - PostLoopStoreInNll: [true]
       BenchmarkForkParameters: null
@@ -356,7 +356,7 @@ BenchmarkProblems:
         - Exact: [520, 264, 1, 1000]
         - Exact: [512, 512, 2, 1024]
         - Exact: [256, 256, 1, 256]
-  # G6 bf16 in / out, ClusterDim 4x4
+  # G6 bf16 in / out, B-rotate, ClusterDim 4x4
   - - {OperationType: GEMM, DataType: b, DestDataType: b, ComputeDataType: s, HighPrecisionAccumulate: true, TransposeA: true,
       TransposeB: false, UseBeta: true, Batched: true, Activation: false, SupportUserArgs: true, UseBias: 0}
     - InitialSolutionParameters: null
@@ -403,7 +403,7 @@ BenchmarkProblems:
         - [4, 4]
       - InitCIterWmma: [1]
       - ClusterAIDMapping: [-2]
-      - LDSSegmentBRotate: [0]
+      - LDSSegmentBRotate: [1]
       - WorkGroupMapping: [1]
       - StoreVectorWidth: [-1]
       - WavefrontSize: [32]
@@ -469,7 +469,7 @@ BenchmarkProblems:
         - [4, 4]
       - InitCIterWmma: [1]
       - ClusterAIDMapping: [-2]
-      - LDSSegmentBRotate: [0]
+      - LDSSegmentBRotate: [1]
       - WorkGroupMapping: [1]
       - StoreVectorWidth: [-1]
       - WavefrontSize: [32]
@@ -543,7 +543,7 @@ BenchmarkProblems:
       - SwInstructionPrefetch: [1]
       - PrefetchGL2: [2]
       - ClusterAIDMapping: [-2]
-      - LDSSegmentBRotate: [0]
+      - LDSSegmentBRotate: [1]
       - TDMStoreInst: [true]
       - PostLoopStoreInNll: [true]
       BenchmarkForkParameters: null
@@ -611,7 +611,7 @@ BenchmarkProblems:
       - SwInstructionPrefetch: [1]
       - PrefetchGL2: [2]
       - ClusterAIDMapping: [-2]
-      - LDSSegmentBRotate: [0]
+      - LDSSegmentBRotate: [1]
       - TDMStoreInst: [true]
       - PostLoopStoreInNll: [true]
       BenchmarkForkParameters: null
@@ -692,7 +692,7 @@ BenchmarkProblems:
       - BiasTypeArgs: [b]
       - ActivationArgs:
         - - {Enum: none}
-  # G11 HalfPLR 1 / 2 (StinkyTofu copies the loop prefix), fp8 MT256x256: HalfPLR x PGR x SourceSwap
+  # G11 HalfPLR 1 / 2 (StinkyTofu copies the loop prefix), fp8 MT256x256: HalfPLR x PGR x B-rotate (two SIMD pair paths) x SourceSwap
   - - {OperationType: GEMM, DataType: F8, DestDataType: F8, ComputeDataType: s, HighPrecisionAccumulate: true, TransposeA: true,
       TransposeB: false, UseBeta: true, Batched: true, Activation: false, SupportUserArgs: true, UseBias: 0}
     - InitialSolutionParameters: null
@@ -747,7 +747,7 @@ BenchmarkProblems:
       - SwInstructionPrefetch: [1]
       - PrefetchGL2: [2]
       - ClusterAIDMapping: [-2]
-      - LDSSegmentBRotate: [0]
+      - LDSSegmentBRotate: [0, 1]
       - TDMStoreInst: [true]
       - PostLoopStoreInNll: [true]
       BenchmarkForkParameters: null
@@ -815,7 +815,7 @@ BenchmarkProblems:
       - SwInstructionPrefetch: [1]
       - PrefetchGL2: [2]
       - ClusterAIDMapping: [-2]
-      - LDSSegmentBRotate: [0]
+      - LDSSegmentBRotate: [1]
       - TDMStoreInst: [true]
       - PostLoopStoreInNll: [true]
       BenchmarkForkParameters: null
@@ -828,7 +828,7 @@ BenchmarkProblems:
         - Exact: [520, 264, 1, 1000]
         - Exact: [512, 512, 2, 1024]
         - Exact: [256, 256, 1, 256]
-  # G14 bf16 in / out, HalfPLR 1
+  # G14 bf16 in / out, HalfPLR 1, B-rotate
   - - {OperationType: GEMM, DataType: b, DestDataType: b, ComputeDataType: s, HighPrecisionAccumulate: true, TransposeA: true,
       TransposeB: false, UseBeta: true, Batched: true, Activation: false, SupportUserArgs: true, UseBias: 0}
     - InitialSolutionParameters: null
@@ -875,7 +875,7 @@ BenchmarkProblems:
         - [4, 4]
       - InitCIterWmma: [1]
       - ClusterAIDMapping: [-2]
-      - LDSSegmentBRotate: [0]
+      - LDSSegmentBRotate: [1]
       - WorkGroupMapping: [1]
       - StoreVectorWidth: [-1]
       - WavefrontSize: [32]
@@ -941,7 +941,7 @@ BenchmarkProblems:
         - [4, 4]
       - InitCIterWmma: [1]
       - ClusterAIDMapping: [-2]
-      - LDSSegmentBRotate: [0]
+      - LDSSegmentBRotate: [1]
       - WorkGroupMapping: [1]
       - StoreVectorWidth: [-1]
       - WavefrontSize: [32]
@@ -1015,7 +1015,7 @@ BenchmarkProblems:
       - SwInstructionPrefetch: [1]
       - PrefetchGL2: [2]
       - ClusterAIDMapping: [-2]
-      - LDSSegmentBRotate: [0]
+      - LDSSegmentBRotate: [1]
       - TDMStoreInst: [true]
       - PostLoopStoreInNll: [true]
       BenchmarkForkParameters: null
@@ -1499,7 +1499,7 @@ BenchmarkProblems:
       - SwInstructionPrefetch: [1]
       - PrefetchGL2: [2]
       - ClusterAIDMapping: [-2]
-      - LDSSegmentBRotate: [0]
+      - LDSSegmentBRotate: [1]
       - TDMStoreInst: [true]
       - PostLoopStoreInNll: [true]
       BenchmarkForkParameters: null
@@ -1632,7 +1632,7 @@ BenchmarkProblems:
         - [4, 4]
       - InitCIterWmma: [1]
       - ClusterAIDMapping: [-2]
-      - LDSSegmentBRotate: [0]
+      - LDSSegmentBRotate: [1]
       - WorkGroupMapping: [1]
       - StoreVectorWidth: [-1]
       - WavefrontSize: [32]
@@ -1698,7 +1698,7 @@ BenchmarkProblems:
         - [4, 4]
       - InitCIterWmma: [1]
       - ClusterAIDMapping: [-2]
-      - LDSSegmentBRotate: [0]
+      - LDSSegmentBRotate: [1]
       - WorkGroupMapping: [1]
       - StoreVectorWidth: [-1]
       - WavefrontSize: [32]

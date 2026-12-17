@@ -111,7 +111,7 @@ from .Components.PostLoopStoreInNll import PLSIN_SUMMATION_END_LABEL, plsinHplrE
 from .Components.TDMStoreInst import storeRemapVectorWidth, tdmStoreBlocks, tdmStoreSinglePath
 from .SolutionStructs import isPackedIndex
 from .SolutionStructs.segment_interleave import b_rotate_mid_group as segBRotateMidGroup, \
-  b_rotate_col_bytes as segBRotateColBytes
+  b_rotate_col_bytes as segBRotateColBytes, b_rotate_tile_swaps as segBRotateTileSwaps
 from .AsmStoreState import StoreState, VectorDataTypes
 from .Activation import ActivationType
 from .CustomKernels import isCustomKernelConfig, getCustomKernelSource
@@ -13291,16 +13291,13 @@ class KernelWriterAssembly(KernelWriter):
     skip = Label(self.labels.getUniqueNamePrefix("BRotate_Unswap_End"), "")
     self._emitTdmWaveParitySCCAuto(module, kernel, "B-rotate: SIMD pair 1 (odd wave)?")
     module.add(SCBranchSCC0(labelName=skip.getLabelName(), comment="pair 0: accumulators already in order"))
-    vwb = kernel["VectorWidthB"]
-    numSwap = midGroup * vwb if midGroup else wt1 // 2
-    half = (midGroup + 1) * vwb if midGroup else wt1 // 2
-    for j in range(numSwap):
+    for j, k in segBRotateTileSwaps(kernel):
       for i in range(wt0):
         a = (j * wt0 + i) * accsPerTile
-        b = ((j + half) * wt0 + i) * accsPerTile
+        b = (k * wt0 + i) * accsPerTile
         for r in range(accsPerTile):
           module.add(VSwapB32(dst=vgpr("ValuC+%u" % (a + r)), src=vgpr("ValuC+%u" % (b + r)), \
-                              comment="B-rotate: acc(%u,%u) <-> acc(%u,%u)" % (i, j, i, j + half) if r == 0 else ""))
+                              comment="B-rotate: acc(%u,%u) <-> acc(%u,%u)" % (i, j, i, k) if r == 0 else ""))
     module.add(skip)
     return module
 
@@ -13515,8 +13512,9 @@ class KernelWriterAssembly(KernelWriter):
     if kernel["StorePriorityOpt"]:
       module.add(SSetPrior(prior=0, comment="optimization store"))
 
+    # The PLSIN path stores the rotated accumulators as they are (PostLoopStoreInNll).
     plsinCopy = label is not None and label.startswith(PLSIN_SUMMATION_END_LABEL)
-    if kernel.get("LDSSegmentBRotate"):
+    if kernel.get("LDSSegmentBRotate") and not plsinCopy:
       module.add(self._bRotateUnswapAcc(kernel))
 
     if isOptNLL:

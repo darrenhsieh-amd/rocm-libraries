@@ -5,7 +5,8 @@ the store units, the B-rotate accumulator map, and the alpha == 1 test in front 
 import pytest
 
 from tensilelite.Common.DataType import DataType
-from tensilelite.Components.PostLoopStoreInNll import _alphaIsOne, _placeUnits, _plsinWindow, plsinStoresPerWmma
+from tensilelite.Components.PostLoopStoreInNll import _alphaIsOne, _bRotateAcc, _placeUnits, _plsinWindow, plsinStoresPerWmma
+from tensilelite.SolutionStructs.segment_interleave import b_rotate_tile_swaps
 
 pytestmark = pytest.mark.unit
 
@@ -42,6 +43,29 @@ def test_place_units_window_limits_each_wmma():
 def test_place_units_left_after_last_wmma():
   # A unit that reads the last WMMA cannot go in front of it: it is left over and costs numWmmas.
   assert _placeUnits([0, 3], numWmmas=4, window=1) == (1, 1 + 4)
+
+
+def test_b_rotate_acc_maps_half_a_wave_tile():
+  kernel = {"MatrixInstM": 16, "MatrixInstN": 16, "MatrixInstB": 1, "WavefrontSize": 32, "MIWaveTile": [8, 4],
+            "MIWaveGroup": [2, 2], "VectorWidthB": 1, "LDSSegmentBRotate": 1}
+  accsPerTile = 8
+  # Tile (i, j) -> (i, (j + 2) % 4); the offset inside the tile is kept.
+  assert _bRotateAcc(kernel, 0) == (2 * 8 + 0) * accsPerTile
+  assert _bRotateAcc(kernel, (3 * 8 + 5) * accsPerTile + 7) == (1 * 8 + 5) * accsPerTile + 7
+  # Rotating twice by half the wave tile is the identity.
+  for acc in range(0, 8 * 4 * accsPerTile, 5):
+    assert _bRotateAcc(kernel, _bRotateAcc(kernel, acc)) == acc
+
+
+def test_b_rotate_acc_follows_the_epilogue_unswap():
+  # One permutation for the PLSIN store and the epilogue un-swap (b_rotate_tile_swaps): odd nV = 3 swaps tile
+  # columns 0 and 2 and keeps the middle one.
+  kernel = {"MatrixInstM": 16, "MatrixInstN": 16, "MatrixInstB": 1, "WavefrontSize": 32, "MIWaveTile": [4, 3],
+            "MIWaveGroup": [2, 2], "VectorWidthB": 1, "LDSSegmentBRotate": 1}
+  assert b_rotate_tile_swaps(kernel) == [(0, 2)]
+  accsPerTile = 8
+  for j, k in ((0, 2), (1, 1), (2, 0)):
+    assert _bRotateAcc(kernel, (j * 4 + 3) * accsPerTile + 5) == (k * 4 + 3) * accsPerTile + 5
 
 
 @pytest.mark.parametrize("compute, hpa, streamK, code", [

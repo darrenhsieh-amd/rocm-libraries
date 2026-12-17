@@ -17,6 +17,7 @@ _DIR = Path(__file__).resolve().parents[1] / "common/gemm/gfx12"
 _MAIN = "plsin_gfx1250.yaml"
 _NLL, _HPLR = 0, 10  # group indices in _MAIN: HalfPLR 0 (fp8 MT256x128), HalfPLR 1 / 2 (fp8 MT256x256)
 _TDM_HPLR, _TDM_NLL = 19, 20  # bf16 TDMStoreInst, HalfPLR 2 / HalfPLR 0
+_TDM_BROT_HPLR, _TDM_BROT_NLL = 25, 26  # fp8 TDMStoreInst + B-rotate, HalfPLR 1 / 2 and HalfPLR 0 PGR 2
 _NT = {"LDSTrInst": True, "LDSSegmentBRotate": 0, "LDSSegmentInterleave": 0, "SourceSwap": False, "StoreVectorWidth": 8}
 
 
@@ -65,8 +66,10 @@ REJECT = [  # (id, config, group, ProblemType changes, fork changes, diagnostic)
 ]
 
 
-@pytest.mark.parametrize("config, index", [(_MAIN, _NLL), (_MAIN, _HPLR), (_MAIN, _TDM_HPLR), (_MAIN, _TDM_NLL)],
-                         ids=["nll", "halfplr", "tdm_store_halfplr", "tdm_store_nll"])
+@pytest.mark.parametrize("config, index", [(_MAIN, _NLL), (_MAIN, _HPLR), (_MAIN, _TDM_HPLR), (_MAIN, _TDM_NLL),
+                                           (_MAIN, _TDM_BROT_HPLR), (_MAIN, _TDM_BROT_NLL)],
+                         ids=["nll", "halfplr", "tdm_store_halfplr", "tdm_store_nll", "tdm_store_brotate_halfplr",
+                              "tdm_store_brotate_nll"])
 def test_plsin_gfx1250_accepted(capsys, config, index):
   solutions, out = _solve(capsys, config, index)
   assert len(solutions) == 1 and solutions[0]["PostLoopStoreInNll"] is True, out
@@ -127,7 +130,8 @@ REASONS = [
   ("fused_a2a", {"FusedA2A": "Enabled"}, None, "reject", "FusedA2A is not supported"),
   ("loop_model", None, {"UseLoopModel": True}, "reject", "UseLoopModel (its own NLL) is not implemented yet"),
   ("buffer_store", None, {"TDMStoreInst": False}, "reject", "buffer_store is not implemented yet: needs TDMStoreInst"),
-  ("brotate", None, {"LDSSegmentBRotate": 1}, "reject", "LDSSegmentBRotate is not implemented yet"),
+  ("brotate_4x1", None, {"MIWaveGroup": [4, 1]}, "reject", "LDSSegmentBRotate with MIWaveGroup [4, 1]"),
+  ("brotate_odd_nv", None, {"MIWaveTile": [4, 3], "VectorWidthB": 1}, "reject", "LDSSegmentBRotate with MIWaveGroup [2, 2], nV 3"),
 ]
 
 
