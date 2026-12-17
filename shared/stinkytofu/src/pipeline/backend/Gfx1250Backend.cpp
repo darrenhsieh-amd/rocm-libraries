@@ -59,6 +59,7 @@
 #include "stinkytofu/transforms/asm/InsertWaitAluPass.hpp"
 #include "stinkytofu/transforms/asm/LoopRegionRemarkPass.hpp"
 #include "stinkytofu/transforms/asm/MemTokenConsistencyCheckPass.hpp"
+#include "stinkytofu/transforms/asm/PostLoopPrefixClonePass.hpp"
 #include "stinkytofu/transforms/asm/PrefetchBridgeSubstitutionPass.hpp"
 #include "stinkytofu/transforms/asm/RegionClonePass.hpp"
 #include "stinkytofu/transforms/asm/RemoveDelayAluPass.hpp"
@@ -134,6 +135,14 @@ void addGfx1250RegionPasses(PassManager& pm, const StinkyAsmModule& module, OptL
         pm.addPass(createStinkyDAGSchedulerPass());
         pm.addPass(createStinkyMergeBarrierPass());
     }
+    // PostLoopStoreInNll + HalfPLR: the PLSIN block's copy of the loop's first sub-iterations,
+    // taken from the scheduled loop and placed before wait insertion, which then sees every path
+    // in.
+    const auto& options = module.getModuleOptions();
+    if (options.PostLoopPrefixWmmas > 0)
+        pm.addPass(createPostLoopPrefixClonePass(options.PostLoopPrefixStartLabel,
+                                                 options.PostLoopPrefixInsertLabel,
+                                                 options.PostLoopPrefixWmmas));
 }
 
 /// A fresh entry-scoped PassManager with analyses + standard instrumentation.
@@ -271,6 +280,9 @@ bool buildGfx1250Pipeline(ModulePassManager& mpm, StinkyAsmModule& module, const
 
             pm.addPass(createKernelToRegionsPassAdaptor(
                 module, {"loopWithPrefetch", "noLoadLoopBody"}, std::move(innerPM)));
+        } else if (moduleOptions.PostLoopPrefixWmmas > 0) {
+            report_fatal_error(
+                "PostLoopPrefixWmmas needs the region pipeline (OptLevel > 0 or wait insertion)");
         }
 
         if (moduleOptions.EnableESM2) {
