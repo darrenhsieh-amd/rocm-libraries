@@ -1,0 +1,138 @@
+# Copyright Advanced Micro Devices, Inc., or its affiliates.
+# SPDX-License-Identifier: MIT
+"""PostLoopStoreInNll gates on gfx1250: each case takes a group of plsin_gfx1250.yaml, flips one knob and checks
+that the PLSIN key is turned off (the kernel is still built, without the PLSIN path) or that the solution is rejected
+with the PLSIN diagnostic."""
+import copy
+from pathlib import Path
+
+import pytest
+
+import config_harness
+from tensilelite.Common.ScaleAlphaVec import SCALE_ALPHA_DEVICE_SCALAR_BIT
+from tensilelite.Components.PostLoopStoreInNll import plsinOffReason, plsinRejectReason
+
+pytestmark = pytest.mark.unit
+_DIR = Path(__file__).resolve().parents[1] / "common/gemm/gfx12"
+_MAIN = "plsin_gfx1250.yaml"
+_NLL, _TDM_NLL = 0, 10  # group indices in _MAIN: fp8 MT256x128, bf16 MT320x256
+
+
+def _solve(capsys, config, index, problemType=None, **forks):
+  """Solutions of the group's first fork permutation with the given knobs; returns (solutions, printed text)."""
+  from tensilelite.BenchmarkBuild import runBuildStages
+  from tensilelite.BenchmarkProblems import _candidateSolutionStages
+  from tensilelite.BenchmarkStructs import BenchmarkProcess, constructForkPermutations
+  from tensilelite.Common.Types import makeDebugConfig
+
+  assembler, iim = config_harness._toolchain_for("gfx1250")
+  path = _DIR / config
+  yamlConfig = config_harness._load_config(path)
+  problem = copy.deepcopy(config_harness._select_benchmark_problem(yamlConfig["BenchmarkProblems"], path, index, None))
+  problem[0].update(problemType or {})
+  params = problem[1]["ForkParameters"]
+  for key, value in forks.items():
+    entry = next((p for p in params if key in p), None)
+    if entry is None:
+      params.append({key: [value]})
+    else:
+      entry[key] = [value]
+  debugConfig = makeDebugConfig(yamlConfig.get("GlobalParameters", {}))
+  capsys.readouterr()
+  with config_harness._isolated_globals_with_isa(iim):
+    process = BenchmarkProcess(problem[0], problem[1], False)
+    step = process[0]
+    fork = next(iter(constructForkPermutations(step.forkParams, step.paramGroups)))
+    stages = _candidateSolutionStages(process.problemType, step.constantParams, [fork], assembler, debugConfig, iim)
+    solutions = runBuildStages([stages], 1)[0].result()
+  return solutions, capsys.readouterr().out
+
+
+OFF = [  # (id, config, group, ProblemType changes, fork changes): the kernel is built without the PLSIN path
+  ("eight_stores_per_wmma", _MAIN, _NLL, None, {"StoreVectorWidth": 1}),
+  ("scale_ab_scalar", _MAIN, _NLL, {"UseScaleAB": "Scalar"}, {}),
+  ("grouped_gemm", _MAIN, _NLL, {"GroupedGemm": True}, {}),
+  ("adaptive_gemm_ntab", _MAIN, _NLL, None, {"AdaptiveGemmNTAB": 1, "TDMFuse": 1, "LDSSegmentBRotate": 0}),
+]
+REJECT = [  # (id, config, group, ProblemType changes, fork changes, diagnostic)
+  ("streamk", _MAIN, _NLL, None, {"StreamK": 3}, "TDMStoreInst with a persistent kernel is not implemented yet"),
+]
+
+
+@pytest.mark.parametrize("config, index", [(_MAIN, _NLL), (_MAIN, _TDM_NLL)], ids=["nll", "tdm_store_nll"])
+def test_plsin_gfx1250_accepted(capsys, config, index):
+  solutions, out = _solve(capsys, config, index)
+  assert len(solutions) == 1 and solutions[0]["PostLoopStoreInNll"] is True, out
+  assert "PLSIN1" in str(solutions[0]), str(solutions[0])
+
+
+@pytest.mark.parametrize("value", [-1, False], ids=["auto", "false"])
+def test_plsin_gfx1250_off_unless_asked_for(capsys, value):
+  """PostLoopStoreInNll -1 (the default) and False keep the gfx1250 kernel without the PLSIN store, under its old
+  name."""
+  solutions, out = _solve(capsys, _MAIN, _NLL, PostLoopStoreInNll=value)
+  assert len(solutions) == 1 and solutions[0]["PostLoopStoreInNll"] is False, out
+  assert "PLSIN" not in str(solutions[0]), str(solutions[0])
+
+
+def test_plsin_gfx1250_gates_leave_other_archs():
+  """On gfx950 the key belongs to the subtile store (Solution.assignPostLoopStoreInNll): these gates do not touch it."""
+  from tensilelite.Components.PostLoopStoreInNll import assignPlsinGfx1250
+  s = {"ISA": (9, 5, 0), "PostLoopStoreInNll": True}
+  assignPlsinGfx1250(s, lambda *args: pytest.fail("rejected"), False)
+  assert s["PostLoopStoreInNll"] is True
+
+
+@pytest.mark.parametrize("config, index, problemType, forks", [c[1:] for c in OFF], ids=[c[0] for c in OFF])
+def test_plsin_gfx1250_turned_off(capsys, config, index, problemType, forks):
+  solutions, out = _solve(capsys, config, index, problemType, **forks)
+  assert len(solutions) == 1 and not solutions[0]["PostLoopStoreInNll"], out
+
+
+@pytest.mark.parametrize("config, index, problemType, forks, why", [c[1:] for c in REJECT], ids=[c[0] for c in REJECT])
+def test_plsin_gfx1250_rejected(capsys, config, index, problemType, forks, why):
+  solutions, out = _solve(capsys, config, index, problemType, **forks)
+  assert not solutions and ("PostLoopStoreInNll: " + why) in out, out
+
+
+# (id, ProblemType changes, state changes, which check, diagnostic): one key flipped on a copy of an accepted HalfPLR 0
+# solution's state. Most of these the solution checks reject before the PLSIN gates run, so the gates are read directly.
+REASONS = [
+  ("isa", None, {"ISA": (9, 5, 0)}, "off", "only gfx1250"),
+  ("no_mfma", None, {"EnableMatrixInstruction": False}, "off", "needs MatrixInstruction"),
+  ("subtile", None, {"UseSubtileImpl": True}, "off", "the subtile path has its own NLL store"),
+  ("pgr0", None, {"PrefetchGlobalRead": 0}, "off", "no NLL"),
+  ("source", None, {"KernelLanguage": "Source"}, "reject", "needs an Assembly kernel with BufferStore"),
+  ("lsu", None, {"LocalSplitU": 2}, "reject", "LocalSplitU / WaveSplitK are not supported"),
+  ("two_sums", {"NumIndicesSummation": 2}, None, "reject", "needs a single summation index"),
+  ("sparse", {"Sparse": 1}, None, "reject", "complex and sparse are not supported"),
+  ("scale_ab_vector", {"UseScaleAB": "Vector"}, None, "reject", "UseScaleAB Vector is not supported"),
+  ("scale_cd", {"UseScaleCD": True}, None, "reject", "UseScaleCD is not implemented yet"),
+  ("bias_from_a", {"UseBias": 1, "BiasSrc": "A"}, None, "reject", "bias from A / B is not supported"),
+  ("fixed_activation", {"ActivationType": "relu"}, None, "reject", "a compile-time activation always applies"),
+  ("device_scalar_alpha", {"UseScaleAlphaVec": SCALE_ALPHA_DEVICE_SCALAR_BIT}, None, "reject",
+   "device-scalar alpha (read through the ScaleAlphaVec pointer) is not supported"),
+  ("use_e", {"UseE": True}, None, "reject", "AmaxD / E / Gradient / gate residual / peer D are not implemented yet"),
+  ("tr_shuffle", None, {"LDSTrStoreShuffle": 1}, "reject", "LDSTrStoreShuffle"),
+  ("store_remap", None, {"StoreRemapVectorWidth": 4}, "reject", "StoreRemapVectorWidth is not supported"),
+  ("dtv", None, {"DirectToVgprA": True}, "reject", "DirectToVgpr (two NLL copies) is not supported"),
+  ("tail_in_nll", None, {"TailloopInNll": True}, "reject", "TailloopInNll and custom main-loop schedules"),
+  ("fused_a2a", {"FusedA2A": "Enabled"}, None, "reject", "FusedA2A is not supported"),
+  ("loop_model", None, {"UseLoopModel": True}, "reject", "UseLoopModel (its own NLL) is not implemented yet"),
+  ("halfplr", None, {"HalfPLR": 1}, "reject", "HalfPLR is not implemented yet"),
+  ("buffer_store", None, {"TDMStoreInst": False}, "reject", "buffer_store is not implemented yet: needs TDMStoreInst"),
+  ("brotate", None, {"LDSSegmentBRotate": 1}, "reject", "LDSSegmentBRotate is not implemented yet"),
+]
+
+
+@pytest.mark.parametrize("problemType, state, check, why", [c[1:] for c in REASONS], ids=[c[0] for c in REASONS])
+def test_plsin_gfx1250_reason(capsys, problemType, state, check, why):
+  """Each gate on its own: the diagnostic it gives when only its key changes."""
+  solutions, out = _solve(capsys, _MAIN, _NLL)
+  assert len(solutions) == 1, out
+  s = copy.deepcopy(solutions[0]._state)
+  for key, value in (problemType or {}).items():
+    s["ProblemType"][key] = value
+  s.update(state or {})
+  reason = (plsinOffReason if check == "off" else plsinRejectReason)(s)
+  assert reason is not None and reason.startswith(why), reason

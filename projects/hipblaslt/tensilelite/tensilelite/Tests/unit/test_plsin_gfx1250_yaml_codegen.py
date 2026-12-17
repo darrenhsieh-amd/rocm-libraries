@@ -1,0 +1,117 @@
+# Copyright Advanced Micro Devices, Inc., or its affiliates.
+# SPDX-License-Identifier: MIT
+"""Codegen check over the PLSIN gfx1250 yamls: every configuration they list is a PostLoopStoreInNll solution of its own,
+and every kernel generates with the PLSIN path in it."""
+import re
+from pathlib import Path
+
+import pytest
+
+import config_harness
+
+pytestmark = pytest.mark.unit
+_DIR = Path(__file__).resolve().parents[1] / "common/gemm/gfx12"
+_CONFIGS = ("plsin_gfx1250.yaml", "plsin_alpha_gfx1250.yaml")
+_GROUPS = [(config, index) for config in _CONFIGS for index, _ in config_harness.benchmark_problem_fingerprints(_DIR / config)]
+# An M / N edge term in plsin_ok (a branch to the ordinary path or an s_cselect): there is none, the TDM store bounds
+# edge tiles to D
+_EDGE_TERM = re.compile(r"label_PostLoopStore_End\w*\s+// jump if edges required|// fail if [MN] edge")
+_ALPHA_VALU = re.compile(r"^\s*v_\w+ .*sgprAlpha\b", re.M)  # an instruction that multiplies by alpha
+
+
+def _emit(config, index):
+  """(kernels, [(name, source, error)]) of every configuration of the group, each checked to be a PostLoopStoreInNll
+  solution of its own."""
+  from tensilelite.BenchmarkBuild import runBuildStages
+  from tensilelite.BenchmarkProblems import _candidateSolutionStages
+  from tensilelite.BenchmarkStructs import BenchmarkProcess, constructForkPermutations
+  from tensilelite.Common.Types import DebugConfig, makeDebugConfig
+  from tensilelite.create_library.run import generateKernelObjectsFromSolutions
+  from tensilelite.KernelWriterAssembly import KernelWriterAssembly
+
+  assembler, iim = config_harness._toolchain_for("gfx1250")
+  path = _DIR / config
+  yamlConfig = config_harness._load_config(path)
+  problem = config_harness._select_benchmark_problem(yamlConfig["BenchmarkProblems"], path, index, None)
+  debugConfig = makeDebugConfig(yamlConfig.get("GlobalParameters", {}))
+  with config_harness._isolated_globals_with_isa(iim):
+    process = BenchmarkProcess(problem[0], problem[1], False)
+    step = process[0]
+    solutions = []
+    for fork in constructForkPermutations(step.forkParams, step.paramGroups):
+      stages = _candidateSolutionStages(process.problemType, step.constantParams, [fork], assembler, debugConfig, iim)
+      forked = runBuildStages([stages], 1)[0].result()
+      assert len(forked) == 1 and forked[0]["PostLoopStoreInNll"], (config, index, fork)
+      solutions += forked
+    assert len(set(solutions)) == len(solutions), (config, index, [str(solution) for solution in solutions])
+    kernels = generateKernelObjectsFromSolutions(solutions)
+    results = config_harness._ch.emit_prepared_kernels(KernelWriterAssembly(assembler, DebugConfig()), kernels,
+                                                       splitGSU=False, canonical=False)
+  assert kernels and len(results) == len(kernels)
+  return kernels, results
+
+
+def _storeEnd(source, start):
+  return min(i for i in (source.find("s_endpgm", start), source.find("PersistentLoopClose", start), len(source)) if i >= 0)
+
+
+def _plsinStore(source):
+  """The code of the PLSIN store."""
+  label = "label_Summation_End_PostLoopStore:"
+  start = source.index(label) + len(label)
+  return source[start:_storeEnd(source, start)]
+
+
+def _checkPlsinStores(kernel, name, source):
+  """The PLSIN store has no alpha multiply: plsin_ok holds alpha == 1, and each PLSIN copy is a single store."""
+  assert "label_PostLoopStore_AlphaN" not in source, name
+  assert "alpha != 1: the PLSIN store" in source or "fail unless alpha == 1" in source, name
+  store = _plsinStore(source)
+  assert not _ALPHA_VALU.search(store), name
+  # CompactLoopStore: the PLSIN store reads the accumulators with plain v_mov (no M0-indexed loop copy)
+  assert not (kernel["CompactLoopStore"] and "v_movrel" in store), name
+
+
+@pytest.mark.parametrize("config, index", _GROUPS, ids=["%s:%u" % group for group in _GROUPS])
+def test_every_plsin_gfx1250_configuration_generates(config, index):
+  """A benchmark run drops a configuration the solution checks reject or whose PLSIN key is turned off without failing,
+  so here every configuration of the group gives a PostLoopStoreInNll solution no other configuration gives, and every
+  kernel generates without an error code and contains the PLSIN path. The PLSIN store has no alpha multiply
+  (_checkPlsinStores)."""
+  kernels, results = _emit(config, index)
+  for (name, source, error), kernel in zip(results, kernels):
+    assert error == 0 and "label_Summation_End_PostLoopStore" in source, (config, index, name, error)
+    _checkPlsinStores(kernel, (config, index, name), source)
+    # the TDM store bounds the D store to D per tile, so edge tiles take the PLSIN path too
+    assert kernel["TDMStoreInst"] and not _EDGE_TERM.findall(source), (config, index, name)
+    # the TDM descriptor reads no accumulator: built once, in the store prep, before the first staging store
+    store = _plsinStore(source)
+    assert store.count("set type field to 2(image)") == 1, (config, index, name)
+    assert store.index("set type field to 2(image)") < store.index("// stage D element"), (config, index, name)
+
+
+@pytest.mark.parametrize("config, index", [("plsin_gfx1250.yaml", 0)], ids=["nll"])
+def test_plsin_gfx1250_long_branches(monkeypatch, config, index):
+  """A PLSIN path past the reach of s_cbranch: every plsin_ok branch to the ordinary path is a long branch."""
+  from tensilelite.Components import PostLoopStoreInNll
+  monkeypatch.setattr(PostLoopStoreInNll, "_SHORT_BRANCH_MAX_INSTS", 0)
+  kernels, results = _emit(config, index)
+  for (name, source, error), kernel in zip(results, kernels):
+    assert error == 0 and "label_Summation_End_PostLoopStore" in source, (name, error)
+    assert not re.search(r"s_cbranch_scc[01] label_PostLoopStore_End(_Opt)?\s", source), name
+    lines = source.split("\n")
+    after = [lines[i + 1] for i, line in enumerate(lines[:-1]) if line.startswith("s_cmp_eq_u32 s[sgprAlpha]")]
+    # plsin_ok's alpha term: skip the s_setpc_b64 to the ordinary path when alpha == 1
+    assert any(line.startswith("s_cbranch_scc1 label_NoBranch") for line in after), name
+    assert "alpha != 1: the PLSIN store" not in source, name
+
+
+def test_plsin_gfx1250_unknown_buffer_layout(monkeypatch):
+  """Without the layout of the A / B buffers the last sub-iteration copy goes in front of the store prep, and the
+  store follows it."""
+  from tensilelite.Components import PostLoopStoreInNll
+  monkeypatch.setattr(PostLoopStoreInNll, "_deadVgprRanges", lambda writer, kernel, lastSubIter: None)
+  kernels, results = _emit("plsin_gfx1250.yaml", 0)
+  for (name, source, error), kernel in zip(results, kernels):
+    assert error == 0 and "label_Summation_End_PostLoopStore" in source, (name, error)
+    _checkPlsinStores(kernel, name, source)

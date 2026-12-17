@@ -26,7 +26,7 @@ from functools import lru_cache
 
 from ..Common.Constants import MAX_FILENAME_LENGTH
 from ..Common.RequiredParameters import getRequiredParametersMin, getRequiredParametersFull
-from ..Common.Utilities import isMxf4SubtilePath, printWarning, storeCachelineAlignEnabled
+from ..Common.Utilities import isMxf4SubtilePath, isPlsinGfx1250Path, printWarning, storeCachelineAlignEnabled
 from ..Common.ValidParameters import parseStinkyTofuRegisterAllocation
 from ..Components.LoopModel.Order import FACTOR_PARAM
 
@@ -268,9 +268,10 @@ def _getName(state, requiredParameters: frozenset, splitGSU: bool, ignoreInterna
     # answer for a scope gate and the wrong one for a name. It gave one MXFP8
     # solution a kernel named PLSIN1 and a benchmark column without it, because
     # the two names were taken either side of that representation change.
+    # gfx1250's PLSIN store needs no subtile kernel: the derived flag alone says it is on.
     plsinReachable = (bool(state.get("AssignedDerivedParameters", False))
                       and bool(state.get("PostLoopStoreInNll", False))
-                      and bool(state.get("UseSubtileImpl", False)))
+                      and (bool(state.get("UseSubtileImpl", False)) or isPlsinGfx1250Path(state)))
     if not isMxf4SubtilePath(state) and not plsinReachable:
       requiredParametersTemp.discard("PostLoopStoreInNll")
 

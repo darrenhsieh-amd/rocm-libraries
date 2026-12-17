@@ -427,7 +427,7 @@ Solutions:
   PackedC1IdxChars: [J]
   PackedC1IndicesX: [1]
   PersistentXCCMapping: 0
-  PostLoopStoreInNll: true
+  PostLoopStoreInNll: false
   PrefetchGL2: 2
   PrefetchGL2Inc64Bit: false
   PrefetchGL2SAddr: false
@@ -664,7 +664,7 @@ Solutions:
   PackedC1IdxChars: [J]
   PackedC1IndicesX: [1]
   PersistentXCCMapping: 0
-  PostLoopStoreInNll: true
+  PostLoopStoreInNll: false
   PrefetchGL2: 1
   PrefetchGL2Inc64Bit: false
   PrefetchGL2SAddr: false
@@ -927,7 +927,7 @@ Solutions:
   PackedC1IdxChars: [J]
   PackedC1IndicesX: [1]
   PersistentXCCMapping: 0
-  PostLoopStoreInNll: true
+  PostLoopStoreInNll: false
   PrefetchGL2Inc64Bit: false
   PrefetchGL2SAddr: false
   PrefetchGlobalRead: 2
@@ -1196,7 +1196,7 @@ Solutions:
   PackedC1IdxChars: [J]
   PackedC1IndicesX: [1]
   PersistentXCCMapping: 0
-  PostLoopStoreInNll: true
+  PostLoopStoreInNll: false
   PrefetchGL2: 2
   PrefetchGL2Inc64Bit: false
   PrefetchGL2SAddr: false
@@ -1468,7 +1468,7 @@ Solutions:
   PackedC1IdxChars: [J]
   PackedC1IndicesX: [1]
   PersistentXCCMapping: 0
-  PostLoopStoreInNll: true
+  PostLoopStoreInNll: false
   PrefetchGL2Inc64Bit: false
   PrefetchGL2SAddr: false
   PrefetchGlobalRead: 2
@@ -1740,7 +1740,7 @@ Solutions:
   PackedC1IdxChars: [J]
   PackedC1IndicesX: [1]
   PersistentXCCMapping: 0
-  PostLoopStoreInNll: true
+  PostLoopStoreInNll: false
   PrefetchGL2: 2
   PrefetchGL2Inc64Bit: false
   PrefetchGL2SAddr: false
@@ -2012,7 +2012,7 @@ Solutions:
   PackedC1IdxChars: [J]
   PackedC1IndicesX: [1]
   PersistentXCCMapping: 0
-  PostLoopStoreInNll: true
+  PostLoopStoreInNll: false
   PrefetchGL2Inc64Bit: false
   PrefetchGL2SAddr: false
   PrefetchGlobalRead: 2
@@ -2284,7 +2284,7 @@ Solutions:
   PackedC1IdxChars: [J]
   PackedC1IndicesX: [1]
   PersistentXCCMapping: 0
-  PostLoopStoreInNll: true
+  PostLoopStoreInNll: false
   PrefetchGL2: 2
   PrefetchGL2Inc64Bit: false
   PrefetchGL2SAddr: false
@@ -2558,7 +2558,7 @@ Solutions:
   PackedC1IdxChars: [J]
   PackedC1IndicesX: [1]
   PersistentXCCMapping: 0
-  PostLoopStoreInNll: true
+  PostLoopStoreInNll: false
   PrefetchGL2Inc64Bit: false
   PrefetchGL2SAddr: false
   PrefetchGlobalRead: 2

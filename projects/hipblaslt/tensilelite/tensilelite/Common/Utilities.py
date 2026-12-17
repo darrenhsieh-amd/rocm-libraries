@@ -284,6 +284,17 @@ def isPlsinSubtilePath(kernel) -> bool:
         return False
 
 
+def isPlsinGfx1250Path(kernel) -> bool:
+    """The gfx1250 PostLoopStoreInNll store (Components/PostLoopStoreInNll.py) is on: gfx1250, not a subtile kernel,
+    and the key resolved True (-1, the default, resolves False there). Read during derivation too, so it tolerates
+    a partial state like isPlsinSubtilePath."""
+    try:
+        return tuple(kernel["ISA"]) == (12, 5, 0) and not kernel.get("UseSubtileImpl") \
+            and kernel.get("PostLoopStoreInNll", -1) == 1
+    except (KeyError, TypeError, AttributeError):
+        return False
+
+
 def isSubtileSwizzledTensor(kernel) -> bool:
     """Scope gate for the subtile global read of a host-swizzled A or B.
 

@@ -159,6 +159,7 @@ class StoreState:
     def __init__(self, kernelWriter, kernel, gwvw, edge, beta, atomic, elements, vectorDataTypes, dim, isWorkspace=False,
                  emitGateResidual=False):
         self.kernelWriter = kernelWriter
+        self.heldDataVgprs = []
         self.kernel = kernel
         self.lsu = _storeLsu(kernel, kernelWriter)
         self.lsuStartVgprOffset = 0
@@ -1158,10 +1159,22 @@ class StoreState:
             return # early exit; currently only serializedStore==True checks out C-tile from register pool
 
         if len(self.elementSumIdx) > 0 and self.lsu == 1:
-            for i in self.elementSumIdx:
-                self.kernelWriter.vgprPool.checkIn(i * self.cfg.numVgprPerValuC)
-                # print("checked in vgpr %u"%i)
+            blocks = [i * self.cfg.numVgprPerValuC for i in self.elementSumIdx]
             self.elementSumIdx = []
+            # storeDataVgprRing N: hold the data VGPRs of the last N batches, so a batch does not
+            # overwrite the data of a store still in flight (PostLoopStoreInNll's one-element batches).
+            ring = getattr(self.kernelWriter.states, "storeDataVgprRing", 0)
+            if ring:
+                self.heldDataVgprs.append(blocks)
+                blocks = self.heldDataVgprs.pop(0) if len(self.heldDataVgprs) > ring else []
+            for v in blocks:
+                self.kernelWriter.vgprPool.checkIn(v)
+
+    def checkInHeldDataVgprs(self):
+        for blocks in getattr(self, "heldDataVgprs", []):
+            for v in blocks:
+                self.kernelWriter.vgprPool.checkIn(v)
+        self.heldDataVgprs = []
 
     def resetState(self):
         if not self.isReset:
@@ -1210,4 +1223,5 @@ class StoreState:
             self.kernelWriter.vgprPool.checkIn(self.sharedColScaleAlphaVecVgprs)
             self.sharedColScaleAlphaVecVgprs = None
         self.checkInTempVgprC()
+        self.checkInHeldDataVgprs()
         self.resetState()

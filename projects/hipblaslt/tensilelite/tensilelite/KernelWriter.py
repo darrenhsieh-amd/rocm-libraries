@@ -64,6 +64,7 @@ from .Components.CustomSchedule import customMainLoopSchedule
 from .Components.ClusterLoad import ClusterLoadTDM
 from .Components.TDMFuse import (tdmFusedGroups, tdmGroupWaveRanges, tdmGrouping,
                                  tdmLiveScales, tdmStashedMembers, TDM_GROUPING_DEFAULT)
+from .Components.PostLoopStoreInNll import plsinInThisNll, plsinSplit, plsinEpilogueLoad
 from .Components.Subtile.Kernel import *
 from .Components.Subtile.SubtileLdsLayout import applyLdsLayout
 from .Components.Subtile.SubtileLsu import emitLsuTileReduction, releaseLsuTileReduction
@@ -651,6 +652,13 @@ class StateValues:
   # it with the reason each was passed over (Subtile/Kernel.py, mainLoop).
   subtilePartition: Optional[tuple]      = None
   subtilePartitionsPassedOver: tuple     = ()
+  storeDataVgprRing: int                = 0       # batches whose store data VGPRs StoreState holds (0: none)
+  plsinFullTileStore: bool               = False   # PostLoopStoreInNll store: full tile, beta 0
+  plsinEpilogueRegs: object              = None    # PostLoopStoreInNll: (base, [(name, sgpr, dwords)]) loaded at the NLL start
+  plsinStoreSgprsLoaded: bool            = False   # PostLoopStoreInNll: store kernargs loaded at the NLL start
+  plsinTdmSetup: object                  = None    # PostLoopStoreInNll + TDMStoreInst: Module that takes the store setup
+  plsinTdmFolds: object                  = None    # PostLoopStoreInNll + TDMStoreInst: {64 KiB step: VGPR = staged base + step}
+  plsinTdmPrep: Optional[dict]           = None    # PostLoopStoreInNll + TDMStoreInst: staged-tile base / descriptor registers the store prep set
   subtileFusedStoreNoActivation: bool    = False   # fused arm emits only the no-activation store body
   subtileM32ValidBlocksSgpr: Optional[int] = None  # SubtileMGuard SGPR
   subtileN16ValidBlocksSgpr: Optional[int] = None  # SubtileNGuard SGPR
@@ -4176,7 +4184,7 @@ class KernelWriter(PersistentKernelState, StreamKKernelState, metaclass=abc.ABCM
   # No Load Loop Body
   ##############################################################################
   def noLoadLoopBody( self, kernel, tensorParametersA, tensorParametersB, pack, packPre, isOptNLL, isNGLL, NLLfirst, NLLlast, NLLindex=0, NLLnum=1, \
-                      useTailloopInNll=False, remainPgr=0):
+                      useTailloopInNll=False, remainPgr=0, plsin=False):
     UnrollLoopSwapGlobalReadOrder = kernel["UnrollLoopSwapGlobalReadOrder"]
     if kernel["DirectToLdsA"] and kernel["DirectToLdsB"] and kernel["PrefetchGlobalRead"] >= 2:
       # DTLA+DTLB code case, NGLL code is exactly same and no need to consider UnrollLoopSwapGlobalReadOrder
@@ -4755,6 +4763,9 @@ class KernelWriter(PersistentKernelState, StreamKKernelState, metaclass=abc.ABCM
         subIterCode = self._makeSubIterSchedule(kernel, tensorParametersA, tensorParametersB, localReads, \
                         u, pointerLWCode, pointerLRCode, waitCode, macIterCode, waitLWCode, syncCode, pack[packIdx], packPre[packPreIdx], \
                         module, NLLlast=NLLlast, tailloopInNll=useTailloopInNll, isNLLorNGLL=True)
+        if plsin and u == kernel["LoopIters"] - 1:
+          # Full tiles with beta 0 branch off here into their own copy of this sub-iteration.
+          module.add(plsinSplit(self, kernel, tensorParametersA, tensorParametersB, subIterCode))
         module.add(subIterCode)
       self.states.SubTileIdx = (self.states.SubTileIdx + 1) % kernel["numSubTiles"]
       pack[packIdx] = Module()
@@ -4889,8 +4900,11 @@ class KernelWriter(PersistentKernelState, StreamKKernelState, metaclass=abc.ABCM
                                                skipBarrier=papPriorSync))
 
     # generate no Load Loop Body code
+    plsin = plsinInThisNll(kernel, isOptNLL, isNGLL, NLLindex, NLLnum, useTailloopInNll)
+    if plsin:
+      module.add(plsinEpilogueLoad(self, kernel))
     body = self.noLoadLoopBody(kernel, tensorParametersA, tensorParametersB, pack, packPre, isOptNLL, isNGLL, NLLfirst, NLLlast, NLLindex=NLLindex, \
-                               NLLnum=NLLnum, useTailloopInNll=useTailloopInNll, remainPgr=remainPgr)
+                               NLLnum=NLLnum, useTailloopInNll=useTailloopInNll, remainPgr=remainPgr, plsin=plsin)
     if _loopReadsFeedOwnTrip(kernel, self.states.numItersPLR):
       # Without local-read prefetch the NGLL and NLL ds_loads feed their own WMMAs, as in the
       # unroll loop: there is no next trip to hide a held-back load, so StinkyTofu's DsSpread
@@ -9150,7 +9164,7 @@ class KernelWriter(PersistentKernelState, StreamKKernelState, metaclass=abc.ABCM
     # PostLoopStoreInNll: fuse the fp4+UseSubtileImpl paired dwordx4 store into the
     # NLL. Solution-level gating already narrowed this to eligible configs; here we
     # just snapshot it and reset the per-kernel "already injected" flag.
-    self.states.postLoopStoreInNll = kernel["PostLoopStoreInNll"]
+    self.states.postLoopStoreInNll = kernel["PostLoopStoreInNll"] and kernel["UseSubtileImpl"]  # gfx950 subtile store
     self.states.postLoopStoreInjected = False
     # Step 4b-2: set True once SrdD's value is computed before the main loop, so
     # the post-loop store-init emits only the C channel (D already done) instead
@@ -11817,7 +11831,7 @@ class KernelWriter(PersistentKernelState, StreamKKernelState, metaclass=abc.ABCM
     # Defined here (before the nonPostLoopSgpr snapshot below) so it survives
     # endSummation and is live at all guard sites. Only defined when the optimization is
     # eligible so non-PLSIN / non-fp32-compute kernels are unaffected.
-    if kernel["PostLoopStoreInNll"] and kernel["ProblemType"]["ComputeDataType"].isSingle():
+    if kernel["PostLoopStoreInNll"] and kernel["UseSubtileImpl"] and kernel["ProblemType"]["ComputeDataType"].isSingle():
       self.defineSgpr("PostLoopFusedStore", 1)
 
 

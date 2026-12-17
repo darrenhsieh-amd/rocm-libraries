@@ -214,7 +214,7 @@ DefaultSolution:
   NumLoadsCoalescedB: 1
   OptNoLoadLoop: 1
   PersistentXCCMapping: 0
-  PostLoopStoreInNll: true
+  PostLoopStoreInNll: false
   PrefetchAcrossPersistent: 0
   PrefetchGL2: 0
   PrefetchGL2Inc64Bit: false
