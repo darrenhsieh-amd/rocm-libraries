@@ -50,13 +50,13 @@ from rocisa.container import ContinuousRegister, sgpr, vgpr
 from rocisa.functions import scalarStaticDivideAndRemainder
 from rocisa.instruction import DSLoadInstruction, DSOrB32, DSStoreInstruction, Instruction, MFMAInstruction, \
   MXMFMAInstruction, SAndB32, SBranch, SCBranchSCC0, SCBranchSCC1, SCmpEQU32, SCmpEQU64, SCSelectB32, SSubU32, \
-  SMovB32, SOrB32, SWaitCnt
+  SMovB32, SOrB32, SWaitCnt, SLongBranchPositive, VReadfirstlaneB32
 
 from ..Activation import ActivationType
-from ..Common import DataDirection
+from ..Common import DataDirection, persistentSpatialCluster
 from ..Common.Utilities import isPlsinGfx1250Path
 from ..Common.ScaleAlphaVec import scaleAlphaSupportsDeviceScalar
-from ..ExecutionPolicy import isPersistent
+from ..ExecutionPolicy import hasStaticAssignment, isPersistent, isStreamK
 from ..SolutionStructs.segment_interleave import b_rotate_tile as bRotateTile
 from ..KernelWriterModules import accToArchMapper, mapAcctoArchRegs
 
@@ -116,11 +116,6 @@ class _TdmStoreBackend(_StoreBackend):
   def applies(state) -> bool:
     return bool(state["TDMStoreInst"])
 
-  @staticmethod
-  def rejectReason(state):
-    if isPersistent(state):
-      return "TDMStoreInst with a persistent kernel is not implemented yet"
-    return None
 
   @staticmethod
   def prep(writer, kernel) -> Module:
@@ -252,8 +247,27 @@ def plsinRejectReason(state):
     return "UseLoopModel (its own NLL) is not implemented yet"
   if pt.get("FusedA2A", "Disabled") != "Disabled":
     return "FusedA2A is not supported"
-  if isPersistent(state):
-    return "persistent kernels (StreamK) are not implemented yet"
+  return _persistentRejectReason(state)
+
+
+def _persistentRejectReason(state):
+  """The persistent kernels the PLSIN store implements: StreamK with the StaticGrid assignment, workspace fix-up
+  (StreamKAtomic 0) and the linear fix-up, no XCC remap or debug mode. A tile takes the PLSIN path only when one
+  workgroup runs it whole (_persistentPlsinOk)."""
+  if not isPersistent(state):
+    return None
+  if not isStreamK(state):
+    return "persistent kernels other than StreamK (DataParallel) are not implemented yet"
+  if not hasStaticAssignment(state):
+    return "StreamK with a DynamicWorkQueue / Hybrid assignment is not implemented yet"
+  if state.get("StreamKAtomic", 0):
+    return "StreamKAtomic is not implemented yet"
+  if state.get("StreamKFixupTreeReduction", 0):
+    return "StreamKFixupTreeReduction is not implemented yet"
+  if state.get("PersistentXCCMapping", 0) or state.get("StreamKXCCMapping", 0):
+    return "PersistentXCCMapping / StreamKXCCMapping is not implemented yet"
+  if state.get("DebugStreamK", 0) or state.get("DebugPersistentKernelLoopForever", False):
+    return "DebugStreamK / DebugPersistentKernelLoopForever are not supported"
   return None
 
 
@@ -333,9 +347,9 @@ def _storeArgOffsets(writer, kernel, name):
 def plsinSharedStoreSgprs(writer, kernel) -> bool:
   """Whether the store kernargs can be loaded once, at the NLL start, into the SGPRs endSummation would give
   them, and be shared by plsin_ok and both paths. Needs every main-loop SGPR dead from the NLL start on: no
-  tail loop or other summation loop after this NLL."""
+  tail loop, other summation loop or next persistent tile after this NLL."""
   return bool(writer.states.numStoreSgprToLoad) and kernel["NoTailLoop"] and not writer.states.tailloopInNll \
-    and not kernel["HalfPLR"] and writer.states.otherSummationLoops == 0 \
+    and not kernel["HalfPLR"] and not isPersistent(kernel) and writer.states.otherSummationLoops == 0 \
     and writer.states.actualSummationLoops == 1 and not writer.states.rapDeferSgprUndef \
     and not writer._plsinFusedFlagEligible(kernel)
 
@@ -483,42 +497,88 @@ def _withoutRuntimeEpilogue(writer, kernel):
 
 def _plsinOkCheck(writer, kernel, skipLabel, isLongBranch, epilogueOnly=False):
   """plsin_ok: fall through when this workgroup takes the PLSIN path, else branch to skipLabel. epilogueOnly (OptNLL):
-  its guard holds the other terms."""
+  its guard holds the other terms. A persistent kernel also needs the tile to be this workgroup's whole tile."""
   module = Module("plsin_ok")
+  persistent = isPersistent(kernel)
   if epilogueOnly:
-    module.addComment1("%s: plsin_ok in OptNLL = no run-time epilogue (the OptNLL guard holds the rest)" % PLSIN_KEY)
+    module.addComment1("%s: plsin_ok in OptNLL = no run-time epilogue%s (the OptNLL guard holds the rest)"
+                       % (PLSIN_KEY, ", a whole StreamK tile" if persistent else ""))
     module.add(_plsinEpilogueOk(writer, kernel, skipLabel, isLongBranch))
     _releaseEpilogueRegs(writer, checkIn=False)
+    if persistent:
+      with writer.allocTmpSgpr(4, tag="plsinOkCheck") as tmpSgprInfo:
+        module.add(_persistentPlsinOk(writer, kernel, _branchOut(writer, skipLabel, isLongBranch, tmpSgprInfo)))
     return module
-  module.addComment1("%s: plsin_ok = no run-time epilogue, GSU == 1, beta == 0, alpha == 1, no K tail (the store bounds edge tiles)" % PLSIN_KEY)
+  module.addComment1("%s: plsin_ok = no run-time epilogue, GSU == 1, beta == 0, alpha == 1, no K tail%s (the store bounds "
+                     "edge tiles)" % (PLSIN_KEY, ", a whole StreamK tile" if persistent else ""))
   # First, on the registers loaded at the NLL start, which go back to the pool before the other terms take theirs.
   module.add(_plsinEpilogueOk(writer, kernel, skipLabel, isLongBranch))
   _releaseEpilogueRegs(writer, checkIn=False)  # plsinSplit returned them to the pool before the body
   with writer.allocTmpSgpr(4, tag="plsinOkCheck") as tmpSgprInfo:
     tmpSgpr = tmpSgprInfo.idx
+    branchOut = _branchOut(writer, skipLabel, isLongBranch, tmpSgprInfo)
     if kernel["GlobalSplitU"] != 0:
       module.add(SAndB32(dst=sgpr(tmpSgpr), src0=sgpr("GSU"), src1=writer.gsuMaskHex(kernel), comment="Restore GSU"))
       module.add(SCmpEQU32(src0=sgpr(tmpSgpr), src1=1, comment="GSU == 1 ?"))
-      if isLongBranch:
-        module.add(writer.longBranchScc0(skipLabel, posNeg=1, tmpSgprInfo=tmpSgprInfo, comment="branch if GSU != 1"))
-      else:
-        module.add(SCBranchSCC0(labelName=skipLabel.getLabelName(), comment="branch if GSU != 1"))
+      module.add(branchOut("branch if GSU != 1"))
     module.add(writer.checkIsBetaZero(kernel, tmpSgprInfo, skipLabel, isLongBranch=isLongBranch, posNeg=1))
     module.add(_alphaIsOne(kernel, tmpSgpr))
-    if isLongBranch:
-      module.add(writer.longBranchScc0(skipLabel, posNeg=1, tmpSgprInfo=tmpSgprInfo, comment="alpha != 1: the PLSIN store has no alpha multiply"))
-    else:
-      module.add(SCBranchSCC0(labelName=skipLabel.getLabelName(), comment="alpha != 1: the PLSIN store has no alpha multiply"))
+    module.add(branchOut("alpha != 1: the PLSIN store has no alpha multiply"))
     if not kernel["NoTailLoop"]:
       # Same test as the OptNLL guard: K % DepthU == 0.
       loopChar = writer.states.indexChars[kernel["ProblemType"]["IndicesSummation"][writer.states.unrollIdx]]
       module.add(scalarStaticDivideAndRemainder(tmpSgpr, tmpSgpr+1, "SizesSum+%u" % writer.states.unrollIdx,
                                                 kernel["DepthU"], ContinuousRegister(tmpSgpr+2, 2), 2))
       module.add(SCmpEQU32(src0=sgpr(tmpSgpr+1), src1=0, comment="numIter%s == 0" % loopChar))
-      if isLongBranch:
-        module.add(writer.longBranchScc0(skipLabel, posNeg=1, tmpSgprInfo=tmpSgprInfo, comment="skip if tail loop required"))
-      else:
-        module.add(SCBranchSCC0(labelName=skipLabel.getLabelName(), comment="skip if tail loop required"))
+      module.add(branchOut("skip if tail loop required"))
+    if persistent:
+      module.add(_persistentPlsinOk(writer, kernel, branchOut))
+  return module
+
+
+def _branchOut(writer, skipLabel, isLongBranch, tmpSgprInfo):
+  """A branch to skipLabel when SCC is 0: long past s_cbranch reach."""
+  def branch(comment):
+    if isLongBranch:
+      return writer.longBranchScc0(skipLabel, posNeg=1, tmpSgprInfo=tmpSgprInfo, comment=comment)
+    return SCBranchSCC0(labelName=skipLabel.getLabelName(), comment=comment)
+  return branch
+
+
+def _persistentConstCmp(writer, kernel, name, compare):
+  """compare(sgpr index) on the persistent constant name, read back from its VGPR when the kernel keeps them there."""
+  module = Module("persistent constant %s" % name)
+  s = writer.acquirePersistentConstSgpr(kernel, name)
+  if writer.isPersistentConstantsToVgprEnabled(kernel):
+    module.add(VReadfirstlaneB32(dst=sgpr(s), src=vgpr(writer.states.persistentConstVgprs[name])))
+  module.add(compare(s))
+  writer.releasePersistentConstSgpr(s)
+  return module
+
+
+def _persistentPlsinOk(writer, kernel, branchOut):
+  """The StreamK part of plsin_ok: the tile the ordinary store sends to SK_Store (one workgroup ran it from its first
+  k step to its last, no parallel reduction) and a real one (a phantom cluster peer skips the store). Partials,
+  fix-ups and parallel reductions keep their path. The phantom test has to be here: the PLSIN split comes before the
+  one after Summation_End."""
+  module = Module("plsin_ok StreamK tile")
+  if persistentSpatialCluster(kernel):
+    module.add(SCmpEQU32(src0=sgpr("PersistentPhantomTile"), src1=0, comment="phantom tile?"))
+    module.add(branchOut("phantom tiles skip the store"))
+  # Parallel reduction (the GSU0 store) = AddressFlags == 0 and skTiles != 1.
+  notParallel = Label(writer.labels.getNameInc("PostLoopStore_NotParallelReduction"), "")
+  module.add(SCmpEQU64(src0=sgpr("AddressFlags", 2), src1=hex(0), comment="synchronizer?"))
+  module.add(SCBranchSCC0(labelName=notParallel.getLabelName(), comment="AddressFlags != 0: not a parallel reduction"))
+  module.add(_persistentConstCmp(writer, kernel, "skTiles",
+                                 lambda s: SCmpEQU32(src0=sgpr(s), src1=1, comment="skTiles == 1 ?")))
+  module.add(branchOut("parallel reduction: keep its store"))
+  module.add(notParallel)
+  module.add(SCmpEQU32(src0=sgpr("StreamKLocalStart"), src1=0, comment="does wg start tile?"))
+  module.add(branchOut("not the first part of the tile"))
+  module.add(_persistentConstCmp(writer, kernel, "ItersPerTile",
+                                 lambda s: SCmpEQU32(src0=sgpr("StreamKLocalEnd"), src1=sgpr(s),
+                                                     comment="does wg finish tile?")))
+  module.add(branchOut("not the last part of the tile"))
   return module
 
 
@@ -849,7 +909,14 @@ def _plsinStore(writer, kernel, tPA, tPB, lastSubIter, copy, oddWave):
   units, tail = _storeUnits(storeModule, len(ready), backend)
   module.add(_interleaveStores(kernel, copy, units, ready, tail, window))
   writer.cleanupGlobalWrite(kernel)
-  module.add(writer.functionEnd(kernel, addLabel=False))
+  if isPersistent(kernel):
+    # Next tile: the loop close the ordinary store reaches too (tile handoff barrier, cluster signal), not a second
+    # copy of it (functionEnd).
+    with writer.allocTmpSgpr(3, tag="plsinLoopClose") as tmpSgprInfo:
+      module.add(SLongBranchPositive(Label("PersistentLoopClose", ""), tmpSgprInfo,
+                                     comment="%s: next persistent tile" % PLSIN_KEY))
+  else:
+    module.add(writer.functionEnd(kernel, addLabel=False))
   return module
 
 
