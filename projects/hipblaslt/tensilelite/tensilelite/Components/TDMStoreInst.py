@@ -63,6 +63,7 @@ from rocisa.instruction import DSLoadD16HIU16, DSLoadU8, SAddCU32, SAddU32, SCBr
 from ..AsmMemoryHelpers import DS_STORE_WIDTHS, dsLoad, dsStore, isLdsNoopAtomicIsa, ldsNoopAtomic, stinkyTofuSchedules
 from ..Common.Constants import WEAVE_KEPT_BARRIER
 from ..Common import persistentSpatialCluster
+from ..Common.Utilities import isPow2
 from ..ExecutionPolicy import isPersistent
 from ..SolutionStructs.Problem import isFusedA2A
 from .NonTemporal import tdmCacheModifiers
@@ -426,7 +427,11 @@ def _tdmStoreLdsBaseAddress(kw, kernel, base, tmpSgpr) -> Module:
   pitch = tdmStorePitch(kernel)
   module.add(SMulI32(dst=sgpr(tmpSgpr), src0=sgpr("WorkGroup1"), src1=kernel["MacroTile1"], comment="wg1*MT1"))
   module.add(VSubU32(dst=vgpr(base), src0=vgpr(kw.vgprs.coord1), src1=sgpr(tmpSgpr), comment="tile column = coord1 - wg1*MT1"))
-  module.add(VMulLOU32(dst=vgpr(base), src0=vgpr(base), src1=pitch, comment="* MT0" if pitch == mt0 else "* MT0 + pad"))
+  comment = "* MT0" if pitch == mt0 else "* MT0 + pad"
+  if kw.states.weaveStorePrep and isPow2(pitch):
+    module.add(VLShiftLeftB32(dst=vgpr(base), shiftHex=int(log2(pitch)), src=vgpr(base), comment=comment))
+  else:
+    module.add(VMulLOU32(dst=vgpr(base), src0=vgpr(base), src1=pitch, comment=comment))
   module.add(VAddU32(dst=vgpr(base), src0=vgpr(base), src1=vgpr(kw.vgprs.coord0), comment="+ coord0"))
   module.add(SMulI32(dst=sgpr(tmpSgpr), src0=sgpr("WorkGroup0"), src1=mt0, comment="wg0*MT0"))
   module.add(VSubU32(dst=vgpr(base), src0=vgpr(base), src1=sgpr(tmpSgpr), comment="- wg0*MT0"))

@@ -988,18 +988,22 @@ def _weavePaths(writer, kernel, tPA, tPB, lastSubIter, tag=""):
       prep.add(writer.globalWriteWorkGroupInit(kernel, skipUndefine=True, channels=["D"],
                                                labelSuffix="_WeaveNLL" + tag, noMultipleBuffer=True))
     with _withoutRuntimeEpilogue(writer, kernel):
-      prep.add(writer.notLocalSplitUGlobalWriteIndices(kernel))
-      # OptNLL takes no edge tile; TDMStoreInst bounds the store by tensor_dim.
-      edge = not _edgeByTdm(kernel) and tag != "_Opt"
-      sOff = None
-      if edge:
-        edgePrep, sOff = _weaveEdgePrep(writer, kernel)
-        prep.add(edgePrep)
-      if kernel["TDMStoreInst"]:
-        from .TDMStoreInst import emitTDMStoreWeavePrep  # TDMStoreInst imports through Components
-        # The staged-tile address and the TDM descriptor read no accumulator: here, not after the last WMMA.
-        tdmPrep, writer.states.weaveTdmPrep = emitTDMStoreWeavePrep(writer, kernel)
-        prep.add(tdmPrep)
+      writer.states.weaveStorePrep = True
+      try:
+        prep.add(writer.notLocalSplitUGlobalWriteIndices(kernel))
+        # OptNLL takes no edge tile; TDMStoreInst bounds the store by tensor_dim.
+        edge = not _edgeByTdm(kernel) and tag != "_Opt"
+        sOff = None
+        if edge:
+          edgePrep, sOff = _weaveEdgePrep(writer, kernel)
+          prep.add(edgePrep)
+        if kernel["TDMStoreInst"]:
+          from .TDMStoreInst import emitTDMStoreWeavePrep  # TDMStoreInst imports through Components
+          # The staged-tile address and the TDM descriptor read no accumulator: here, not after the last WMMA.
+          tdmPrep, writer.states.weaveTdmPrep = emitTDMStoreWeavePrep(writer, kernel)
+          prep.add(tdmPrep)
+      finally:
+        writer.states.weaveStorePrep = False
       module.add(prep)
 
       def store(oddWave):
