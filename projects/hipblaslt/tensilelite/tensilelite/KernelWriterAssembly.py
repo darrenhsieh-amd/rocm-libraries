@@ -100,7 +100,7 @@ from .Components.TDMFuse import TDM_SCALE_TENSORS, tdmFusePaired, tdmGroupPartne
                                 tdmMemberIsLive, tdmPairOnEveryWave, tdmRidesEveryWave, \
                                 tdmStashedMembers, tdmWaveComponents, tdmWaveGuard, \
                                 tdmWavePartition, tdmWaveRangeText, tdmWaveResident
-from .Components.WeaveStoreInNll import WEAVE_SUMMATION_END_LABEL, weaveHplrEpilogueLoad
+from .Components.WeaveStoreInNll import WEAVE_SUMMATION_END_LABEL, weaveHplrEpilogueLoad, weaveOptNllEnd
 from .Components.TDMStoreInst import storeRemapVectorWidth, tdmStoreBlocks, tdmStoreSinglePath
 from .SolutionStructs import isPackedIndex
 from .AsmStoreState import StoreState, VectorDataTypes
@@ -14160,7 +14160,10 @@ class KernelWriterAssembly(KernelWriter):
           if not tailloopInNll:
             # generate toPGR1end label except for tailloopInNll case
             module.add(toPGR1end)
-          if isOptNLL:
+          if isOptNLL and self.states.weaveOptNllOnly:
+              module.addComment0("WeaveStoreInNll: every OptNLL tile took its weave path (no OptNLL store)")
+              module.add(Label("OptNLL_End", ""))
+          elif isOptNLL:
               endSumLabel = "Summation_End_OptNLL"
 
               module.addComment0("Stores for OptNLL")
@@ -14203,6 +14206,8 @@ class KernelWriterAssembly(KernelWriter):
 
     self.vgprPool, self.savedVgprPool = swapBackGprPool(self.vgprPool, self.savedVgprPool, isNotLast)
     self.sgprPool, self.savedSgprPool = swapBackGprPool(self.sgprPool, self.savedSgprPool, isNotLast)
+    if not prefetch and isOptNLL and not isNGLL and not isNotLast:
+      weaveOptNllEnd(self)
     return module
 
   ##############################################################################
@@ -20072,7 +20077,9 @@ class KernelWriterAssembly(KernelWriter):
                 edgeModule.add(SLongBranch(endLabel, tmpPair, tmpOff, posLabel, comment="jump to end"))
           else:
             tdmStoreBlock = vectorWidth in tdmVectorWidths
-            tdmStoreLdsBase = self.vgprPool.checkOut(1, "tdmStoreLdsBase") if tdmStoreBlock else None
+            weaveTdmPrep = self.states.weaveTdmPrep if tdmStoreBlock else None
+            tdmStoreLdsBase = weaveTdmPrep["base"] if weaveTdmPrep else \
+              (self.vgprPool.checkOut(1, "tdmStoreLdsBase") if tdmStoreBlock else None)
             currentInstLength, activationTypeStr = \
             self.globalWriteElementBatch(kernel, tPA, tPB, activation,
                                           applyAlpha, beta, edge, atomic,
@@ -20084,7 +20091,7 @@ class KernelWriterAssembly(KernelWriter):
                                           emitGateResidual=emitGateResidual,
                                           hasMultipleGlobalWriteModes=hasMultipleGlobalWriteModes,
                                           tdmStoreLdsBase=tdmStoreLdsBase)
-            if tdmStoreBlock:
+            if tdmStoreBlock and not weaveTdmPrep:
               self.vgprPool.checkIn(tdmStoreLdsBase)
           # Edge conditions and branches
           if edge == True:
@@ -23279,6 +23286,25 @@ class KernelWriterAssembly(KernelWriter):
         if kernel["BufferStore"]:
           addr0 = vgpr(addrCalc.addrDVgpr)
           addr1 = sgpr("SrdPeerD" if peerD else "SrdD", 4)
+          weaveEdge = self.states.weaveEdgeStore
+          if weaveEdge is not None and not peerD:
+            # WeaveStoreInNll edge store: columns past N fall outside num_records (counted with the SGPR offset);
+            # a row past M gets the address BufferOOB, once per row offset.
+            wsOffset = sgpr(weaveEdge["soffset"])
+            key = (addrCalc.addrDVgpr, addrCalc.globalOffset)
+            if key not in weaveEdge["addr"]:
+              bounded = self.vgprPool.checkOut(1, "weaveEdgeAddr")
+              rows = addrCalc.globalOffset // int(self.states.bpeCexternal)
+              sizeM = sgpr("PackedSize0") if len(kernel["PackedC0IndicesX"]) > 1 else self.sizeRef(kernel["ProblemType"]["Index0"])
+              row = vgpr(self.vgprs.coord0)
+              if rows:
+                module.add(VAddU32(dst=vgpr(bounded), src0=rows, src1=row, comment="row of offset +%u" % rows))
+                row = vgpr(bounded)
+              module.add(VCmpLtU32(dst=VCC(), src0=row, src1=sizeM, comment="row < M ?"))
+              module.add(VCndMaskB32(dst=vgpr(bounded), src0="BufferOOB", src1=vgpr(addrCalc.addrDVgpr), src2=VCC(),
+                                     comment="past M: out of range"))
+              weaveEdge["addr"][key] = bounded
+            addr0 = vgpr(weaveEdge["addr"][key])
         else:
           addr0 = vgpr(addrCalc.addrDVgpr,2)
           addr1 = ""
@@ -23423,6 +23449,10 @@ class KernelWriterAssembly(KernelWriter):
 
     isGlc, isSlc, isNT, scope, th, nv = decodeNonTemporal(
         self.states.asmCaps, kernel["NonTemporal%s"%tc], _temporalHint(kernel, tc), _nonVolatile(kernel, tc))
+    # A Gate read narrower than StoreVectorWidth (edge branches) cannot cover a cache line per
+    # request, so `nt` would only evict a line before its next read.
+    if tc == 'Gate' and gwvw < kernel["StoreVectorWidth"]:
+      isNT = False
 
     soffset = 0
     if tc == 'E':

@@ -32,8 +32,12 @@ class Pass;
 /// Fails the compile when the copy would not be equivalent: a copied instruction reads a register
 /// a dropped one wrote, a dropped VALU feeds a WMMA, or a WMMA after the cut reads a register
 /// last written after the cut by something other than a WMMA or a copyable late ds_load.
+/// \p skipExits > 0 copies loop copy \p skipExits instead: it starts after the
+/// \p skipExits-th branch to \p exitLabel (the loop exit at the end of the copy before it).
 STINKYTOFU_EXPORT std::unique_ptr<Pass> createWeavePrefixClonePass(std::string startLabel,
                                                                    std::string insertLabel,
-                                                                   int numWmmas);
+                                                                   int numWmmas,
+                                                                   std::string exitLabel = "",
+                                                                   int skipExits = 0);
 
 }  // namespace stinkytofu

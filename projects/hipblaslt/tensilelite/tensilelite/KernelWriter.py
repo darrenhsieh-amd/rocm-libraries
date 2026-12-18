@@ -24,6 +24,7 @@
 
 from .ExecutionPolicy import isStreamKSpatialCluster, isPersistent, isPersistentDataParallel, isStreamK, hasStaticAssignment, hasDynamicAssignment, hasHybridAssignment
 from .CustomKernels import magicSizeSemantic
+from .AsmMemoryHelpers import isTensorLoadNoopAtomic, tensorLoadNoopAtomic
 from rocisa import rocIsa, countInstruction, countGlobalRead, \
             countLocalRead, countLocalWrite, countWeightedLocalRead, countWeightedLocalWrite, countMFMA, getMFMAs
 from .ir import SBitcmp1B32
@@ -59,7 +60,7 @@ from .Components.StreamK import StreamKKernelState
 from .Components.CustomSchedule import customMainLoopSchedule
 from .Components.ClusterLoad import ClusterLoadTDM
 from .Components.WeaveStoreInNll import weaveInThisNll, weaveSplit, weaveEpilogueLoad, weaveHalfPlr, weaveHplrInit, \
-  weaveHplrCapture, weaveHplrBlock, WEAVE_SHARED_LABEL
+  weaveHplrCapture, weaveHplrBlock, weaveCopyLabel, WEAVE_SKIP_LABEL
 from .Components.Subtile.Kernel import *
 from .Components.Subtile.SubtileLdsLayout import applyLdsLayout
 from .Components.DecouplePGR import decouplePGRBlocks, decoupledSingleBuffered, dcpLdsSide, dcpLateFillIncrements
@@ -562,12 +563,17 @@ class StateValues:
   subtileStoreArmId: int                 = 0       # bumped per StoreState (store arm)
   storeDataVgprRing: int                = 0       # batches whose store data VGPRs StoreState holds (0: none)
   weaveFullTileStore: bool               = False   # WeaveStoreInNll store: StreamK owner tile, no partials / fixup
+  weaveEdgeStore: Optional[dict]         = None    # WeaveStoreInNll store bounding edge tiles: SGPR offset, masked addresses
   weaveEpilogueRegs: object              = None    # WeaveStoreInNll: (base, [(name, sgpr, dwords)]) loaded at the NLL start
   weaveStoreSgprsLoaded: bool            = False   # WeaveStoreInNll: store kernargs loaded at the NLL start
+  weaveOptNll: bool                      = False   # WeaveStoreInNll: OptNLL has its split (the ordinary one stores x alpha)
+  weaveOptNllOnly: bool                  = False   # WeaveStoreInNll: every OptNLL tile weaves (no OptNLL store)
+  weaveOptNllLent: object                = None    # WeaveStoreInNll: lent SGPR variables at the OptNLL start
   weaveTdmSetup: object                  = None    # WeaveStoreInNll + TDMStoreInst: Module that takes the store setup
   weaveTdmFolds: object                  = None    # WeaveStoreInNll + TDMStoreInst: {64 KiB step: VGPR = staged base + step}
+  weaveTdmPrep: Optional[dict]           = None    # WeaveStoreInNll + TDMStoreInst: staged-tile base / descriptor registers the store prep set
   weaveIterSgpr: object                  = None    # WeaveStoreInNll + HalfPLR: SGPR the loop copies compare LoopCounterL with
-  weaveHplrMac: object                   = None    # WeaveStoreInNll + HalfPLR: loop copy 0's last-sub-iteration MAC code
+  weaveHplrMac: object                   = None    # WeaveStoreInNll + HalfPLR: {loop copy: its last-sub-iteration MAC code}
   weaveHplrCopySgpr: object              = None    # WeaveStoreInNll + HalfPLR: SGPR = loop copy of the last k step
   weaveHplrPrefixWmmas: int              = 0       # WeaveStoreInNll + HalfPLR: WMMAs of loop copy 0's sub-iterations 0..L-2
                                                    # (StinkyTofu copies them into the weave block: WeavePrefixWmmas)
@@ -4529,8 +4535,9 @@ class KernelWriter(PersistentKernelState, StreamKKernelState, metaclass=abc.ABCM
                       module, NLLlast=NLLlast, tailloopInNll=useTailloopInNll, isNLLorNGLL=True)
       if weave and u == kernel["LoopIters"] - 1:
         # Full tiles with beta 0 branch off here into their own copy of this sub-iteration.
-        module.add(weaveSplit(self, kernel, tensorParametersA, tensorParametersB, subIterCode))
-      module.add(subIterCode)
+        module.add(weaveSplit(self, kernel, tensorParametersA, tensorParametersB, subIterCode, weave))
+      if not (weave == "opt" and self.states.weaveOptNllOnly and u == kernel["LoopIters"] - 1):
+        module.add(subIterCode)
       self.states.SubTileIdx = (self.states.SubTileIdx + 1) % kernel["numSubTiles"]
       pack[packIdx] = Module()
       packPre[packPreIdx] = Module()
@@ -4663,7 +4670,7 @@ class KernelWriter(PersistentKernelState, StreamKKernelState, metaclass=abc.ABCM
     # generate no Load Loop Body code
     weave = weaveInThisNll(kernel, isOptNLL, isNGLL, NLLindex, NLLnum, useTailloopInNll)
     if weave:
-      module.add(weaveEpilogueLoad(self, kernel))
+      module.add(weaveEpilogueLoad(self, kernel, weave))
     module.add(self.noLoadLoopBody(kernel, tensorParametersA, tensorParametersB, pack, packPre, isOptNLL, isNGLL, NLLfirst, NLLlast, NLLindex=NLLindex, \
                                    NLLnum=NLLnum, useTailloopInNll=useTailloopInNll, remainPgr=remainPgr, weave=weave))
 
@@ -5473,8 +5480,8 @@ class KernelWriter(PersistentKernelState, StreamKKernelState, metaclass=abc.ABCM
       if not kernel["UseCustomMainLoopSchedule"]:
         subIterCode = self._makeSubIterSchedule(kernel, tensorParametersA, tensorParametersB, localReads, \
                       u, pointerLWCode, pointerLRCode, waitCode, macIterCode, waitLWCode, syncCode, pack[packIdx], packPre[packPreIdx], module, localReadsSecondHalf)
-        if self.states.weaveIterSgpr is not None and lc == 0:
-          weaveHplrCapture(self, kernel, u, subIterCode, macIterCode)
+        if self.states.weaveIterSgpr is not None:
+          weaveHplrCapture(self, kernel, lc, u, subIterCode, macIterCode)
         module.add(subIterCode) # add scheduled "other", local reads, local writes
 
       self.states.SubTileIdx = (self.states.SubTileIdx + 1) % kernel["numSubTiles"]
@@ -5681,6 +5688,8 @@ class KernelWriter(PersistentKernelState, StreamKKernelState, metaclass=abc.ABCM
       module.add(SMovB64(dst=sgpr("AddressBBase", 2), src=sgpr("AddressB", 2),
                          comment="snapshot tensor base B"))
 
+    if isTensorLoadNoopAtomic(kernel):
+      module.add(tensorLoadNoopAtomic(self, kernel, "before the wave's first tensor load"))
     module.add(loopComponent.openPersistentLoop(self, kernel))
 
     atileInfo = self.states.a.tileInfo
@@ -7100,6 +7109,8 @@ class KernelWriter(PersistentKernelState, StreamKKernelState, metaclass=abc.ABCM
     # Open persistent loop
     loopComponent = Component.PersistentLoop.find(self)
 
+    if isTensorLoadNoopAtomic(kernel):
+      module.add(tensorLoadNoopAtomic(self, kernel, "before the wave's first tensor load"))
     module.add(loopComponent.openPersistentLoop(self, kernel))
     pack = loopComponent.compute(self, kernel, tensorParametersA, tensorParametersB, module, expand, tPM)
 
@@ -7922,13 +7933,22 @@ class KernelWriter(PersistentKernelState, StreamKKernelState, metaclass=abc.ABCM
                                             startLabel="label_LoopBeginL" + self.RAP_ITERN_SUFFIX))
       stinky_module_options["CloneList"] = cloneList
       if self.states.weaveHplrPrefixWmmas:
-        # WeaveStoreInNll + HalfPLR: StinkyTofu copies loop copy 0's sub-iterations 0..L-2, as scheduled, to the
-        # start of the weave block (WeavePrefixClonePass).
+        # WeaveStoreInNll + HalfPLR: StinkyTofu copies loop copy c's sub-iterations 0..L-2, as scheduled, to the
+        # start of weave block c (WeavePrefixClonePass, one per loop copy; copy c starts after c loop exits).
         stinky_module_options["WeavePrefixWmmas"] = self.states.weaveHplrPrefixWmmas
         loopChar = self.states.indexChars[kernel["ProblemType"]["IndicesSummation"][self.states.unrollIdx]]
         stinky_module_options["WeavePrefixStartLabel"] = \
           Label(self.rapLabel("LoopBegin%s" % loopChar), "").getLabelName()
-        stinky_module_options["WeavePrefixInsertLabel"] = Label(WEAVE_SHARED_LABEL, "").getLabelName()
+        stinky_module_options["WeavePrefixInsertLabel"] = ",".join(
+          weaveCopyLabel(c).getLabelName() for c in range(self.states.unrollLoopCopies))
+        stinky_module_options["WeavePrefixExitLabel"] = \
+          Label(self.rapLabel("LoopEnd%s" % loopChar), "").getLabelName()
+        # Each weave block runs once, straight through, once a workgroup takes it: StinkyTofu prefetches its code
+        # past the CP preload at the block's entry (block c ends where block c+1, or the weave code, ends).
+        copies = range(self.states.unrollLoopCopies)
+        stinky_module_options["SwPrefetchEntryLabel"] = ",".join(weaveCopyLabel(c).getLabelName() for c in copies)
+        stinky_module_options["SwPrefetchEntryEndLabel"] = ",".join(
+          (weaveCopyLabel(c + 1) if c + 1 < len(copies) else Label(WEAVE_SKIP_LABEL, "")).getLabelName() for c in copies)
       # Prefetch lead before its tensor_load, in WMMA windows. With HalfPLR the loop body holds
       # three TDM stages: measured best ~25 when A is sub-byte and ~30 otherwise on gfx1250
       # MAF (it was 40 while the hazard model delayed each prefetch by about 5 windows).
@@ -12756,6 +12776,12 @@ class KernelWriter(PersistentKernelState, StreamKKernelState, metaclass=abc.ABCM
         continue
 
       if not isinstance(item, Instruction):
+        continue
+
+      if isinstance(item, SBarrier) and WEAVE_KEPT_BARRIER in item.comment:
+        # A kept barrier has no memory token, so StinkyTofu drains every DS and tensor op in front of it: every
+        # LDS access before it is done in every wave.
+        tokenState.clear()
         continue
 
       branchLabelName = getattr(item, "labelName", None)

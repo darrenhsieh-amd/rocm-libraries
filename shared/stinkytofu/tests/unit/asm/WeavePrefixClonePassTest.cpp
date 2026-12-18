@@ -151,6 +151,34 @@ TEST_F(WeavePrefixClonePassTest, CopiesPrefixInLoopOrder) {
               std::string::npos);
 }
 
+// One weave block per loop copy: with skipExits = 1 the pass copies loop copy 1, which starts after
+// copy 0's branch to the exit label, and leaves copy 0's WMMAs out.
+TEST_F(WeavePrefixClonePassTest, SkipExitsCopiesTheLaterLoopCopy) {
+    const std::string exitBranch =
+        "  \"st.s_cbranch_scc1\"(\"exit\", SCC0) { issueCycles = 1, latencyCycles = 1 }\n";
+    const std::string ir = "st.func @weave() {\n^loop1:\n" + wmma("0:7", "60:67") + exitBranch +
+                           "^copy1:\n" + wmma("16:23", "68:75") + wmma("24:31", "76:83") +
+                           exitBranch + "^weave1:\n" +
+                           "  v90 = \"st.v_add_f32\"(v91, v92) { issueCycles = 1, latencyCycles = 5 }\n" +
+                           "^exit:\n" +
+                           "  v93 = \"st.v_add_f32\"(v94, v95) { issueCycles = 1, latencyCycles = 5 }\n}\n";
+    StinkyIRConverter converter(arch);
+    Function* func = converter.convertToFunction(ir);
+    ASSERT_NE(func, nullptr);
+
+    PassContext passCtx;
+    AnalysisManager am;
+    registerAllAnalyses(am);
+    createWeavePrefixClonePass("loop1", "weave1", 1, "exit", 1)->run(*func, passCtx, am);
+
+    const auto out = insts(*block(*func, "weave1"));
+    ASSERT_EQ(out.size(), 2u);
+    EXPECT_NE(text(*out[0]).find("v[68:75] = \"st.v_wmma_f32_16x16x32_bf16\"(v[16:23]"),
+              std::string::npos)
+        << text(*out[0]);
+    EXPECT_NE(text(*out[1]).find("v90 = \"st.v_add_f32\""), std::string::npos);
+}
+
 // All late loads are copied, in scheduled order, even past the warning limit (9).
 TEST_F(WeavePrefixClonePassTest, TenLateLoadsWarnAndAreAllCopied) {
     StinkyIRConverter converter(arch);

@@ -50,16 +50,17 @@ TDM store drops them and the C load fills them with zeros. Solution derives that
 tdmStoreLdsPads, as it derives _TailFolding: no parameter sets it.
 """
 
+from contextlib import nullcontext
 from math import log2
 
 from rocisa.code import Label, Module
-from rocisa.container import DSModifiers, MemTokenData, sgpr, vgpr
+from rocisa.container import ContinuousRegister, DSModifiers, MemTokenData, sgpr, vgpr
 from rocisa.enum import NonVolatile, TemporalHint
 from rocisa.instruction import DSLoadD16HIU16, DSLoadU8, SAddCU32, SAddU32, SCBranchSCC0, SCBranchSCC1, SCmpEQU32, \
   SCmpLeU32, SLShiftLeftB64, SLShiftRightB32, SMinU32, SMulHIU32, SMulI32, SOrB32, SSubU32, SWaitAlu, SWaitCnt, \
   SWaitTensorcnt, VAddU32, VLShiftLeftB32, VMulLOU32, VReadfirstlaneB32, VSubU32
 
-from ..AsmMemoryHelpers import DS_STORE_WIDTHS, dsLoad, dsStore
+from ..AsmMemoryHelpers import DS_STORE_WIDTHS, dsLoad, dsStore, isLdsNoopAtomicIsa, ldsNoopAtomic, stinkyTofuSchedules
 from ..Common.Constants import WEAVE_KEPT_BARRIER
 from ..Common import persistentSpatialCluster
 from ..ExecutionPolicy import isPersistent
@@ -268,12 +269,10 @@ def tdmStoreLdsPads(state):
   it is only the fallback while 8 bytes do not fit. An element of 8 bytes or more pads by whole elements.
 
   With SourceSwap the 16 lanes of a half-wave stage consecutive rows of one column, so no pitch puts two of them in one
-  bank, and the two half-waves stage columns 8 * VectorWidthB apart, which start in the same bank without a pad. At a
-  VectorWidthB of 1 or 2, when a lane stages at most 2 bytes (StoreVectorWidth * bpe), a pad of 4 bytes moves the second
-  half-wave onto other banks, so that the 32 lanes of a store reach different banks. At a VectorWidthB of 4 it would
-  separate the half-waves as well, but it did not change the time when timed, and at a VectorWidthB of 8 no pad of whole
-  DWORDs separates them, so above a VectorWidthB of 2 the pad is 0, as it is when a lane stages more than 2 bytes and
-  without TDMStoreInst.
+  bank, and the two half-waves stage columns 8 * VectorWidthB apart, which start in the same bank without a pad, so a
+  staging store serializes at most two ways. A pad of 4 bytes would separate the half-waves, but it lengthens every
+  column the TDM store reads and leaves the columns only 4-byte aligned, which costs more than the two-way
+  serialization saves, so with SourceSwap the pad is 0, as it is without TDMStoreInst.
 
   Every pad is a whole number of DWORDs, and a pad that would take tile_dim0 past 16 bits is left out. A pad whose
   bytes are not a multiple of the widest DS access of a staged vector, min(its bytes, 16), leaves that access below its
@@ -286,7 +285,7 @@ def tdmStoreLdsPads(state):
   units = _dataUnits(bpe)
   vwb = state["VectorWidthB"]
   if state["SourceSwap"]:
-    padBytes = [4] if vwb <= 2 and state["StoreVectorWidth"] * bpe <= 2 else []
+    padBytes = []
   else:
     oddVwb = state["EnableMatrixInstruction"] and vwb % 2 == 1 and state["MacroTile0"] * bpe % 32 == 0
     store16 = state["StoreVectorWidth"] * bpe >= 16
@@ -381,37 +380,78 @@ def tdmStoreModifiers(asmCaps, kernel, tc="D"):
   return tdmCacheModifiers(asmCaps, hints, is_store=tc == "D")
 
 
+def _cLoadNoopAtomic(gwb, saveExec) -> Module:
+  """The LDS no-op atomic (ldsNoopAtomic) ahead of the TDM load of C, which writes the staged tile, naming the staged
+  tile's memory token. DS stores can precede that load: those of a main loop that writes LDS with DS stores, of the
+  epilogue vectors and of other features, so every block that loads C runs it. It ORs LDS dword 0 with the staged
+  tile's base register as address and data, since the base is written only after the barrier that, with the dscnt
+  wait before it, completes the no-op atomic before any wave's load of C."""
+  base = gwb.tdmStoreLdsBase
+  return ldsNoopAtomic(base, base, saveExec, gwb.kernel["WavefrontSize"], 0, [_stagedTileToken(gwb)],
+                       "no-op atomic before the TDM load of C", stinkyTofuSchedules(gwb.kernel))
+
+
 def emitTDMStoreSetup(gwb, keepFence=False) -> Module:
   """Fence the main-loop LDS and compute this thread's byte address in the staged D tile.
 
   The tile is staged M-contiguous, its columns tdmStorePitch elements apart, from LDS offset _TDMStoreLdsOffset,
   after the epilogue vectors. It lies over the main-loop buffers, so every wave is fenced here before the staged
-  tile is written; in-flight tensor_load_to_lds are drained first when A or B is loaded with them.
+  tile is written; in-flight tensor_load_to_lds are drained first when A or B is loaded with them. On ISA 12.5
+  (isLdsNoopAtomicIsa) a block that loads C runs the LDS no-op atomic (_cLoadNoopAtomic) before the fence.
   keepFence: the barrier planner cannot see the LDS reads in front of it (the HalfPLR weave path, whose copy of
-  the loop StinkyTofu adds later), so the barrier is marked for it to keep. It has no memory token: StinkyTofu
-  then drains every DS and tensor op in flight in front of it, the copy's local reads included.
+  the loop StinkyTofu adds later), or would place it once in front of the B-rotate even / odd split and then again in
+  the odd arm, so the barrier is marked for it to keep (one in each arm). It has no memory token: StinkyTofu then
+  drains every DS and tensor op in flight in front of it, the copy's local reads included.
   """
   module = Module("TDMStoreSetup")
   kw = gwb.parentWriter
   # enableTDMMetadata requires TDMInst > 0 (enableTDMA or enableTDMB), so the metadata load is drained too.
   if gwb.kernel["enableTDMA"] or gwb.kernel["enableTDMB"]:
     module.add(SWaitTensorcnt(tensorcnt=0, comment="drain tensor_load_to_lds before reusing its LDS"))
+  if gwb.tdmStoreLoadC and isLdsNoopAtomicIsa(gwb.kernel):
+    with kw.allocTmpSgpr(gwb.kernel["WavefrontSize"] // 32, tag="TDMStoreInst load-C no-op atomic exec") as saveExec:
+      module.add(_cLoadNoopAtomic(gwb, saveExec.idx))
+    module.add(SWaitCnt(dscnt=0, comment="DS stores and the no-op atomic done before the TDM load of C"))
   comment = "all waves are done with the main-loop LDS"
   module.add(kw._syncThreads(gwb.kernel, "%s: %s" % (WEAVE_KEPT_BARRIER, comment) if keepFence else comment))
-  base = gwb.tdmStoreLdsBase
-  mt0 = gwb.kernel["MacroTile0"]
-  pitch = tdmStorePitch(gwb.kernel)
-  module.add(SMulI32(dst=sgpr(gwb.tmpS01), src0=sgpr("WorkGroup1"), src1=gwb.kernel["MacroTile1"], comment="wg1*MT1"))
-  module.add(VSubU32(dst=vgpr(base), src0=vgpr(kw.vgprs.coord1), src1=sgpr(gwb.tmpS01), comment="tile column = coord1 - wg1*MT1"))
+  if kw.states.weaveTdmPrep is None:  # else the weave path's store prep computed it (emitTDMStoreWeavePrep)
+    module.add(_tdmStoreLdsBaseAddress(kw, gwb.kernel, gwb.tdmStoreLdsBase, gwb.tmpS01))
+  return module
+
+
+def _tdmStoreLdsBaseAddress(kw, kernel, base, tmpSgpr) -> Module:
+  """This thread's byte address in the staged D tile, into VGPR base (tmpSgpr: one scratch SGPR)."""
+  module = Module("TDMStore staged tile address")
+  mt0 = kernel["MacroTile0"]
+  pitch = tdmStorePitch(kernel)
+  module.add(SMulI32(dst=sgpr(tmpSgpr), src0=sgpr("WorkGroup1"), src1=kernel["MacroTile1"], comment="wg1*MT1"))
+  module.add(VSubU32(dst=vgpr(base), src0=vgpr(kw.vgprs.coord1), src1=sgpr(tmpSgpr), comment="tile column = coord1 - wg1*MT1"))
   module.add(VMulLOU32(dst=vgpr(base), src0=vgpr(base), src1=pitch, comment="* MT0" if pitch == mt0 else "* MT0 + pad"))
   module.add(VAddU32(dst=vgpr(base), src0=vgpr(base), src1=vgpr(kw.vgprs.coord0), comment="+ coord0"))
-  module.add(SMulI32(dst=sgpr(gwb.tmpS01), src0=sgpr("WorkGroup0"), src1=mt0, comment="wg0*MT0"))
-  module.add(VSubU32(dst=vgpr(base), src0=vgpr(base), src1=sgpr(gwb.tmpS01), comment="- wg0*MT0"))
+  module.add(SMulI32(dst=sgpr(tmpSgpr), src0=sgpr("WorkGroup0"), src1=mt0, comment="wg0*MT0"))
+  module.add(VSubU32(dst=vgpr(base), src0=vgpr(base), src1=sgpr(tmpSgpr), comment="- wg0*MT0"))
   if kw.states.bpeCexternalGSU1 > 1:
     module.add(VLShiftLeftB32(dst=vgpr(base), shiftHex=int(log2(kw.states.bpeCexternalGSU1)), src=vgpr(base), comment="* bpe"))
-  if gwb.kernel["_TDMStoreLdsOffset"]:
-    module.add(VAddU32(dst=vgpr(base), src0=gwb.kernel["_TDMStoreLdsOffset"], src1=vgpr(base), comment="+ LDS offset of the staged tile"))
+  if kernel["_TDMStoreLdsOffset"]:
+    module.add(VAddU32(dst=vgpr(base), src0=kernel["_TDMStoreLdsOffset"], src1=vgpr(base), comment="+ LDS offset of the staged tile"))
   return module
+
+
+def emitTDMStoreWeavePrep(kw, kernel):
+  """WeaveStoreInNll: the parts of the D store that read no accumulator, computed once in the weave path's store prep
+  (in front of the B-rotate split) instead of in each store: this thread's address in the staged tile and the
+  descriptor, which the store's flush otherwise builds after the last WMMA. Needs SrdD and the store coordinates.
+  The registers come from the pools and stay checked out until the weave path ends. Returns (code, registers)."""
+  from .TensorDataMover import TensorDataMoverStore
+  module = Module("WeaveNLL TDM store prep")
+  regs = {"base": kw.vgprPool.checkOut(1, "tdmStoreLdsBase"),
+          "g1": kw.sgprPool.checkOutAligned(8, 4, "TDMStoreInst store descriptor group1", preventOverflow=False),
+          "g0": kw.sgprPool.checkOutAligned(4, 4, "TDMStoreInst store descriptor group0", preventOverflow=False),
+          "tmp": kw.sgprPool.checkOut(2, "TDMStoreInst store temporaries", preventOverflow=False)}
+  module.add(_tdmStoreLdsBaseAddress(kw, kernel, regs["base"], regs["tmp"]))
+  tdm = TensorDataMoverStore([kw.states.memTokenLdsBuffer0])
+  _tdmStoreDescriptor(kw, kernel, module, tdm, regs["g0"], regs["g1"], ContinuousRegister(regs["tmp"], 2), "D")
+  return module, regs
 
 
 def tdmStoreLdsSplit(offset, span=0):
@@ -579,7 +619,7 @@ def emitTDMStoreStaging(gwb, stagedElements) -> Module:
   return module
 
 
-def _tdmStoreDescriptor(gwb, module: Module, tdm, g0, g1, tmp, tc):
+def _tdmStoreDescriptor(kw, kernel, module: Module, tdm, g0, g1, tmp, tc):
   """Fill the descriptor of this wave's columns of the tile of tensor tc (C or D) and of the staged tile.
 
   Each wave covers ceil(MacroTile1/numWaves) consecutive columns: tile tdmStorePitch x those columns, M-contiguous
@@ -597,18 +637,17 @@ def _tdmStoreDescriptor(gwb, module: Module, tdm, g0, g1, tmp, tc):
   complex double element is two 8-byte units, in which tensor_dim0, tile0 and the stride count, the doubled stride in
   the 48 bits of its field; the byte offsets and the staged tile do not change.
   """
-  assert len(gwb.kernel["PackedC0IndicesX"]) == 1 and len(gwb.kernel["PackedC1IndicesX"]) == 1, \
+  assert len(kernel["PackedC0IndicesX"]) == 1 and len(kernel["PackedC1IndicesX"]) == 1, \
     "the TDM block assumes one free index per operand"
-  kw = gwb.parentWriter
   bpe = kw.states.bpeCexternalGSU1
   units = _dataUnits(bpe)
-  mt0 = gwb.kernel["MacroTile0"]
-  ws = gwb.kernel["WavefrontSize"]
-  colsPerWave = _waveColumns(gwb.kernel)
-  stride1 = "Stride%s%s" % (tc, kw.states.indexChars[gwb.kernel["PackedC1IndicesX"][0]])
-  srd = "SrdTD" if tc == "D" and gwb.kernel["_GlobalAccumulation"] == "MultipleBufferSingleKernel" else "Srd" + tc
-  sizeI = kw.sizeRef(gwb.kernel["ProblemType"]["Index0"])
-  sizeJ = kw.sizeRef(gwb.kernel["ProblemType"]["Index1"])
+  mt0 = kernel["MacroTile0"]
+  ws = kernel["WavefrontSize"]
+  colsPerWave = _waveColumns(kernel)
+  stride1 = "Stride%s%s" % (tc, kw.states.indexChars[kernel["PackedC1IndicesX"][0]])
+  srd = "SrdTD" if tc == "D" and kernel["_GlobalAccumulation"] == "MultipleBufferSingleKernel" else "Srd" + tc
+  sizeI = kw.sizeRef(kernel["ProblemType"]["Index0"])
+  sizeJ = kw.sizeRef(kernel["ProblemType"]["Index1"])
   col, dim = tmp.idx, tmp.idx + 1
   dim1, scratch = g1 + 5, g1 + 6
   module.add(tdm.initOperands(g0, g1))
@@ -616,9 +655,9 @@ def _tdmStoreDescriptor(gwb, module: Module, tdm, g0, g1, tmp, tc):
   module.add(VReadfirstlaneB32(dst=sgpr(col), src=vgpr("Serial"), comment="first thread id"))
   module.add(SLShiftRightB32(dst=sgpr(col), shiftHex=int(log2(ws)), src=sgpr(col), comment="waveId"))
   module.add(SMulI32(dst=sgpr(col), src0=sgpr(col), src1=colsPerWave, comment="first tile column of this wave"))
-  module.add(SMulI32(dst=sgpr(g0 + 1), src0=sgpr(col), src1=tdmStorePitch(gwb.kernel) * bpe, comment="its LDS address"))
-  if gwb.kernel["_TDMStoreLdsOffset"]:
-    module.add(SAddU32(dst=sgpr(g0 + 1), src0=sgpr(g0 + 1), src1=gwb.kernel["_TDMStoreLdsOffset"], comment="+ LDS offset of the staged tile"))
+  module.add(SMulI32(dst=sgpr(g0 + 1), src0=sgpr(col), src1=tdmStorePitch(kernel) * bpe, comment="its LDS address"))
+  if kernel["_TDMStoreLdsOffset"]:
+    module.add(SAddU32(dst=sgpr(g0 + 1), src0=sgpr(g0 + 1), src1=kernel["_TDMStoreLdsOffset"], comment="+ LDS offset of the staged tile"))
   module.add(SMulHIU32(dst=sgpr(g0 + 3), src0=sgpr(col), src1=sgpr(stride1), comment="hi(column*Stride%s)" % tc))
   module.add(SMulI32(dst=sgpr(g0 + 2), src0=sgpr(col), src1=sgpr(stride1), comment="lo(column*Stride%s)" % tc))
   module.add(SMulI32(dst=sgpr(dim), src0=sgpr("WorkGroup0"), src1=mt0, comment="wg0*MT0"))
@@ -631,24 +670,24 @@ def _tdmStoreDescriptor(gwb, module: Module, tdm, g0, g1, tmp, tc):
   # The type field, bits 30-31, is ORed in after the add, which cannot carry into it: the address is 57-bit.
   module.add(SOrB32(dst=sgpr(g0 + 3), src0=sgpr(g0 + 3), src1=hex(2 << 30), comment="set type field to 2(image)"))
   module.add(SSubU32(dst=sgpr(dim), src0=sizeI, src1=sgpr(dim), comment="tensor_dim0 = SizeI - wg0*MT0"))
-  if tdmStorePitch(gwb.kernel) > mt0:
+  if tdmStorePitch(kernel) > mt0:
     # A transfer from LDS to memory ignores pad_enable, so the pad rows are part of the tile; past tensor_dim0 a store
     # is dropped and a load reads zero.
     module.add(SMinU32(dst=sgpr(dim), src0=sgpr(dim), src1=mt0, comment="at most MT0, so the pad rows lie outside the tensor"))
   if units > 1:
     module.add(SAddU32(dst=sgpr(dim), src0=sgpr(dim), src1=sgpr(dim), comment="tensor_dim0 in 8-byte units"))
   module.add(tdm.setTensorDim0(g1, dim, scratch))
-  module.add(SMulI32(dst=sgpr(dim), src0=sgpr("WorkGroup1"), src1=gwb.kernel["MacroTile1"], comment="wg1*MT1"))
+  module.add(SMulI32(dst=sgpr(dim), src0=sgpr("WorkGroup1"), src1=kernel["MacroTile1"], comment="wg1*MT1"))
   module.add(SAddU32(dst=sgpr(col), src0=sgpr(col), src1=sgpr(dim), comment="first %s column of this wave" % tc))
-  if _unevenColumns(gwb.kernel):
-    module.add(SAddU32(dst=sgpr(dim), src0=sgpr(dim), src1=gwb.kernel["MacroTile1"], comment="end of the tile"))
+  if _unevenColumns(kernel):
+    module.add(SAddU32(dst=sgpr(dim), src0=sgpr(dim), src1=kernel["MacroTile1"], comment="end of the tile"))
     module.add(SMinU32(dst=sgpr(dim), src0=sizeJ, src1=sgpr(dim), comment="column bound = min(SizeJ, end of the tile)"))
     module.add(SSubU32(dst=sgpr(dim1), src0=sgpr(dim), src1=sgpr(col), comment="tensor_dim1 = column bound - first column"))
     module.add(tdm.setTensorDim1(g1, dim1, scratch))
   else:
     module.add(SSubU32(dst=sgpr(dim), src0=sizeJ, src1=sgpr(col), comment="tensor_dim1 = SizeJ - first column"))
     module.add(tdm.setTensorDim1(g1, dim, scratch))
-  module.add(tdm.setTensorTile0(g1, _tileDim0(gwb.kernel)))
+  module.add(tdm.setTensorTile0(g1, _tileDim0(kernel)))
   module.add(tdm.setTensorTile1(g1, colsPerWave))
   module.add(tdm.setTensorStride0(g1, stride1, units))
 
@@ -680,7 +719,7 @@ def emitTDMStoreLoadC(gwb) -> Module:
   with kw.allocTmpSgpr(8, alignment=4, tag="TDMStoreInst load-C descriptor group1") as group1, \
       kw.allocTmpSgpr(4, alignment=4, tag="TDMStoreInst load-C descriptor group0") as group0:
     with kw.allocTmpSgpr(2, tag="TDMStoreInst load-C temporaries") as tmp:
-      _tdmStoreDescriptor(gwb, module, tdm, group0.idx, group1.idx, tmp, "C")
+      _tdmStoreDescriptor(gwb.parentWriter, gwb.kernel, module, tdm, group0.idx, group1.idx, tmp, "C")
       module.add(_skipTest(gwb, sizeJ, tmp))
       module.add(SCBranchSCC1(labelName=skipLoad.getLabelName(), comment="skip the load"))
       module.add(tdm.issueLoad(group0.idx, group1.idx, tensor=tdmStoreModifiers(kw.states.asmCaps, gwb.kernel, "C")))
@@ -699,8 +738,20 @@ def _storeWaitNeeded(kernel):
   return isPersistent(kernel)
 
 
+def _storeNoopAtomic(gwb, saveExec) -> Module:
+  """The LDS no-op atomic (ldsNoopAtomic) between this wave's last staging ds_store and its tensor_store_from_lds,
+  which reads the staged tile. It ORs LDS dword 0 with one store tmp as address and data and names the staged tile's
+  memory token; the dscnt wait and the barrier before the store complete it. The store tmps are dead after the last
+  staging store."""
+  return ldsNoopAtomic(gwb.tmpVgpr, gwb.tmpVgpr, saveExec, gwb.kernel["WavefrontSize"], 0, [_stagedTileToken(gwb)],
+                       "no-op atomic before the TDM store", stinkyTofuSchedules(gwb.kernel))
+
+
 def emitTDMStoreFlush(gwb) -> Module:
   """Store the staged D tile with one tensor_store_from_lds per wave.
+
+  On ISA 12.5 (isLdsNoopAtomicIsa) every wave runs the LDS no-op atomic (_storeNoopAtomic) before the store, which
+  the staging wait and the barrier complete.
 
   Each wave stores ceil(MacroTile1/numWaves) consecutive columns of the tile. In a persistent kernel the next tile
   must not write LDS before every wave's store has read the staged tile: each wave waits for its store
@@ -715,12 +766,31 @@ def emitTDMStoreFlush(gwb) -> Module:
   sizeJ = kw.sizeRef(gwb.kernel["ProblemType"]["Index1"])
   skipStore = Label(kw.labels.getNameInc("TDMStoreSkip"), "no column of this wave is inside D")
   tdm = TensorDataMoverStore([_stagedTileToken(gwb)])
-  with kw.allocTmpSgpr(8, alignment=4, tag="TDMStoreInst store descriptor group1") as group1, \
-      kw.allocTmpSgpr(4, alignment=4, tag="TDMStoreInst store descriptor group0") as group0:
-    with kw.allocTmpSgpr(2, tag="TDMStoreInst store temporaries") as tmp:
-      _tdmStoreDescriptor(gwb, module, tdm, group0.idx, group1.idx, tmp, "D")
-      module.add(SWaitCnt(dscnt=0, comment="staging stores done"))
-      module.add(kw._syncThreads(gwb.kernel, "every wave has staged its part of the tile"))
+  # WeaveStoreInNll: its store prep built the descriptor (emitTDMStoreWeavePrep).
+  prep = kw.states.weaveTdmPrep
+  with (nullcontext(ContinuousRegister(prep["g1"], 8)) if prep else
+        kw.allocTmpSgpr(8, alignment=4, tag="TDMStoreInst store descriptor group1")) as group1, \
+      (nullcontext(ContinuousRegister(prep["g0"], 4)) if prep else
+       kw.allocTmpSgpr(4, alignment=4, tag="TDMStoreInst store descriptor group0")) as group0:
+    with (nullcontext(ContinuousRegister(prep["tmp"], 2)) if prep else
+          kw.allocTmpSgpr(2, tag="TDMStoreInst store temporaries")) as tmp:
+      noopAtomic = isLdsNoopAtomicIsa(gwb.kernel)
+      if noopAtomic:
+        if prep:
+          # tmp holds the descriptor's column and bound until the skip test
+          with kw.allocTmpSgpr(gwb.kernel["WavefrontSize"] // 32, tag="TDMStoreInst no-op atomic exec") as saveExec:
+            module.add(_storeNoopAtomic(gwb, saveExec.idx))
+        else:
+          module.add(_storeNoopAtomic(gwb, tmp.idx))
+      if not prep:
+        _tdmStoreDescriptor(kw, gwb.kernel, module, tdm, group0.idx, group1.idx, tmp, "D")
+      module.add(SWaitCnt(dscnt=0, comment="staging stores and the no-op atomic done" if noopAtomic
+                          else "staging stores done"))
+      # The weave store of a B-rotate kernel stages and stores inside the even / odd wave split, where the planner
+      # cannot rebuild this barrier: it is kept, and both arms hold one.
+      comment = "every wave has staged its part of the tile"
+      keep = kw.states.weaveTdmSetup is not None and gwb.kernel["LDSSegmentBRotate"]
+      module.add(kw._syncThreads(gwb.kernel, "%s: %s" % (WEAVE_KEPT_BARRIER, comment) if keep else comment))
       module.add(_skipTest(gwb, sizeJ, tmp))
       module.add(SCBranchSCC1(labelName=skipStore.getLabelName(), comment="skip the store"))
       module.add(tdm.issueStore(group0.idx, group1.idx, tensor=tdmStoreModifiers(kw.states.asmCaps, gwb.kernel)))
