@@ -650,7 +650,7 @@ defaultBenchmarkCommonParameters = [
     {"NonVolatileMXSB": [0]},
     {"NonVolatileWS": [0]},
     {"NonVolatileMetadata": [0]},
-    {"PreloadKernArgs": [True]},
+    {"PreloadKernArgs": [False]},
     # {"CustomKernel": [{"name": "", "args": [], "macrotile": [0,0,0], "threads": [0,0,0], "grid": [0,0,0]}]},
     {"NoReject": [False]},
     {"StoreRemapVectorWidth": [0]},
