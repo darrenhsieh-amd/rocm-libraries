@@ -6,12 +6,13 @@
 from dataclasses import dataclass
 from rocisa.code import Module, Label
 from rocisa.container import sgpr, vgpr, SMEMModifiers, GLOBALModifiers, EXEC, ContinuousRegister, DSModifiers, MemTokenData
-from rocisa.instruction import SMovB32, VMovB32, VReadfirstlaneB32, SCmpEQU32, SCBranchSCC1, SBranch, SAddCU32, SAddU32, SAndB32, SBitcmp1B32, SBarrier, SCBranchSCC0, SCMovB32, SCSelectB32, SCmpGeU32, SCmpLtU32, SCmpGtU32, SCmpGeI32, SCmpGtI32, SCmpLtI32, SAbsI32, SMinU32, SLShiftLeftB32, SLShiftRightB32, VLShiftLeftB32, SMovB64, SMulI32, SNop, SOrB32, SSubU32, SXorB32, SWaitAlu, SWaitCnt, SWaitXCnt, VSubU32, VCmpXEqU32, GlobalAtomicIncU32Saddr, SLongBranchNegative, SAtomicInc, DSLoadB32, DSStoreB32
+from rocisa.instruction import SMovB32, VMovB32, VReadfirstlaneB32, SCmpEQU32, SCBranchSCC1, SBranch, SAddCU32, SAddU32, SAndB32, SBitcmp1B32, SBarrier, SCBranchSCC0, SCMovB32, SCSelectB32, SCmpGeU32, SCmpLtU32, SCmpGtU32, SCmpGeI32, SCmpGtI32, SCmpLtI32, SAbsI32, SMinU32, SLShiftLeftB32, SLShiftRightB32, VLShiftLeftB32, SMovB64, SMulI32, SNop, SOrB32, SSubU32, SXorB32, SWaitAlu, SWaitCnt, SWaitTensorcnt, SWaitXCnt, VSubU32, VCmpXEqU32, GlobalAtomicIncU32Saddr, SLongBranchNegative, SAtomicInc, DSLoadB32, DSStoreB32
 import abc
 from ..AsmMemoryHelpers import isTensorLoadNoopAtomic, ldsMemTokens, ldsNoopAtomic, stinkyTofuSchedules, \
     tensorLoadNoopAtomic
 from ..Component import Component
 from ..Common import log2, clusterEnabled, persistentSpatialCluster
+from ..Common.Utilities import isPlsinGfx1250Path
 from ..Common.DebugInstrMask import keepInstrComment
 from rocisa.enum import CacheScope
 from rocisa.functions import scalarUInt32DivideAndRemainder, scalarStaticDivideAndRemainder
@@ -203,6 +204,11 @@ class WorkAssignment(Component):
         """
         always = Module("Persistent tile completion")
         beforeReentry = Module("Persistent tile handoff")
+        if isPlsinGfx1250Path(kernel):
+            # The PostLoopStoreInNll store ends in the NLL with a long branch here. StinkyTofu places the waits of
+            # that region and drops its tensor_store_from_lds wait (the next tile's LDS writes lie outside it), so
+            # the tile ends with it here; on the ordinary path the TDM flush has already waited.
+            always.add(SWaitTensorcnt(tensorcnt=0, comment="PostLoopStoreInNll: the TDM store is done with the staged tile"))
         debug = kernel.get("DebugPersistentKernelLoopForever", False)
         # The next tile's prologue writes LDS (local writes, DirectToLds or TDM
         # loads) that slower waves may still read in this tile's epilogue, e.g.

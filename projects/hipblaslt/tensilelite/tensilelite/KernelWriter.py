@@ -655,7 +655,7 @@ class StateValues:
   subtilePartition: Optional[tuple]      = None
   subtilePartitionsPassedOver: tuple     = ()
   storeDataVgprRing: int                = 0       # batches whose store data VGPRs StoreState holds (0: none)
-  plsinFullTileStore: bool               = False   # PostLoopStoreInNll store: full tile, beta 0
+  plsinFullTileStore: bool               = False   # PostLoopStoreInNll store: full tile, beta 0 (StreamK: owner tile)
   plsinEpilogueRegs: object              = None    # PostLoopStoreInNll: (base, [(name, sgpr, dwords)]) loaded at the NLL start
   plsinStoreSgprsLoaded: bool            = False   # PostLoopStoreInNll: store kernargs loaded at the NLL start
   plsinOptNll: bool                      = False   # PostLoopStoreInNll: OptNLL has its split (the ordinary one stores x alpha)
@@ -13916,7 +13916,8 @@ class KernelWriter(PersistentKernelState, StreamKKernelState, metaclass=abc.ABCM
     # unconditional branch / end of program).
     forwardBranchStates = {}
     fallthroughDead = False
-    unconditionalEndClassNames = unconditionalBranchClassNames + ("SEndpgm",)
+    # SLongBranch* are Modules, so the walk only sees their leaves: s_setpc_b64 is the jump.
+    unconditionalEndClassNames = unconditionalBranchClassNames + ("SEndpgm", "SSetPCB64")
 
     def _mergeBranchStates(dst, src):
         # Tokens whose state differs between two incoming edges are dropped, so

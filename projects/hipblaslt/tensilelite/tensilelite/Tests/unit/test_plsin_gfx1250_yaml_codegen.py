@@ -11,7 +11,7 @@ import config_harness
 
 pytestmark = pytest.mark.unit
 _DIR = Path(__file__).resolve().parents[1] / "common/gemm/gfx12"
-_CONFIGS = ("plsin_gfx1250.yaml", "plsin_alpha_gfx1250.yaml")
+_CONFIGS = ("plsin_gfx1250.yaml", "plsin_alpha_gfx1250.yaml", "plsin_streamk_gfx1250.yaml")
 _GROUPS = [(config, index) for config in _CONFIGS for index, _ in config_harness.benchmark_problem_fingerprints(_DIR / config)]
 # An M / N edge term in plsin_ok (a branch to the ordinary path or an s_cselect): there is none, the TDM store bounds
 # edge tiles to D
@@ -95,6 +95,8 @@ def test_every_plsin_gfx1250_configuration_generates(config, index):
   for (name, source, error), kernel in zip(results, kernels):
     assert error == 0 and "label_Summation_End_PostLoopStore" in source, (config, index, name, error)
     _checkPlsinStores(kernel, (config, index, name), source)
+    if kernel["TileProcessingStrategy"] == "StreamK":
+      _checkStreamK(kernel, (config, index, name), source)
     # the TDM store bounds the D store to D per tile, so edge tiles take the PLSIN path too
     assert kernel["TDMStoreInst"] and not _EDGE_TERM.findall(source), (config, index, name)
     if kernel["LDSSegmentBRotate"]:
@@ -120,7 +122,31 @@ def test_every_plsin_gfx1250_configuration_generates(config, index):
       assert pair or store.index("set type field to 2(image)") < store.index("// stage D element"), (config, index, name, opt)
 
 
-@pytest.mark.parametrize("config, index", [("plsin_gfx1250.yaml", 0), ("plsin_gfx1250.yaml", 10)], ids=["nll", "halfplr"])
+def _checkStreamK(kernel, name, source):
+  """StreamK: plsin_ok also asks for a whole, real tile (a phantom cluster peer only with ClusterDim); every PLSIN path
+  ends with a long branch to the loop close (no s_endpgm, no cluster barrier), and the tile completion waits for the
+  PLSIN path's TDM store before the next tile writes LDS."""
+  cluster = any(d > 1 for d in kernel["ClusterDim"])
+  for tag in re.findall(r"^label_Summation_End_PostLoopStore(\w*):", source, re.M):
+    label = "label_Summation_End_PostLoopStore" + tag
+    start = source.index(label + ":")
+    # the StreamK terms of plsin_ok sit right in front of the PLSIN path: phantom, parallel reduction, start, end
+    okStart = source.rindex("synchronizer?", 0, start)
+    okCode = source[okStart:start]
+    for term in ("does wg start tile?", "does wg finish tile?", "skTiles == 1 ?"):
+      assert term in okCode, (name, label, term)
+    assert ("phantom tile?" in source[okStart - 400:okStart]) == cluster, (name, label)
+    # the split up to its end label: one store, or with B-rotate one per SIMD pair, each with its own long branch
+    path = source[start:source.index("label_PostLoopStore_End%s:" % tag, start)]
+    pairs = 2 if "label_PostLoopStore_End_Odd%s:" % tag in path else 1
+    assert "s_endpgm" not in path and path.count("branch to label_PersistentLoopClose") == pairs, (name, label)
+    assert not re.search(r"s_barrier_(signal|wait) -3", path), (name, label)
+  close = source.index("label_PersistentLoopClose:")
+  assert "PostLoopStoreInNll: the TDM store is done with the staged tile" in source[close:close + 400], name
+
+
+@pytest.mark.parametrize("config, index", [("plsin_gfx1250.yaml", 0), ("plsin_gfx1250.yaml", 10), ("plsin_streamk_gfx1250.yaml", 5)],
+                         ids=["nll", "halfplr", "streamk_epilogue"])
 def test_plsin_gfx1250_long_branches(monkeypatch, config, index):
   """A PLSIN path past the reach of s_cbranch: every plsin_ok branch to the ordinary path is a long branch (HalfPLR:
   the dispatch to the stubs)."""
