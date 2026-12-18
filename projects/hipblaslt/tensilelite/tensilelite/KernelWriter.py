@@ -60,7 +60,7 @@ from .Components.StreamK import StreamKKernelState
 from .Components.CustomSchedule import customMainLoopSchedule
 from .Components.ClusterLoad import ClusterLoadTDM
 from .Components.WeaveStoreInNll import weaveInThisNll, weaveSplit, weaveEpilogueLoad, weaveHalfPlr, weaveHplrInit, \
-  weaveHplrCapture, weaveHplrBlock, WEAVE_SHARED_LABEL
+  weaveHplrCapture, weaveHplrBlock, WEAVE_SHARED_LABEL, WEAVE_SKIP_LABEL
 from .Components.Subtile.Kernel import *
 from .Components.Subtile.SubtileLdsLayout import applyLdsLayout
 from .Components.DecouplePGR import decouplePGRBlocks, decoupledSingleBuffered, dcpLdsSide, dcpLateFillIncrements
@@ -7940,6 +7940,10 @@ class KernelWriter(PersistentKernelState, StreamKKernelState, metaclass=abc.ABCM
         stinky_module_options["WeavePrefixStartLabel"] = \
           Label(self.rapLabel("LoopBegin%s" % loopChar), "").getLabelName()
         stinky_module_options["WeavePrefixInsertLabel"] = Label(WEAVE_SHARED_LABEL, "").getLabelName()
+        # The weave block runs once, straight through, once a workgroup takes it: StinkyTofu prefetches
+        # its code past the CP preload at its entry instead of 4 KiB at a time as the wave gets there.
+        stinky_module_options["SwPrefetchEntryLabel"] = Label(WEAVE_SHARED_LABEL, "").getLabelName()
+        stinky_module_options["SwPrefetchEntryEndLabel"] = Label(WEAVE_SKIP_LABEL, "").getLabelName()
       # Prefetch lead before its tensor_load, in WMMA windows. With HalfPLR the loop body holds
       # three TDM stages: measured best ~25 when A is sub-byte and ~30 otherwise on gfx1250
       # MAF (it was 40 while the hazard model delayed each prefetch by about 5 windows).
