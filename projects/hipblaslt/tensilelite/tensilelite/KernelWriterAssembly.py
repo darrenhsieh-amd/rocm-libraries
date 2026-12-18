@@ -23679,7 +23679,8 @@ class KernelWriterAssembly(KernelWriter):
       # partials, no fixup/reduction. Suppress the SK store-branches + writePartials
       # (their deferred Fixup/Partials blocks are emitted only by the post-loop store,
       # so referencing them from the NLL would leave undefined symbols).
-      fusedFullTileStore = self.states.subtileFusedFullTileStore
+      # The gfx1250 PLSIN store is a StreamK owner's full-tile store too (plsin_ok checked it).
+      fusedFullTileStore = self.states.subtileFusedFullTileStore or self.states.plsinFullTileStore
       # Under the arrival fixup these registers are live across writePartials
       # (see usesArrivalFixup); snapshot them to assert that.
       arrivalFixup = processingComponent is not None and not fusedFullTileStore \
