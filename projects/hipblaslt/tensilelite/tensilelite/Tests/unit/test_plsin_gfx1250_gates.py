@@ -20,6 +20,7 @@ _TDM_HPLR, _TDM_NLL = 19, 20  # bf16 TDMStoreInst, HalfPLR 2 / HalfPLR 0
 _TDM_BROT_HPLR, _TDM_BROT_NLL = 25, 26  # fp8 TDMStoreInst + B-rotate, HalfPLR 1 / 2 and HalfPLR 0 PGR 2
 _SK = "plsin_streamk_gfx1250.yaml"
 _SK_NLL, _SK_CLUSTER, _SK_BROT = 0, 4, 6  # group indices in _SK: StreamK HalfPLR 0, ClusterDim 2x2, B-rotate
+_SK_HPLR, _SK_HPLR_BROT, _SK_HPLR_EPI, _SK_HPLR_CLUSTER = 7, 8, 9, 10  # StreamK HalfPLR 1 / 2, + B-rotate, + run-time epilogue, + ClusterDim 2x2
 _NT = {"LDSTrInst": True, "LDSSegmentBRotate": 0, "LDSSegmentInterleave": 0, "SourceSwap": False, "StoreVectorWidth": 8}
 
 
@@ -63,7 +64,6 @@ OFF = [  # (id, config, group, ProblemType changes, fork changes): the kernel is
 REJECT = [  # (id, config, group, ProblemType changes, fork changes, diagnostic)
   ("halfplr_3", _MAIN, _HPLR, None, {"HalfPLR": 3}, "HalfPLR 3 is not implemented yet"),
   ("halfplr_sia0", _MAIN, _HPLR, None, {"ScheduleIterAlg": 0}, "HalfPLR needs ScheduleIterAlg 4"),
-  ("streamk_halfplr", _MAIN, _HPLR, None, {"StreamK": 3}, "HalfPLR with a persistent kernel is not implemented yet"),
   ("dataparallel", _SK, _SK_NLL, None, {"TileProcessingStrategy": "DataParallel"},
    "persistent kernels other than StreamK (DataParallel) are not implemented yet"),
   ("streamk_dynamic_queue", _SK, _SK_NLL, None, {"WorkAssignment": "DynamicWorkQueue", "PrefetchGL2": 0},
@@ -80,9 +80,11 @@ REJECT = [  # (id, config, group, ProblemType changes, fork changes, diagnostic)
 
 @pytest.mark.parametrize("config, index", [(_MAIN, _NLL), (_MAIN, _HPLR), (_MAIN, _TDM_HPLR), (_MAIN, _TDM_NLL),
                                            (_MAIN, _TDM_BROT_HPLR), (_MAIN, _TDM_BROT_NLL), (_SK, _SK_NLL),
-                                           (_SK, _SK_CLUSTER), (_SK, _SK_BROT)],
+                                           (_SK, _SK_CLUSTER), (_SK, _SK_BROT), (_SK, _SK_HPLR), (_SK, _SK_HPLR_BROT),
+                                           (_SK, _SK_HPLR_EPI), (_SK, _SK_HPLR_CLUSTER)],
                          ids=["nll", "halfplr", "tdm_store_halfplr", "tdm_store_nll", "tdm_store_brotate_halfplr",
-                              "tdm_store_brotate_nll", "streamk", "streamk_cluster", "streamk_brotate"])
+                              "tdm_store_brotate_nll", "streamk", "streamk_cluster", "streamk_brotate", "streamk_halfplr",
+                              "streamk_halfplr_brotate", "streamk_halfplr_epilogue", "streamk_halfplr_cluster"])
 def test_plsin_gfx1250_accepted(capsys, config, index):
   solutions, out = _solve(capsys, config, index)
   assert len(solutions) == 1 and solutions[0]["PostLoopStoreInNll"] is True, out
