@@ -31,6 +31,13 @@ after the loop runs that k step (plsinHplrBlock):
                          copy's register layout): its sub-iterations 0 .. L-2 as the loop schedule has them (WMMAs and
                          local reads; StinkyTofu copies them in) -> its last sub-iteration with the D store interleaved in
 
+StreamK (persistent): plsin_ok also asks for a whole, real tile (_persistentPlsinOk; HalfPLR: _persistentPlsinOkValue, per
+tile in front of the main loop), the PLSIN path ends with a long branch to PersistentLoopClose, and with HalfPLR the
+run-time epilogue term is one kernel-wide flag set in front of the persistent loop (plsinHplrEpilogueFlag). With a spatial
+cluster the HalfPLR plsin_ok has no phantom term: the peers of a cluster share the work item, so they leave the main loop
+together (a phantom peer on the ordinary path would run the loop's last k step, with its cluster barrier, alone); the
+phantom peer's TDM store is skipped in the flush instead.
+
 The key is resolved by assignPlsinGfx1250: it is turned off where the kernel has no NLL or the store
 does not fit (plsinOffReason), and a solution asking for it in a configuration v1 does not implement is
 rejected (plsinRejectReason).
@@ -223,8 +230,6 @@ def plsinRejectReason(state):
   if state["HalfPLR"]:
     if state["HalfPLR"] == 3:
       return "HalfPLR 3 is not implemented yet"
-    if isPersistent(state):
-      return "HalfPLR with a persistent kernel is not implemented yet"
     if state.get("_StinkyTofuOptLevel") != 3:
       return "HalfPLR needs ScheduleIterAlg 4: StinkyTofu copies the loop's sub-iterations 0..L-2 into the PLSIN block"
   backend = _storeBackend(state)
@@ -1116,15 +1121,67 @@ def plsinHplrEpilogueLoad(writer, kernel):
     return plsinEpilogueLoad(writer, kernel)
 
 
+def plsinHplrEpilogueFlag(writer, kernel):
+  """Persistent kernel, in front of the persistent loop: fold the run-time epilogue kernargs plsinHplrEpilogueLoad
+  issued into one SGPR, plsinNoEpilogue = 1 when the call uses none, kept for the whole kernel. plsinHplrInit runs per
+  tile and reads it (the loaded words go back to the pool here); the kernargs are the same for every tile."""
+  module = Module("PostLoopStore HalfPLR epilogue flag")
+  if not (plsinHalfPlr(kernel) and isPersistent(kernel)) or not writer.states.plsinEpilogueRegs:
+    return module
+  base, regs = writer.states.plsinEpilogueRegs
+  words = [(name, reg + d, d) for name, reg, n in regs for d in range(n)]
+  acc = words[-1][1]
+  with _keepLentSgprVars(writer):
+    sFlag = writer.sgprPool.checkOut(1, "plsinNoEpilogue", preventOverflow=False)
+  writer.states.plsinNoEpilogueSgpr = sFlag
+  module.addComment1("%s: no run-time epilogue (bias / ScaleAlphaVec / activation)? one value for every tile" % PLSIN_KEY)
+  module.add(SWaitCnt(kmcnt=0, comment="%s: epilogue kernargs (issued by plsinEpilogueLoad)" % PLSIN_KEY))
+  for name, reg, d in words[:-1]:
+    module.add(SOrB32(dst=sgpr(acc), src0=sgpr(reg), src1=sgpr(acc), comment="|= %s[%u]" % (name, d)))
+  module.add(SCmpEQU32(src0=sgpr(acc), src1=0, comment="bias / ScaleAlphaVec null, activation none ?"))
+  module.add(SCSelectB32(dst=sgpr(sFlag), src0=1, src1=0, comment="%s: plsinNoEpilogue" % PLSIN_KEY))
+  _releaseEpilogueRegs(writer)
+  return module
+
+
+def _persistentPlsinOkValue(writer, kernel, okIf, tmpSgpr):
+  """The StreamK terms of plsin_ok as s_cselect folds (HalfPLR, in front of the main loop, where the tile's StreamK
+  registers are set): the whole-tile terms of _persistentPlsinOk, which hold for every peer of a spatial cluster alike
+  (the cluster block is the work item). Not the phantom term: a phantom peer takes the PLSIN path with its cluster,
+  so the peers leave the main loop together, one k step early, with the same cluster barriers; the TDM store flush
+  skips its store (emitTDMStoreFlush)."""
+  module = Module("plsin_ok value StreamK tile")
+  # Parallel reduction (the GSU0 store) = AddressFlags == 0 and skTiles != 1.
+  module.add(SCmpEQU64(src0=sgpr("AddressFlags", 2), src1=hex(0), comment="synchronizer?"))
+  module.add(SCSelectB32(dst=sgpr(tmpSgpr), src0=1, src1=0, comment="1: no synchronizer"))
+  module.add(_persistentConstCmp(writer, kernel, "skTiles",
+                                 lambda s: SCmpEQU32(src0=sgpr(s), src1=1, comment="skTiles == 1 ?")))
+  module.add(SCSelectB32(dst=sgpr(tmpSgpr), src0=0, src1=sgpr(tmpSgpr), comment="0 when skTiles == 1"))
+  module.add(SCmpEQU32(src0=sgpr(tmpSgpr), src1=0, comment="not a parallel reduction ?"))
+  module.add(okIf("not a parallel reduction (it keeps its store)"))
+  module.add(SCmpEQU32(src0=sgpr("StreamKLocalStart"), src1=0, comment="does wg start tile?"))
+  module.add(okIf("the first part of the tile"))
+  module.add(_persistentConstCmp(writer, kernel, "ItersPerTile",
+                                 lambda s: SCmpEQU32(src0=sgpr("StreamKLocalEnd"), src1=sgpr(s),
+                                                     comment="does wg finish tile?")))
+  module.add(okIf("the last part of the tile"))
+  return module
+
+
 def _plsinOkValue(writer, kernel, sIter, okValue, failValue):
   """plsin_ok as a value, without branches (HalfPLR): sIter = okValue when every term holds, else failValue. Each
-  term sets SCC and an s_cselect folds it in; the terms are the ones _plsinOkCheck branches on."""
-  assert not isPersistent(kernel), "%s: HalfPLR plsin_ok is non-persistent only" % PLSIN_KEY
+  term sets SCC and an s_cselect folds it in; the terms are the ones _plsinOkCheck branches on (StreamK: with the
+  whole-tile terms, _persistentPlsinOkValue; the epilogue term reads the kernel-wide flag plsinHplrEpilogueFlag set)."""
   module = Module("plsin_ok value")
-  module.addComment1("%s: plsin_ok = no run-time epilogue, GSU == 1, beta == 0, alpha == 1, no K tail (the store bounds edge tiles)" % PLSIN_KEY)
+  module.addComment1("%s: plsin_ok = no run-time epilogue, GSU == 1, beta == 0, alpha == 1, no K tail%s (the store bounds "
+                     "edge tiles)" % (PLSIN_KEY, ", a whole StreamK tile" if isPersistent(kernel) else ""))
   module.add(SMovB32(dst=sgpr(sIter), src=okValue, comment="%s: PLSIN unless a term fails" % PLSIN_KEY))
   okIf = lambda c: SCSelectB32(dst=sgpr(sIter), src0=sgpr(sIter), src1=failValue, comment="fail unless " + c)
-  if writer.states.plsinEpilogueRegs:
+  if writer.states.plsinNoEpilogueSgpr is not None:
+    module.add(SCmpEQU32(src0=sgpr(writer.states.plsinNoEpilogueSgpr), src1=1,
+                         comment="plsinNoEpilogue (set in front of the persistent loop)"))
+    module.add(okIf("no run-time epilogue"))
+  elif writer.states.plsinEpilogueRegs:
     base, regs = writer.states.plsinEpilogueRegs
     words = [(name, reg + d, d) for name, reg, n in regs for d in range(n)]
     acc = words[-1][1]
@@ -1152,6 +1209,8 @@ def _plsinOkValue(writer, kernel, sIter, okValue, failValue):
                                                 kernel["DepthU"], ContinuousRegister(tmpSgpr+2, 2), 2))
       module.add(SCmpEQU32(src0=sgpr(tmpSgpr+1), src1=0, comment="numIter%s == 0" % loopChar))
       module.add(okIf("no K tail (the tail loop runs after the last k step)"))
+    if isPersistent(kernel):
+      module.add(_persistentPlsinOkValue(writer, kernel, okIf, tmpSgpr))
   return module
 
 

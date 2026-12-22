@@ -65,7 +65,7 @@ from .Components.ClusterLoad import ClusterLoadTDM
 from .Components.TDMFuse import (tdmFusedGroups, tdmGroupWaveRanges, tdmGrouping,
                                  tdmLiveScales, tdmStashedMembers, TDM_GROUPING_DEFAULT)
 from .Components.PostLoopStoreInNll import plsinInThisNll, plsinSplit, plsinEpilogueLoad, plsinHalfPlr, plsinHplrInit, \
-  plsinHplrCapture, plsinHplrBlock, plsinCopyLabel, PLSIN_SKIP_LABEL
+  plsinHplrCapture, plsinHplrBlock, plsinHplrEpilogueFlag, plsinCopyLabel, PLSIN_SKIP_LABEL
 from .Components.Subtile.Kernel import *
 from .Components.Subtile.SubtileLdsLayout import applyLdsLayout
 from .Components.Subtile.SubtileLsu import emitLsuTileReduction, releaseLsuTileReduction
@@ -667,6 +667,7 @@ class StateValues:
   plsinIterSgpr: object                  = None    # PostLoopStoreInNll + HalfPLR: SGPR the loop copies compare LoopCounterL with
   plsinHplrMac: object                   = None    # PostLoopStoreInNll + HalfPLR: {loop copy: its last-sub-iteration MAC code}
   plsinHplrCopySgpr: object              = None    # PostLoopStoreInNll + HalfPLR: SGPR = loop copy of the last k step
+  plsinNoEpilogueSgpr: object            = None    # PostLoopStoreInNll + HalfPLR + StreamK: SGPR = 1 when the call uses no run-time epilogue
   plsinHplrPrefixWmmas: int              = 0       # PostLoopStoreInNll + HalfPLR: WMMAs of loop copy 0's sub-iterations 0..L-2
                                                    # (StinkyTofu copies them into the PLSIN block: PostLoopPrefixWmmas)
   subtileFusedStoreNoActivation: bool    = False   # fused arm emits only the no-activation store body
@@ -7977,6 +7978,7 @@ class KernelWriter(PersistentKernelState, StreamKKernelState, metaclass=abc.ABCM
 
     if isTensorLoadNoopAtomic(kernel):
       module.add(tensorLoadNoopAtomic(self, kernel, "before the wave's first tensor load"))
+    module.add(plsinHplrEpilogueFlag(self, kernel))
     module.add(loopComponent.openPersistentLoop(self, kernel))
     pack = loopComponent.compute(self, kernel, tensorParametersA, tensorParametersB, module, expand, tPM)
 

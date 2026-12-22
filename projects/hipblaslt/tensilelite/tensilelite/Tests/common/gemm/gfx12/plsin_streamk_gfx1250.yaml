@@ -11,10 +11,11 @@ GlobalParameters: {PrintSolutionRejectionReason: true, SyncsPerBenchmark: 0, Num
 
 BenchmarkProblems:
   ########################################
-  # PostLoopStoreInNll with StreamK (StaticGrid, StreamKAtomic 0, TDMStoreInst, HalfPLR 0): a tile one workgroup
-  # computes from its first to its last k step takes the PLSIN path; partial / fix-up tiles, parallel reductions and
-  # phantom cluster peers take the ordinary one. The large sizes have more tiles than workgroups, so one kernel runs
-  # whole tiles and split ones.
+  # PostLoopStoreInNll with StreamK (StaticGrid, StreamKAtomic 0, TDMStoreInst, HalfPLR 0 / 1 / 2): a tile one
+  # workgroup computes from its first to its last k step takes the PLSIN path; partial / fix-up tiles, parallel
+  # reductions and phantom cluster peers take the ordinary one. The large sizes have more tiles than workgroups, so one
+  # kernel runs whole tiles and split ones. With HalfPLR 1 / 2 a phantom cluster peer takes the PLSIN path too (its
+  # tensor_store_from_lds is skipped), so the cluster leaves the main loop together.
   ########################################
   # S0 StreamK HalfPLR 0: only whole tiles take the PLSIN path; PGR x shadow init x SourceSwap
   - - {OperationType: GEMM, DataType: F8, DestDataType: F8, ComputeDataType: s, HighPrecisionAccumulate: true, TransposeA: true,
@@ -522,3 +523,315 @@ BenchmarkProblems:
         - Exact: [520, 264, 3, 512]
         - Exact: [4096, 4096, 1, 512]
         - Exact: [4352, 4096, 1, 768]
+  # S5 StreamK HalfPLR 1 / 2 (no NLL: the main loop leaves one k step early on the PLSIN path, StinkyTofu copies the
+  # loop prefix into one PLSIN block per loop copy): shadow init x SourceSwap; K with the last k step in loop copy
+  # 2 / 0 / 1 (768 / 1024 / 1280 at DepthU 256), a single k step (256: ordinary path), a K tail, split tiles
+  - - {OperationType: GEMM, DataType: F8, DestDataType: F8, ComputeDataType: s, HighPrecisionAccumulate: true, TransposeA: true,
+      TransposeB: false, UseBeta: true, Batched: true, Activation: false, SupportUserArgs: true, UseBias: 0}
+    - InitialSolutionParameters: null
+      BenchmarkCommonParameters:
+      - KernelLanguage: [Assembly]
+      ForkParameters:
+      - UseSgprForGRO: [0]
+      - ForceDisableShadowInit: [true, false]
+      - TileProcessingStrategy: [StreamK]
+      - MatrixInstruction:
+        - [16, 16, 128, 1, 1, 8, 4, 2, 2]
+      - DepthU: [256]
+      - TDMInst: [3]
+      - HalfPLR: [1, 2]
+      - TDMIterateMode: [-1]
+      - TransposeLDS: [-1]
+      - LdsPadA: [-1]
+      - LdsPadB: [-1]
+      - LdsBlockSizePerPadA: [-1]
+      - LdsBlockSizePerPadB: [-1]
+      - LdsPadMXSA: [-1]
+      - LdsPadMXSB: [-1]
+      - LdsBlockSizePerPadMXSA: [-1]
+      - LdsBlockSizePerPadMXSB: [-1]
+      - LDSTrInst: [false]
+      - StaggerU: [0]
+      - ScheduleIterAlg: [4]
+      - PrefetchLocalRead: [1]
+      - PrefetchGlobalRead: [2]
+      - StoreRemapVectorWidth: [0]
+      - GlobalSplitU: [1]
+      - GlobalSplitUAlgorithm: [MultipleBuffer]
+      - GlobalReadVectorWidthA: [-1]
+      - GlobalReadVectorWidthB: [-1]
+      - VectorWidthA: [-1]
+      - VectorWidthB: [4]
+      - LDSSegmentInterleave: [1]
+      - LocalReadVectorWidth: [-1]
+      - 1LDSBuffer: [0]
+      - SourceSwap: [true, false]
+      - WorkGroupMapping: [1]
+      - StoreVectorWidth: [-1]
+      - NumElementsPerBatchStore: [16]
+      - GroupLoadStore: [true]
+      - InterleaveAlpha: [2]
+      - WavefrontSize: [32]
+      - ExpandPointerSwap: [false]
+      - CompactLoopStore: [false]
+      - PreloadKernArgs: [true]
+      - ClusterDim:
+        - [1, 1]
+      - InitCIterWmma: [1]
+      - SwInstructionPrefetch: [1]
+      - PrefetchGL2: [2]
+      - ClusterAIDMapping: [-2]
+      - LDSSegmentBRotate: [0]
+      - TDMStoreInst: [true]
+      - PostLoopStoreInNll: [true]
+      BenchmarkForkParameters: null
+      JoinParameters: null
+      BenchmarkJoinParameters: null
+      BenchmarkFinalParameters:
+      - ProblemSizes:
+        - Exact: [512, 512, 1, 768]
+        - Exact: [512, 512, 1, 1024]
+        - Exact: [512, 512, 1, 1280]
+        - Exact: [1024, 512, 1, 1000]
+        - Exact: [512, 512, 2, 512]
+        - Exact: [256, 128, 1, 256]
+        - Exact: [512, 509, 1, 512]
+        - Exact: [264, 136, 1, 768]
+        - Exact: [64, 512, 1, 1024]
+        - Exact: [512, 40, 1, 1280]
+        - Exact: [8, 8, 1, 256]
+        - Exact: [520, 264, 3, 512]
+        - Exact: [4096, 4096, 1, 512]
+        - Exact: [4352, 4096, 1, 768]
+        - Exact: [4096, 4352, 1, 1024]
+  # S6 S4 (LDSSegmentBRotate 1, ClusterDim 1x1) with HalfPLR 1 (one copy + store per SIMD pair; VectorWidthB 2 for an even nV), ClusterDim 1x1 and 2x2
+  - - {OperationType: GEMM, DataType: F8, DestDataType: F8, ComputeDataType: s, HighPrecisionAccumulate: true, TransposeA: true,
+      TransposeB: false, UseBeta: true, Batched: true, Activation: false, SupportUserArgs: true, UseBias: 0}
+    - InitialSolutionParameters: null
+      BenchmarkCommonParameters:
+      - KernelLanguage: [Assembly]
+      ForkParameters:
+      - UseSgprForGRO: [0]
+      - ForceDisableShadowInit: [true, false]
+      - TileProcessingStrategy: [StreamK]
+      - MatrixInstruction:
+        - [16, 16, 128, 1, 1, 8, 4, 2, 2]
+      - DepthU: [256]
+      - TDMInst: [3]
+      - HalfPLR: [1]
+      - TDMIterateMode: [-1]
+      - TransposeLDS: [-1]
+      - LdsPadA: [-1]
+      - LdsPadB: [-1]
+      - LdsBlockSizePerPadA: [-1]
+      - LdsBlockSizePerPadB: [-1]
+      - LdsPadMXSA: [-1]
+      - LdsPadMXSB: [-1]
+      - LdsBlockSizePerPadMXSA: [-1]
+      - LdsBlockSizePerPadMXSB: [-1]
+      - LDSTrInst: [false]
+      - StaggerU: [0]
+      - ScheduleIterAlg: [4]
+      - PrefetchLocalRead: [1]
+      - PrefetchGlobalRead: [2]
+      - StoreRemapVectorWidth: [0]
+      - GlobalSplitU: [1]
+      - GlobalSplitUAlgorithm: [MultipleBuffer]
+      - GlobalReadVectorWidthA: [-1]
+      - GlobalReadVectorWidthB: [-1]
+      - VectorWidthA: [-1]
+      - VectorWidthB: [2]
+      - LDSSegmentInterleave: [1]
+      - LocalReadVectorWidth: [-1]
+      - 1LDSBuffer: [0]
+      - SourceSwap: [true, false]
+      - WorkGroupMapping: [1]
+      - StoreVectorWidth: [-1]
+      - NumElementsPerBatchStore: [16]
+      - GroupLoadStore: [true]
+      - InterleaveAlpha: [2]
+      - WavefrontSize: [32]
+      - ExpandPointerSwap: [false]
+      - CompactLoopStore: [false]
+      - PreloadKernArgs: [true]
+      - ClusterDim:
+        - [1, 1]
+      - InitCIterWmma: [1]
+      - SwInstructionPrefetch: [1]
+      - PrefetchGL2: [2]
+      - ClusterAIDMapping: [-2]
+      - LDSSegmentBRotate: [1]
+      - TDMStoreInst: [true]
+      - PostLoopStoreInNll: [true]
+      BenchmarkForkParameters: null
+      JoinParameters: null
+      BenchmarkJoinParameters: null
+      BenchmarkFinalParameters:
+      - ProblemSizes:
+        - Exact: [512, 512, 1, 768]
+        - Exact: [512, 512, 1, 1024]
+        - Exact: [512, 512, 1, 1280]
+        - Exact: [1024, 512, 1, 1000]
+        - Exact: [512, 512, 2, 512]
+        - Exact: [256, 128, 1, 256]
+        - Exact: [512, 509, 1, 512]
+        - Exact: [264, 136, 1, 768]
+        - Exact: [64, 512, 1, 1024]
+        - Exact: [512, 40, 1, 1280]
+        - Exact: [8, 8, 1, 256]
+        - Exact: [520, 264, 3, 512]
+        - Exact: [4096, 4096, 1, 512]
+        - Exact: [4352, 4096, 1, 768]
+        - Exact: [4096, 4352, 1, 1024]
+  # S7 S3 (bias / activation / ScaleAlphaVec compiled in) with HalfPLR 1: plsin_ok reads the kernel-wide flag set in
+  # front of the persistent loop (plsinNoEpilogue); used at run time -> ordinary path
+  - - {OperationType: GEMM, DataType: F8, DestDataType: F8, ComputeDataType: s, HighPrecisionAccumulate: true, TransposeA: true,
+      TransposeB: false, UseBeta: true, Batched: true, Activation: true,
+      ActivationType: hipblaslt_all, SupportUserArgs: true, UseBias: 1, UseScaleAlphaVec: 1}
+    - InitialSolutionParameters: null
+      BenchmarkCommonParameters:
+      - KernelLanguage: [Assembly]
+      ForkParameters:
+      - UseSgprForGRO: [0]
+      - ForceDisableShadowInit: [true, false]
+      - TileProcessingStrategy: [StreamK]
+      - MatrixInstruction:
+        - [16, 16, 128, 1, 1, 8, 4, 2, 2]
+      - DepthU: [256]
+      - TDMInst: [3]
+      - HalfPLR: [1]
+      - TDMIterateMode: [-1]
+      - TransposeLDS: [-1]
+      - LdsPadA: [-1]
+      - LdsPadB: [-1]
+      - LdsBlockSizePerPadA: [-1]
+      - LdsBlockSizePerPadB: [-1]
+      - LdsPadMXSA: [-1]
+      - LdsPadMXSB: [-1]
+      - LdsBlockSizePerPadMXSA: [-1]
+      - LdsBlockSizePerPadMXSB: [-1]
+      - LDSTrInst: [false]
+      - StaggerU: [0]
+      - ScheduleIterAlg: [4]
+      - PrefetchLocalRead: [1]
+      - PrefetchGlobalRead: [2]
+      - StoreRemapVectorWidth: [0]
+      - GlobalSplitU: [1]
+      - GlobalSplitUAlgorithm: [MultipleBuffer]
+      - GlobalReadVectorWidthA: [-1]
+      - GlobalReadVectorWidthB: [-1]
+      - VectorWidthA: [-1]
+      - VectorWidthB: [4]
+      - LDSSegmentInterleave: [1]
+      - LocalReadVectorWidth: [-1]
+      - 1LDSBuffer: [0]
+      - SourceSwap: [true, false]
+      - WorkGroupMapping: [1]
+      - StoreVectorWidth: [-1]
+      - NumElementsPerBatchStore: [16]
+      - GroupLoadStore: [true]
+      - InterleaveAlpha: [2]
+      - WavefrontSize: [32]
+      - ExpandPointerSwap: [false]
+      - CompactLoopStore: [false]
+      - PreloadKernArgs: [true]
+      - ClusterDim:
+        - [1, 1]
+      - InitCIterWmma: [1]
+      - SwInstructionPrefetch: [1]
+      - PrefetchGL2: [2]
+      - ClusterAIDMapping: [-2]
+      - LDSSegmentBRotate: [0]
+      - TDMStoreInst: [true]
+      - PostLoopStoreInNll: [true]
+      BenchmarkForkParameters: null
+      JoinParameters: null
+      BenchmarkJoinParameters: null
+      BenchmarkFinalParameters:
+      - ProblemSizes:
+        - Exact: [512, 512, 1, 768]
+        - Exact: [1024, 512, 1, 1000]
+        - Exact: [264, 136, 1, 512]
+        - Exact: [520, 264, 3, 512]
+      - BiasTypeArgs: [s]
+      - ActivationArgs:
+        - - {Enum: none}
+        - - {Enum: relu}
+  # S8 S2 (ClusterDim 2x2) with HalfPLR 1 / 2: the whole cluster takes the PLSIN path, phantom peers skip only their
+  # tensor_store_from_lds; edge sizes and K with the last k step in each loop copy
+  - - {OperationType: GEMM, DataType: F8, DestDataType: F8, ComputeDataType: s, HighPrecisionAccumulate: true, TransposeA: true,
+      TransposeB: false, UseBeta: true, Batched: true, Activation: false, SupportUserArgs: true, UseBias: 0}
+    - InitialSolutionParameters: null
+      BenchmarkCommonParameters:
+      - KernelLanguage: [Assembly]
+      ForkParameters:
+      - UseSgprForGRO: [0]
+      - ForceDisableShadowInit: [true, false]
+      - TileProcessingStrategy: [StreamK]
+      - MatrixInstruction:
+        - [16, 16, 128, 1, 1, 8, 4, 2, 2]
+      - DepthU: [256]
+      - TDMInst: [3]
+      - HalfPLR: [1, 2]
+      - TDMIterateMode: [-1]
+      - TransposeLDS: [-1]
+      - LdsPadA: [-1]
+      - LdsPadB: [-1]
+      - LdsBlockSizePerPadA: [-1]
+      - LdsBlockSizePerPadB: [-1]
+      - LdsPadMXSA: [-1]
+      - LdsPadMXSB: [-1]
+      - LdsBlockSizePerPadMXSA: [-1]
+      - LdsBlockSizePerPadMXSB: [-1]
+      - LDSTrInst: [false]
+      - StaggerU: [0]
+      - ScheduleIterAlg: [4]
+      - PrefetchLocalRead: [1]
+      - PrefetchGlobalRead: [2]
+      - StoreRemapVectorWidth: [0]
+      - GlobalSplitU: [1]
+      - GlobalSplitUAlgorithm: [MultipleBuffer]
+      - GlobalReadVectorWidthA: [-1]
+      - GlobalReadVectorWidthB: [-1]
+      - VectorWidthA: [-1]
+      - VectorWidthB: [4]
+      - LDSSegmentInterleave: [1]
+      - LocalReadVectorWidth: [-1]
+      - 1LDSBuffer: [0]
+      - SourceSwap: [true, false]
+      - WorkGroupMapping: [1]
+      - StoreVectorWidth: [-1]
+      - NumElementsPerBatchStore: [16]
+      - GroupLoadStore: [true]
+      - InterleaveAlpha: [2]
+      - WavefrontSize: [32]
+      - ExpandPointerSwap: [false]
+      - CompactLoopStore: [false]
+      - PreloadKernArgs: [true]
+      - ClusterDim:
+        - [2, 2]
+      - InitCIterWmma: [1]
+      - SwInstructionPrefetch: [1]
+      - PrefetchGL2: [2]
+      - ClusterAIDMapping: [-2]
+      - LDSSegmentBRotate: [0]
+      - TDMStoreInst: [true]
+      - PostLoopStoreInNll: [true]
+      BenchmarkForkParameters: null
+      JoinParameters: null
+      BenchmarkJoinParameters: null
+      BenchmarkFinalParameters:
+      - ProblemSizes:
+        - Exact: [512, 512, 1, 768]
+        - Exact: [1024, 512, 1, 1000]
+        - Exact: [512, 512, 2, 512]
+        - Exact: [256, 128, 1, 256]
+        - Exact: [512, 509, 1, 512]
+        - Exact: [264, 136, 1, 512]
+        - Exact: [64, 512, 1, 512]
+        - Exact: [512, 40, 1, 512]
+        - Exact: [8, 8, 1, 256]
+        - Exact: [520, 264, 3, 512]
+        - Exact: [520, 264, 1, 768]
+        - Exact: [520, 264, 1, 1280]
+        - Exact: [1032, 776, 1, 1024]

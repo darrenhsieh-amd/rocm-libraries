@@ -13322,6 +13322,8 @@ class KernelWriterAssembly(KernelWriter):
     # FP32 to FP8 SR without v_prng_b32 needs RNDSeed sgpr preserved
     if kernel["ProblemType"]["DestDataType"].is8bitFloat() and kernel["ProblemType"]["StochasticRounding"] and not self.states.asmCaps["v_prng_b32"]:
       keptSgprs.append("RNDSeed")
+    if self.states.plsinNoEpilogueSgpr is not None:
+      keptSgprs.append("plsinNoEpilogue")  # PostLoopStoreInNll + HalfPLR + StreamK: every tile's plsin_ok reads it
     return keptSgprs
 
   def loadStoreSgprs(self, kernel, noSkipLoad=True):
