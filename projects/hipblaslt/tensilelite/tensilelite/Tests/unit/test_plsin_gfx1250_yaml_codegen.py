@@ -127,20 +127,30 @@ def _checkStreamK(kernel, name, source):
   ends with a long branch to the loop close (no s_endpgm, no cluster barrier), and the tile completion waits for the
   PLSIN path's TDM store before the next tile writes LDS."""
   cluster = any(d > 1 for d in kernel["ClusterDim"])
+  halfPlr = bool(kernel["HalfPLR"])
   for tag in re.findall(r"^label_Summation_End_PostLoopStore(\w*):", source, re.M):
     label = "label_Summation_End_PostLoopStore" + tag
     start = source.index(label + ":")
-    # the StreamK terms of plsin_ok sit right in front of the PLSIN path: phantom, parallel reduction, start, end
+    # the StreamK terms of plsin_ok sit right in front of the PLSIN path (HalfPLR: in the plsin_ok value in front of
+    # the main loop, as s_cselect folds): phantom, parallel reduction, start, end
     okStart = source.rindex("synchronizer?", 0, start)
     okCode = source[okStart:start]
     for term in ("does wg start tile?", "does wg finish tile?", "skTiles == 1 ?"):
       assert term in okCode, (name, label, term)
-    assert ("phantom tile?" in source[okStart - 400:okStart]) == cluster, (name, label)
-    # the split up to its end label: one store, or with B-rotate one per SIMD pair, each with its own long branch
-    path = source[start:source.index("label_PostLoopStore_End%s:" % tag, start)]
+    if halfPlr:
+      assert "fail unless the last part of the tile" in okCode and "counterL<=plsinExit" in okCode, (name, label)
+    # HalfPLR: no phantom term (the cluster leaves the loop together); the flush skips the phantom peer's store instead
+    assert ("phantom tile?" in source[okStart - 400:okStart]) == (cluster and not halfPlr), (name, label)
+    # the split up to its end label (HalfPLR: up to the next loop copy's block): one store, or with B-rotate one per
+    # SIMD pair, each with its own long branch
+    ends = [source.find("label_PostLoopStore_End%s:" % tag, start)]
+    if halfPlr:  # the copies' blocks share the end label; a block ends where the next one starts
+      ends += [source.find("label_PostLoopStore_End:", start), source.find("label_PostLoopStore_Copy", start + len(label))]
+    path = source[start:min(e for e in ends if e >= 0)]
     pairs = 2 if "label_PostLoopStore_End_Odd%s:" % tag in path else 1
     assert "s_endpgm" not in path and path.count("branch to label_PersistentLoopClose") == pairs, (name, label)
     assert not re.search(r"s_barrier_(signal|wait) -3", path), (name, label)
+    assert path.count("phantom tiles skip the TDM store") == (pairs if cluster and halfPlr else 0), (name, label)
   close = source.index("label_PersistentLoopClose:")
   assert "PostLoopStoreInNll: the TDM store is done with the staged tile" in source[close:close + 400], name
 

@@ -793,6 +793,11 @@ def emitTDMStoreFlush(gwb) -> Module:
       module.add(kw._syncThreads(gwb.kernel, "%s: %s" % (PLSIN_KEPT_BARRIER, comment) if keep else comment))
       module.add(_skipTest(gwb, sizeJ, tmp))
       module.add(SCBranchSCC1(labelName=skipStore.getLabelName(), comment="skip the store"))
+      if prep and gwb.kernel["HalfPLR"] and persistentSpatialCluster(gwb.kernel):
+        # PostLoopStoreInNll + HalfPLR: a phantom cluster peer takes the PLSIN path with its cluster (no phantom term in
+        # plsin_ok, so the peers leave the main loop together); it computes and stages, and skips the store here.
+        module.add(SCmpEQU32(src0=sgpr("PersistentPhantomTile"), src1=0, comment="phantom tile?"))
+        module.add(SCBranchSCC0(labelName=skipStore.getLabelName(), comment="phantom tiles skip the TDM store"))
       module.add(tdm.issueStore(group0.idx, group1.idx, tensor=tdmStoreModifiers(kw.states.asmCaps, gwb.kernel)))
       if _storeWaitNeeded(gwb.kernel):
         module.add(SWaitTensorcnt(tensorcnt=0, comment="wait for the TDM store"))
