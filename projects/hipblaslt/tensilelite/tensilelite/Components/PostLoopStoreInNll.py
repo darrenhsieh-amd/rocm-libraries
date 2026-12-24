@@ -1228,6 +1228,7 @@ def plsinHplrInit(writer, kernel):
     sCopy = writer.sgprPool.checkOut(1, "plsinLastCopy", preventOverflow=False)
   writer.states.plsinIterSgpr = sExit
   writer.states.plsinHplrCopySgpr = sCopy
+  writer.states.plsinHplrExitSgprIdx = sExit
   writer.states.plsinHplrPrefixWmmas = 0
   writer.states.plsinHplrMac = {}
   module = Module("PostLoopStore HalfPLR loop exit")

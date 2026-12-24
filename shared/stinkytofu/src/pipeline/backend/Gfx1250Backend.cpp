@@ -350,7 +350,18 @@ bool buildGfx1250Pipeline(ModulePassManager& mpm, StinkyAsmModule& module, const
             pm.addPass(createTDMLoadWaveSyncPass());
         }
 
-        pm.addPass(createRegionClonePass(moduleOptions.CloneList));
+        // PostLoopStoreInNll + HalfPLR: a single k step jumps from the InitC clone into loop copy
+        // 0's PLSIN block (the first of PostLoopPrefixInsertLabel).
+        PostLoopSingleStepSpec singleStep;
+        if (moduleOptions.PostLoopWeaveExitSgpr >= 0 &&
+            moduleOptions.PostLoopLoopCounterSgpr >= 0 && moduleOptions.PostLoopPrefixWmmas > 0) {
+            const std::string& blocks = moduleOptions.PostLoopPrefixInsertLabel;
+            singleStep.loopLabel = moduleOptions.PostLoopPrefixStartLabel;
+            singleStep.blockLabel = blocks.substr(0, blocks.find(','));
+            singleStep.exitSgpr = moduleOptions.PostLoopWeaveExitSgpr;
+            singleStep.counterSgpr = moduleOptions.PostLoopLoopCounterSgpr;
+        }
+        pm.addPass(createRegionClonePass(moduleOptions.CloneList, singleStep));
 
         // Register allocation (lift to SSA, colour, report, rewrite if Apply mode).
         addRegisterAllocationPasses(pm, module);

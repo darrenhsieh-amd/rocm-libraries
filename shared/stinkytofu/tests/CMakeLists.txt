@@ -137,6 +137,7 @@ set(UNIT_ASM_TEST_FILES
     unit/asm/HWModelTest.cpp
     unit/asm/SchedulingKnobHeuristicsTest.cpp
     unit/asm/PostLoopPrefixClonePassTest.cpp
+    unit/asm/RegionCloneSingleStepTest.cpp
 )
 
 # High-Level IR Tests
