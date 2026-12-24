@@ -179,6 +179,8 @@
     X(TensorLoadWmmaSpace, int, -1) /* <0 unset; 0 = off; >0 = WMMA windows of exclusive space */  \
     X(TensorLoadDsLoadGapCycles, int, -1) /* <0 unset; 0 = off; >0 = extra gap cycles */           \
     X(SwInstructionPrefetchEntryWindowBytes, int, 0)                                               \
+    X(PostLoopWeaveExitSgpr, int, -1)   /* PLSIN HalfPLR exit SGPR; < 0 = no single-step jump */   \
+    X(PostLoopLoopCounterSgpr, int, -1) /* PLSIN HalfPLR LoopCounterL SGPR */                      \
     X(VgprMsbUnusedSlotsDontCare, bool, true)
 
 namespace stinkytofu {

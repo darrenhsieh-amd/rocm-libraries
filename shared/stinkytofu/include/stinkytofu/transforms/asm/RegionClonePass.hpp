@@ -4,6 +4,7 @@
 #pragma once
 
 #include <memory>
+#include <string>
 #include <vector>
 
 #include "stinkytofu/Export.hpp"
@@ -31,6 +32,23 @@ class Pass;
 /// PreservedAnalyses::none(); a CFGBuilder pass should run after.
 ///
 /// Empty cloneList -> no-op.
-STINKYTOFU_EXPORT std::unique_ptr<Pass> createRegionClonePass(std::vector<CloneSpec> cloneList);
+///
+/// `singleStep` (PostLoopStoreInNll + HalfPLR): when set, the InitCIterWmma clone of the loop at
+/// `loopLabel` also gets a branch for a workgroup with a single k step that takes the PLSIN path
+/// (`counterSgpr`, LoopCounterL, vs the `exitSgpr` the loop exit tests use). It goes from the
+/// clone's tail into PLSIN block `blockLabel` right after the block's copy of the clone's last
+/// WMMA, so the rest of that k step runs in the block. The branch is added only when the block's
+/// copy matches the clone instruction for instruction, the block expects at least as many memory
+/// ops in flight, and nothing the clone wrote on its own is read past the join; otherwise the
+/// kernel keeps the ordinary path.
+struct PostLoopSingleStepSpec {
+    std::string loopLabel;
+    std::string blockLabel;
+    int exitSgpr = -1;
+    int counterSgpr = -1;
+};
+
+STINKYTOFU_EXPORT std::unique_ptr<Pass> createRegionClonePass(
+    std::vector<CloneSpec> cloneList, PostLoopSingleStepSpec singleStep = {});
 
 }  // namespace stinkytofu

@@ -13,8 +13,9 @@ BenchmarkProblems:
   ########################################
   # PostLoopStoreInNll: the D store is interleaved into the WMMAs of the last k step (gfx1250). Every configuration
   # below gives a PLSIN kernel (test_plsin_gfx1250_yaml_codegen.py checks it). Every group stores D with TDMStoreInst,
-  # which bounds edge tiles, so they take the PLSIN path too. A K tail (and, with HalfPLR 1 / 2, a single k step)
-  # takes the ordinary store path at run time.
+  # which bounds edge tiles, so they take the PLSIN path too. A K tail takes the ordinary store path at run time. With
+  # HalfPLR 1 / 2 a single k step (K <= DepthU) runs in StinkyTofu's InitC clone, which jumps into PLSIN block 0 where
+  # that is safe (RegionClonePass checks it per kernel); otherwise it takes the ordinary store path.
   ########################################
   # G0 HalfPLR 0 (NLL), fp8 MT256x128: PGR x shadow init (on: OptNLL with its own PLSIN split) x SourceSwap
   - - {OperationType: GEMM, DataType: F8, DestDataType: F8, ComputeDataType: s, HighPrecisionAccumulate: true, TransposeA: true,
@@ -828,6 +829,7 @@ BenchmarkProblems:
         - Exact: [520, 264, 1, 1000]
         - Exact: [512, 512, 2, 1024]
         - Exact: [256, 256, 1, 256]
+        - Exact: [256, 256, 1, 200]
   # G14 bf16 in / out, HalfPLR 1, B-rotate
   - - {OperationType: GEMM, DataType: b, DestDataType: b, ComputeDataType: s, HighPrecisionAccumulate: true, TransposeA: true,
       TransposeB: false, UseBeta: true, Batched: true, Activation: false, SupportUserArgs: true, UseBias: 0}
@@ -960,6 +962,7 @@ BenchmarkProblems:
         - Exact: [520, 264, 1, 1000]
         - Exact: [512, 512, 2, 512]
         - Exact: [256, 256, 1, 128]
+        - Exact: [256, 256, 1, 100]
   # G16 fp8 in, f32 out (2 stores per WMMA), HalfPLR 1
   - - {OperationType: GEMM, DataType: F8, DestDataType: s, ComputeDataType: s, HighPrecisionAccumulate: true, TransposeA: true,
       TransposeB: false, UseBeta: true, Batched: true, Activation: false, SupportUserArgs: true, UseBias: 0}

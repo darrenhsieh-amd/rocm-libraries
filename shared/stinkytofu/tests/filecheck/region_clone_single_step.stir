@@ -1,0 +1,45 @@
+# RUN: %stinkytofu-opt --arch gfx1250 %s --CFGBuilderPass --RegionClonePass=label_PostLoopStore_Shared,5,14 --print-output
+#
+# RegionClonePass, PostLoopStoreInNll + HalfPLR single k step (args: PLSIN block 0, exit SGPR s5,
+# LoopCounterL s14). The InitC clone of label_LoopBeginL runs sub-iteration 0 (two chain heads);
+# label_PostLoopStore_Shared starts with the same two WMMAs and ds_load (PostLoopPrefixClonePass's
+# copy). With one k step and the PLSIN exit (s14 - 1 < s5) the clone jumps into the block right
+# after its copy of the clone's last WMMA, label_PostLoopStore_Shared_SingleStep.
+# The clone decrements LoopCounterL, so the test is s_cmp_lt_u32; SCC is dead past the clone's branch
+# back into the loop, so nothing keeps it.
+#
+# CHECK-LABEL: ^label_InitCIterWmma_label_LoopBeginL_0:
+# CHECK: s14 = "st.s_sub_u32"(s14, 1)
+# CHECK: v[24:31] = "st.v_wmma_f32_16x16x32_bf16"(v[40:47], v[32:39], 0)
+# CHECK-NOT: s_cselect_b32
+# CHECK-NEXT: SCC0 = "st.s_cmp_lt_u32"(s14, s5)
+# CHECK-NEXT: "st.s_cbranch_scc1"(label_PostLoopStore_Shared_SingleStep)
+# CHECK-NEXT: "st.s_branch"(label_InitCIterWmma_target_0)
+# CHECK-LABEL: ^label_PostLoopStore_Shared:
+# CHECK: v[0:7] = "st.v_wmma_f32_16x16x32_bf16"(v[8:15], v[16:23], v[0:7])
+# CHECK-NEXT: v[24:31] = "st.v_wmma_f32_16x16x32_bf16"(v[40:47], v[32:39], v[24:31])
+# CHECK: ^label_PostLoopStore_Shared_SingleStep:
+# CHECK-NEXT: v[0:7] = "st.v_wmma_f32_16x16x32_bf16"(v[100:107], v[16:23], v[0:7])
+
+pre_loop:
+  s5 = "st.s_mov_b32"(1) { issueCycles = 1, latencyCycles = 1 }
+label_LoopBeginL:
+  v[100:103] = "st.ds_load_b128"(v200) { issueCycles = 1, latencyCycles = 56, mod.ds = { na = 1, offset = 64, gds = false }, mod.memtoken = { tokens = [0] } }
+  v[0:7] = "st.v_wmma_f32_16x16x32_bf16"(v[8:15], v[16:23], v[0:7]) { issueCycles = 8, latencyCycles = 16, mod.mfma = { reuseA = false, reuseB = false } }
+  s14 = "st.s_sub_u32"(s14, 1) { issueCycles = 1, latencyCycles = 1 }
+  v[24:31] = "st.v_wmma_f32_16x16x32_bf16"(v[40:47], v[32:39], v[24:31]) { issueCycles = 8, latencyCycles = 16, mod.mfma = { reuseA = false, reuseB = false } }
+  v[0:7] = "st.v_wmma_f32_16x16x32_bf16"(v[100:107], v[16:23], v[0:7]) { issueCycles = 8, latencyCycles = 16, mod.mfma = { reuseA = false, reuseB = false } }
+  SCC0 = "st.s_cmp_le_u32"(s14, s5) { issueCycles = 1, latencyCycles = 1 }
+  "st.s_cbranch_scc1"(label_LoopEndL, SCC0) { issueCycles = 1, latencyCycles = 1 }
+  "st.s_branch"(label_LoopBeginL) { issueCycles = 1, latencyCycles = 1 }
+label_LoopEndL:
+  SCC1 = "st.s_cmp_eq_u32"(s14, 0) { issueCycles = 1, latencyCycles = 1 }
+  "st.s_cbranch_scc1"(label_PostLoopStore_End, SCC1) { issueCycles = 1, latencyCycles = 1 }
+label_PostLoopStore_Shared:
+  v[100:103] = "st.ds_load_b128"(v200) { issueCycles = 1, latencyCycles = 56, mod.ds = { na = 1, offset = 64, gds = false }, mod.memtoken = { tokens = [1048576] } }
+  v[0:7] = "st.v_wmma_f32_16x16x32_bf16"(v[8:15], v[16:23], v[0:7]) { issueCycles = 8, latencyCycles = 16, mod.mfma = { reuseA = false, reuseB = false } }
+  v[24:31] = "st.v_wmma_f32_16x16x32_bf16"(v[40:47], v[32:39], v[24:31]) { issueCycles = 8, latencyCycles = 16, mod.mfma = { reuseA = false, reuseB = false } }
+  v[0:7] = "st.v_wmma_f32_16x16x32_bf16"(v[100:107], v[16:23], v[0:7]) { issueCycles = 8, latencyCycles = 16, mod.mfma = { reuseA = false, reuseB = false } }
+  "st.s_branch"(label_PostLoopStore_End) { issueCycles = 1, latencyCycles = 1 }
+label_PostLoopStore_End:
+  "st.s_endpgm"() { issueCycles = 1, latencyCycles = 1 }

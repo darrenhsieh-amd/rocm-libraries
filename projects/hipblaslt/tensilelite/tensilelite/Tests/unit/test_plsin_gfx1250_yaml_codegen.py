@@ -97,6 +97,8 @@ def test_every_plsin_gfx1250_configuration_generates(config, index):
     _checkPlsinStores(kernel, (config, index, name), source)
     if kernel["TileProcessingStrategy"] == "StreamK":
       _checkStreamK(kernel, (config, index, name), source)
+    if kernel["HalfPLR"]:
+      _checkSingleStep(kernel, (config, index, name), source, required=config == "plsin_gfx1250.yaml")
     # the TDM store bounds the D store to D per tile, so edge tiles take the PLSIN path too
     assert kernel["TDMStoreInst"] and not _EDGE_TERM.findall(source), (config, index, name)
     if kernel["LDSSegmentBRotate"]:
@@ -120,6 +122,27 @@ def test_every_plsin_gfx1250_configuration_generates(config, index):
       built = store.count("set type field to 2(image)")
       assert built == (0 if pair else 1), (config, index, name, opt, pair, built)
       assert pair or store.index("set type field to 2(image)") < store.index("// stage D element"), (config, index, name, opt)
+
+
+_WMMA = re.compile(r"^v_wmma\w*", re.M)
+
+
+def _checkSingleStep(kernel, name, source, required):
+  """HalfPLR: a single k step leaves the InitC clone (StinkyTofu, sub-iteration 0) for PLSIN block 0, right after the
+  block's copy of the clone's last WMMA (RegionClonePass adds the jump only where that is safe; every kernel of
+  plsin_gfx1250.yaml qualifies). The clone and the block run the same WMMAs up to the join, so none runs twice."""
+  join = "label_PostLoopStore_Shared_SingleStep"
+  if kernel["InitCIterWmma"] != 1 or (join + ":") not in source:
+    assert not required or kernel["InitCIterWmma"] != 1, (name, "no single k step jump")
+    assert ("s_cbranch_scc1 " + join) not in source, name
+    return
+  clone = source.index("label_InitCIterWmma_label_LoopBeginL_0:")
+  tail = source.index("s_branch label_InitCIterWmma_target_0", clone)
+  assert ("s_cbranch_scc1 " + join) in source[clone:tail], name
+  block = source.index("label_PostLoopStore_Shared:")
+  joinAt = source.index(join + ":")
+  assert block < joinAt < source.index("label_PostLoopStore_Copy1:"), name
+  assert len(_WMMA.findall(source[clone:tail])) == len(_WMMA.findall(source[block:joinAt])), name
 
 
 def _checkStreamK(kernel, name, source):

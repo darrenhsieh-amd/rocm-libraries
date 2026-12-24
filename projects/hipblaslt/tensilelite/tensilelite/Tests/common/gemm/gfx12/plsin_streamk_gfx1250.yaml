@@ -525,7 +525,7 @@ BenchmarkProblems:
         - Exact: [4352, 4096, 1, 768]
   # S5 StreamK HalfPLR 1 / 2 (no NLL: the main loop leaves one k step early on the PLSIN path, StinkyTofu copies the
   # loop prefix into one PLSIN block per loop copy): shadow init x SourceSwap; K with the last k step in loop copy
-  # 2 / 0 / 1 (768 / 1024 / 1280 at DepthU 256), a single k step (256: ordinary path), a K tail, split tiles
+  # 2 / 0 / 1 (768 / 1024 / 1280 at DepthU 256), a single k step (256: InitC clone into the PLSIN block), a K tail, split tiles
   - - {OperationType: GEMM, DataType: F8, DestDataType: F8, ComputeDataType: s, HighPrecisionAccumulate: true, TransposeA: true,
       TransposeB: false, UseBeta: true, Batched: true, Activation: false, SupportUserArgs: true, UseBias: 0}
     - InitialSolutionParameters: null

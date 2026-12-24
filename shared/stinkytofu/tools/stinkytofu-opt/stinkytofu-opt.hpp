@@ -328,9 +328,19 @@ const std::vector<PassInfo> availablePasses = {
     {"InsertCoexecHazardPass", [](const auto&) { return createInsertCoexecHazardPass(); }},
     {"WmmaInPlaceAccumulationCheckPass",
      [](const auto&) { return createWmmaInPlaceAccumulationCheckPass(); }},
+    // --RegionClonePass=<PLSIN block label>,<exit SGPR>,<LoopCounterL SGPR> adds the single k step
+    // jump (PostLoopStoreInNll + HalfPLR) from the InitC clone of label_LoopBeginL.
     {"RegionClonePass",
-     [](const auto&) {
-         return createRegionClonePass({CloneSpec{"InitCIterWmma", "label_LoopBeginL"}});
+     [](const std::vector<std::string>& args) {
+         PostLoopSingleStepSpec singleStep;
+         if (args.size() == 3) {
+             singleStep.loopLabel = "label_LoopBeginL";
+             singleStep.blockLabel = args[0];
+             singleStep.exitSgpr = std::stoi(args[1]);
+             singleStep.counterSgpr = std::stoi(args[2]);
+         }
+         return createRegionClonePass({CloneSpec{"InitCIterWmma", "label_LoopBeginL"}},
+                                      singleStep);
      }},
 };
 
