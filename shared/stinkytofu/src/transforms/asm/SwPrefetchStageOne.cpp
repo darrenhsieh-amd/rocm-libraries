@@ -5,14 +5,17 @@
 //
 // Conditions are kept in disjunctive normal form over a few variables, each evaluated at the
 // window with one scalar compare: plsinExit != 0 (W), lastCopy == v (LC, one value per loop
-// copy), LoopCounterL == 1 (N1), and the branches' own compares when their operands hold the
-// same values at the window. A condition the window cannot evaluate is "unknown"; a node whose
+// copy), LoopCounterL == 1 (N1), and the branches' own compares (GSU, beta, edge tile, ...),
+// repeated at the window with the SALUs computing their operands when every SGPR those read
+// holds the same value there. A condition the window cannot evaluate is "unknown"; a node whose
 // reach depends on one gets no stage one.
 
 #include <algorithm>
 #include <cstring>
 #include <functional>
+#include <limits>
 #include <map>
+#include <optional>
 #include <ostream>
 #include <set>
 #include <string>
@@ -40,6 +43,10 @@ constexpr int kLinesPerPrefetch = static_cast<int>(kSwPrefetchSpacingBytes / kLi
 constexpr size_t kMaxCubes = 64;
 /// Compares + selects per node prefetch; past it the node gets no stage one.
 constexpr int kMaxLiteralsPerPrefetch = 24;
+/// SALUs a compare may need repeated in front of it at the window.
+constexpr size_t kMaxRecomputeSalus = 12;
+/// Addressable SGPRs on gfx1250 (rocisa MaxSgpr); new select registers stay below it.
+constexpr uint32_t kMaxSgprs = 106;
 
 // ------------------------------------------------------------------------------------------
 // Conditions
@@ -203,6 +210,58 @@ bool isScalarCompare(const StinkyInstruction& inst) {
            std::strncmp(desc->mnemonic, "s_bitcmp", 8) == 0;
 }
 
+std::string mnemonic(const StinkyInstruction& inst) {
+    const HwInstDesc* d = inst.getHwInstDesc();
+    return d && d->mnemonic ? d->mnemonic : "?";
+}
+
+bool isSgprOrPair(const StinkyRegister& r) {
+    return r.isRegister() && r.reg.type == RegType::S &&
+           (r.reg.num == 1 || (r.reg.num == 2 && r.reg.idx % 2 == 0));
+}
+
+/// Scratch for the SGPRs \p chain writes: one per SGPR, one aligned pair per pair group (an even
+/// SGPR and the next one, written and read as a pair somewhere in the chain). Slot = single
+/// index, or pair index | kPairSlot (+ 1 for the odd half). Empty when a pair read mixes a
+/// written half with an unwritten one.
+constexpr int kPairSlot = 1 << 16;
+struct ScratchMap {
+    std::unordered_map<uint32_t, int> slot;  // written SGPR -> slot
+    int singles = 0;
+    int pairs = 0;
+};
+std::optional<ScratchMap> mapScratch(const std::vector<const StinkyInstruction*>& chain) {
+    std::set<uint32_t> written;
+    for (size_t i = 0; i + 1 < chain.size(); ++i)
+        for (const StinkyRegister& r : chain[i]->getDestRegs())
+            if (r.isRegister() && r.reg.type == RegType::S)
+                for (uint32_t k = 0; k < r.reg.num; ++k) written.insert(r.reg.idx + k);
+    std::set<uint32_t> pairGroups;  // even SGPR
+    std::set<uint32_t> seen;
+    for (const StinkyInstruction* inst : chain) {
+        for (const StinkyRegister& r : inst->getSrcRegs()) {
+            if (!r.isRegister() || r.reg.type != RegType::S || r.reg.num != 2) continue;
+            if (seen.count(r.reg.idx) != seen.count(r.reg.idx + 1)) return std::nullopt;
+            if (written.count(r.reg.idx) || written.count(r.reg.idx + 1))
+                pairGroups.insert(r.reg.idx);
+        }
+        for (const StinkyRegister& r : inst->getDestRegs())
+            if (r.isRegister() && r.reg.type == RegType::S) {
+                for (uint32_t k = 0; k < r.reg.num; ++k) seen.insert(r.reg.idx + k);
+                if (r.reg.num == 2) pairGroups.insert(r.reg.idx);
+            }
+    }
+    ScratchMap m;
+    for (uint32_t even : pairGroups) {
+        m.slot[even] = kPairSlot | m.pairs << 1;
+        m.slot[even + 1] = kPairSlot | (m.pairs << 1 | 1);
+        ++m.pairs;
+    }
+    for (uint32_t idx : written)
+        if (pairGroups.count(idx & ~1u) == 0) m.slot[idx] = m.singles++;
+    return m;
+}
+
 /// Instruction position helpers over one function.
 struct Positions {
     explicit Positions(Function& func) {
@@ -295,8 +354,12 @@ bool unwrittenBetween(StinkyInstruction* from, StinkyInstruction* to, const RegU
 /// latest writer is a SALU, an SMEM load behind an s_wait_kmcnt 0, or a SALU / SMEM reads the
 /// unit first (the waits in front of that read already cover it). A path that reaches the kernel
 /// entry or comes back around a loop adds nothing.
-bool readyAt(StinkyInstruction* window, const RegUnit& unit) {
+/// Readiness of \p unit at \p window: Ready, AfterKmWait (an SMEM load on some path has no
+/// s_wait_kmcnt 0 behind it yet), or No.
+enum class Readiness { Ready, AfterKmWait, No };
+Readiness readinessAt(StinkyInstruction* window, const RegUnit& unit) {
     std::set<std::pair<BasicBlock*, bool>> seen;
+    bool needsWait = false;
     const std::function<bool(BasicBlock*, IRBase*, bool)> walk = [&](BasicBlock* bb, IRBase* node,
                                                                      bool sawKmWait) {
         for (; node != nullptr; node = node->getPrev()) {
@@ -308,7 +371,10 @@ bool readyAt(StinkyInstruction* window, const RegUnit& unit) {
                 sawKmWait = true;
             if (writesUnit(*inst, unit)) {
                 if (isScalarALU(*inst)) return true;
-                if (isSMemLoad(*inst)) return sawKmWait;
+                if (isSMemLoad(*inst)) {
+                    needsWait = needsWait || !sawKmWait;
+                    return true;
+                }
                 return false;
             }
             if (readsUnit(*inst, unit) && (isScalarALU(*inst) || isSMemLoad(*inst))) return true;
@@ -319,7 +385,12 @@ bool readyAt(StinkyInstruction* window, const RegUnit& unit) {
         }
         return true;
     };
-    return walk(window->getParent(), window->getPrev(), false);
+    if (!walk(window->getParent(), window->getPrev(), false)) return Readiness::No;
+    return needsWait ? Readiness::AfterKmWait : Readiness::Ready;
+}
+
+bool readyAt(StinkyInstruction* window, const RegUnit& unit) {
+    return readinessAt(window, unit) == Readiness::Ready;
 }
 
 // ------------------------------------------------------------------------------------------
@@ -327,12 +398,20 @@ bool readyAt(StinkyInstruction* window, const RegUnit& unit) {
 
 /// Opaque: a branch the window cannot evaluate. It only lets both arms of the branch join back to
 /// what reached the branch; a condition still holding one gives no stage one.
-enum class VarKind { Exit, LastCopy, OneStep, Compare, Opaque };
+/// PerWave: a branch on the wave id (from vgprSerial): the waves of a workgroup take both arms and
+/// share the instruction cache, so it counts as both ways even at a node entry.
+enum class VarKind { Exit, LastCopy, OneStep, Compare, Opaque, PerWave };
 
 struct Var {
     VarKind kind;
     int domain = 2;
-    const StinkyInstruction* compare = nullptr;  // Compare: evaluated as is; Opaque: the key
+    const StinkyInstruction* compare = nullptr;  // Compare: the compare; Opaque: the key
+    /// Compare: the SALUs computing its operands, repeated at the window into scratch SGPRs.
+    std::vector<const StinkyInstruction*> slice;
+    std::string key;  // Compare: same key, same value at the window
+    int scratch = 0;  // Compare: scratch SGPRs the slice needs, past the pairs
+    int pairs = 0;    // Compare: scratch SGPR pairs the slice needs
+    bool kmWait = false;  // Compare: an operand may still be in flight from an SMEM load
 };
 
 struct Window {
@@ -417,9 +496,11 @@ class StageOnePlanner {
                readyAt(window_.wait, unit);
     }
     std::vector<std::pair<StinkyInstruction*, IRBase*>> applyHoist();
+    StinkyInstruction* movableSccDef(StinkyInstruction* def) const;
     void undoHoist(const std::vector<std::pair<StinkyInstruction*, IRBase*>>& moved);
     void setUpVars();
     Cond compareCond(StinkyInstruction* def);
+    std::optional<Var> recompute(StinkyInstruction* def, bool* perWave);
     Cond opaque(const StinkyInstruction* key);
     bool hasOpaque(const Cond& c) const;
     Cond dropOpaque(const Cond& c) const;
@@ -670,24 +751,145 @@ Cond StageOnePlanner::compareCond(StinkyInstruction* def) {
             return algebra_.andCond(Cond::Literal(varExit_, 1), Cond::Literal(varOneStep_, 1));
         }
     }
-    // A compare the window can repeat: every register operand an SGPR it already holds.
-    for (const StinkyRegister& r : srcs) {
-        if (!r.isRegister()) continue;
-        if (r.reg.type != RegType::S || isPseudoReg(r)) return opaque(def);
-        bool ok = true;
-        forEachUnit({r}, [&](const RegUnit& u) {
-            ok = ok && ready(u) && unwrittenBetween(window_.wait, def, u, &hoistSet_);
-        });
-        if (!ok) return opaque(def);
+    bool perWave = false;
+    std::optional<Var> v = recompute(def, &perWave);
+    if (perWave) {
+        for (size_t i = 0; i < vars_.size(); ++i)
+            if (vars_[i].kind == VarKind::PerWave && vars_[i].compare == def)
+                return Cond::Literal(static_cast<int>(i), 1);
+        return Cond::Literal(addVar(Var{VarKind::PerWave, 2, def}), 1);
     }
-    for (size_t i = 0; i < vars_.size(); ++i) {
-        const Var& v = vars_[i];
-        if (v.kind != VarKind::Compare || v.compare->getUnifiedOpcode() != op) continue;
-        const auto& other = v.compare->getSrcRegs();
-        if (other.size() == srcs.size() && std::equal(other.begin(), other.end(), srcs.begin()))
+    if (!v) return opaque(def);
+    for (size_t i = 0; i < vars_.size(); ++i)
+        if (vars_[i].kind == VarKind::Compare && vars_[i].key == v->key)
             return Cond::Literal(static_cast<int>(i), 1);
+    return Cond::Literal(addVar(std::move(*v)), 1);
+}
+
+/// A compare the window can repeat: \p def and the SALUs computing its operands (in its block, then
+/// up through single predecessors), when everything else they read is an SGPR holding the same
+/// value at the window. The SALUs write scratch SGPRs there, so nothing they wrote here changes.
+/// \p perWave: the operands come from the wave id instead (v_readfirstlane of vgprSerial).
+std::optional<Var> StageOnePlanner::recompute(StinkyInstruction* def, bool* perWave) {
+    std::vector<const StinkyInstruction*> chain{def};  // backwards for now
+    std::vector<RegUnit> live;
+    bool ok = true;
+    const auto reject = [&](const std::string& why) -> std::optional<Var> {
+        const auto* c = def->getModifier<CommentData>();
+        log("cannot repeat " + mnemonic(*def) + (c ? "(" + c->comment + ")" : "") +
+            " at the window: " + why);
+        return std::nullopt;
+    };
+    const auto addReads = [&](const StinkyInstruction& inst) {
+        for (const StinkyRegister& r : inst.getSrcRegs()) {
+            if (!r.isRegister()) continue;
+            if (r.reg.type == RegType::SCC) {
+                live.push_back(kSccUnit);
+                continue;
+            }
+            if (r.reg.type != RegType::S || isPseudoReg(r)) ok = false;
+            forEachUnit({r}, [&](const RegUnit& u) { live.push_back(u); });
+        }
+        if (inst.is(InstFlag::IF_ImplicitReadSCC)) live.push_back(kSccUnit);
+    };
+    addReads(*def);
+    BasicBlock* bb = def->getParent();
+    std::unordered_set<BasicBlock*> seen{bb};
+    for (IRBase* node = def->getPrev(); ok;) {
+        if (node == nullptr) {
+            // Up into the only predecessor, if any (not past the window's block).
+            std::unordered_set<BasicBlock*> preds(bb->getPredecessors().begin(),
+                                                  bb->getPredecessors().end());
+            if (live.empty() || preds.size() != 1 || bb == window_.bb) break;
+            bb = *preds.begin();
+            if (bb == window_.bb || mainLoop_.count(bb) != 0 || !seen.insert(bb).second) break;
+            node = bb->empty() ? nullptr : bb->rbegin().getNodePtr();
+            if (node == nullptr) continue;
+        }
+        auto* inst = dyn_cast<StinkyInstruction>(node);
+        node = node->getPrev();
+        if (inst == nullptr || isPseudoInst(inst)) continue;
+        if (std::none_of(live.begin(), live.end(),
+                         [&](const RegUnit& u) { return writesUnit(*inst, u); }))
+            continue;
+        if (inst->getUnifiedOpcode() == GFX::v_readfirstlane_b32 && !inst->getSrcRegs().empty() &&
+            inst->getSrcRegs()[0].getSymbolicName() == "vgprSerial") {
+            *perWave = true;
+            return std::nullopt;
+        }
+        if (!isScalarALU(*inst)) return reject(mnemonic(*inst) + " computes an operand");
+        if (chain.size() > kMaxRecomputeSalus) return reject("more than 12 SALUs");
+        for (const StinkyRegister& d : inst->getDestRegs())
+            if (d.isRegister() && d.reg.type != RegType::SCC && !isSgprOrPair(d))
+                return reject(mnemonic(*inst) + " writes more than an SGPR pair");
+        live.erase(std::remove_if(live.begin(), live.end(),
+                                  [&](const RegUnit& u) { return writesUnit(*inst, u); }),
+                   live.end());
+        chain.push_back(inst);
+        addReads(*inst);
     }
-    return Cond::Literal(addVar(Var{VarKind::Compare, 2, def}), 1);
+    if (!ok) return reject("reads a VGPR or a pseudo register");
+    std::reverse(chain.begin(), chain.end());
+    const std::optional<ScratchMap> scratch = mapScratch(chain);
+    if (!scratch) return reject("reads half of an SGPR pair it writes");
+    bool kmWait = false;
+    const auto leafWhy = [&](const RegUnit& u) -> const char* {
+        if (u == kSccUnit) return "SCC from before";
+        const Readiness r = ready(u) ? Readiness::Ready : readinessAt(window_.wait, u);
+        if (r == Readiness::No) return "not ready";
+        std::unordered_set<const StinkyInstruction*> skip(hoistSet_.begin(), hoistSet_.end());
+        skip.insert(chain.begin(), chain.end());
+        if (!unwrittenBetween(window_.wait, def, u, &skip)) return "rewritten";
+        kmWait = kmWait || r == Readiness::AfterKmWait;
+        return nullptr;
+    };
+    const auto hoisted = hoistSet_;
+    for (const RegUnit& u : live) {
+        const char* why = leafWhy(u);
+        // Written by SALUs the scheduler put after the window: move them in front of it, as for
+        // plsinExit and lastCopy.
+        if (why != nullptr && std::strcmp(why, "rewritten") == 0 &&
+            planHoist(u, "compare operand"))
+            why = leafWhy(u);
+        if (why != nullptr) {
+            hoistSet_ = hoisted;
+            return reject("s" + std::to_string(u.second) + " " + why);
+        }
+    }
+
+    Var v{VarKind::Compare, 2, def};
+    v.kmWait = kmWait;
+    v.slice.assign(chain.begin(), chain.end() - 1);
+    // Key: the chain with the values it writes numbered.
+    std::unordered_map<uint32_t, int> defs;
+    int n = 0;
+    const auto operand = [&](const StinkyRegister& r) -> std::string {
+        switch (r.dataType) {
+            case StinkyRegister::Type::Register:
+                if (auto it = defs.find(r.reg.idx); it != defs.end() && isSgprOrPair(r))
+                    return "%" + std::to_string(it->second) +
+                           (r.reg.num == 2 ? "," + std::to_string(defs.at(r.reg.idx + 1)) : "");
+                return regTypeToString(r.reg.type) + std::to_string(r.reg.idx) + ":" +
+                       std::to_string(r.reg.num);
+            case StinkyRegister::Type::LiteralInt:
+                return "#" + std::to_string(r.getLiteralInt());
+            case StinkyRegister::Type::LiteralString:
+                return "'" + r.getLiteralString();
+            default:
+                return "?";
+        }
+    };
+    for (const StinkyInstruction* inst : chain) {
+        v.key += mnemonic(*inst);
+        for (const StinkyRegister& r : inst->getSrcRegs()) v.key += " " + operand(r);
+        for (const StinkyRegister& r : inst->getDestRegs())
+            if (isSgprOrPair(r))
+                for (uint32_t k = 0; k < r.reg.num; ++k) defs[r.reg.idx + k] = n++;
+        v.key += ";";
+    }
+    v.scratch = scratch->singles;
+    v.pairs = scratch->pairs;
+    return v;
 }
 
 Cond StageOnePlanner::opaque(const StinkyInstruction* key) {
@@ -703,7 +905,8 @@ Cond StageOnePlanner::dropOpaque(const Cond& c) const {
     for (const Cube& cube : c.cubes) {
         Cube kept;
         for (const Lit& l : cube)
-            if (vars_.at(l.var).kind != VarKind::Opaque) kept.push_back(l);
+            if (vars_.at(l.var).kind != VarKind::Opaque && vars_.at(l.var).kind != VarKind::PerWave)
+                kept.push_back(l);
         out = algebra_.orCond(out, Cond{{kept}, false});
     }
     return out;
@@ -731,22 +934,30 @@ Cond StageOnePlanner::edgeCond(BasicBlock* from, BasicBlock* to) {
     BasicBlock* taken = nullptr;
     for (BasicBlock* s : from->getSuccessors())
         if (s->getLabel() == target) taken = s;
-    if (taken == nullptr || from->getSuccessors()[0] == from->getSuccessors()[1])
-        return Cond::Unknown();
+    if (from->getSuccessors()[0] == from->getSuccessors()[1]) return Cond::True();  // either way
+    if (taken == nullptr) return Cond::Unknown();
     const uint16_t op = term->getUnifiedOpcode();
     if (op != GFX::s_cbranch_scc0 && op != GFX::s_cbranch_scc1) {
         const Cond c = opaque(term);
         return to == taken ? c : algebra_.notCond(c);
     }
-    // The SCC writer feeding the branch, in this block.
+    // The SCC writer feeding the branch: in this block, else up through single predecessors.
     StinkyInstruction* def = nullptr;
-    for (IRBase* node = term->getPrev(); node != nullptr; node = node->getPrev()) {
-        auto* inst = dyn_cast<StinkyInstruction>(node);
-        if (inst == nullptr || isPseudoInst(inst)) continue;
-        if (writesUnit(*inst, kSccUnit)) {
-            def = inst;
-            break;
+    BasicBlock* in = from;
+    std::unordered_set<BasicBlock*> seen{from};
+    for (IRBase* node = term->getPrev(); def == nullptr;) {
+        if (node == nullptr) {
+            std::unordered_set<BasicBlock*> preds(in->getPredecessors().begin(),
+                                                  in->getPredecessors().end());
+            if (preds.size() != 1 || in == window_.bb) break;
+            in = *preds.begin();
+            if (in == window_.bb || mainLoop_.count(in) != 0 || !seen.insert(in).second) break;
+            node = in->empty() ? nullptr : in->rbegin().getNodePtr();
+            continue;
         }
+        auto* inst = dyn_cast<StinkyInstruction>(node);
+        node = node->getPrev();
+        if (inst != nullptr && !isPseudoInst(inst) && writesUnit(*inst, kSccUnit)) def = inst;
     }
     const Cond scc = def != nullptr ? compareCond(def) : opaque(term);
     const bool whenScc1 = (to == taken) == (op == GFX::s_cbranch_scc1);
@@ -831,11 +1042,15 @@ std::string varName(const Var& v, int idx) {
             return "lastCopy";
         case VarKind::OneStep:
             return "oneKStep";
+        case VarKind::PerWave:
+            return "waveId#" + std::to_string(idx);
         case VarKind::Opaque:
-            return "opaque#" + std::to_string(idx);
         case VarKind::Compare: {
-            const HwInstDesc* d = v.compare->getHwInstDesc();
-            return std::string(d && d->mnemonic ? d->mnemonic : "cmp") + "#" + std::to_string(idx);
+            std::string s = (v.kind == VarKind::Opaque ? "opaque " : "") + mnemonic(*v.compare) +
+                            "#" + std::to_string(idx);
+            if (const auto* c = v.compare->getModifier<CommentData>(); c && !c->comment.empty())
+                s += "(" + c->comment + ")";
+            return s;
         }
     }
     return "?";
@@ -895,13 +1110,19 @@ bool StageOnePlanner::emit(SwPrefetchStageOne& out) {
             entries.push_back(
                 Entry{lines, dropOpaque(rb->second), lines == maxLines ? nullptr : &b});
         }
-        if (unknown || entries.empty()) {
+        if (entries.empty()) continue;  // no bytes, or nothing the window reaches
+        if (unknown) {
             log("node " + node.entry->getLabel() + ": condition unknown, stage two only");
             continue;
         }
-        // Longest first; drop what a longer one already implies.
-        std::stable_sort(entries.begin(), entries.end(),
-                         [](const Entry& a, const Entry& b) { return a.lines > b.lines; });
+        // Longest first, by block end (two blocks ending in one line now may not once the
+        // prologue grows); drop what a longer one already implies.
+        const auto reachEnd = [&](const Entry& e) {
+            return e.until == nullptr ? std::numeric_limits<int64_t>::max() : layoutEnd(e.until);
+        };
+        std::stable_sort(entries.begin(), entries.end(), [&](const Entry& a, const Entry& b) {
+            return reachEnd(a) > reachEnd(b);
+        });
         std::vector<Entry> kept;
         Cond covered;
         for (const Entry& e : entries) {
@@ -944,17 +1165,60 @@ bool StageOnePlanner::emit(SwPrefetchStageOne& out) {
         return false;
     }
 
-    // Two select registers: below the SGPR count, dead at the window, not read by a compare,
-    // not written by the moved lastCopy SALUs, and not touched by any non-SALU (a memory
-    // instruction in an open replay group may still read it; a VALU or SMEM write would need a
-    // wait).
+    // Every literal a cube tests is one bit of the mask register M, set once in front of the
+    // prefetches: a cube is then one and + compare whatever its size. Binary variables use value
+    // 1 (the bit clear when the literal wants 0); lastCopy one bit per value tested.
+    bool needsTemps = false;
+    int scratch = 0;
+    int scratchPairs = 0;
+    std::map<std::pair<int, int>, int> bitOf;  // (var, value) -> mask bit
+    const auto bitKey = [&](const Lit& l) {
+        return std::make_pair(l.var, vars_.at(l.var).kind == VarKind::LastCopy ? l.val : 1);
+    };
+    for (const Planned& pl : planned) {
+        if (pl.entries.size() == 1 && pl.entries[0].cond.isTrue()) continue;  // fixed length
+        needsTemps = true;
+        for (const Entry& e : pl.entries)
+            for (const Cube& cube : e.cond.cubes)
+                for (const Lit& l : cube) {
+                    bitOf[bitKey(l)] = 0;
+                    scratch = std::max(scratch, vars_.at(l.var).scratch);
+                    scratchPairs = std::max(scratchPairs, vars_.at(l.var).pairs);
+                }
+    }
+    if (bitOf.size() > 32) {
+        log("more than 32 literals: no stage one");
+        out.headBytes.clear();
+        return false;
+    }
+    int nextBit = 0;
+    for (auto& [key, bit] : bitOf) bit = nextBit++;
+
+    // Select registers T, U and M, plus the scratch the repeated compares need (pairs aligned,
+    // picked first): dead at the
+    // window, not read by a compare, not written by the moved SALUs, and not touched by any
+    // non-SALU (a memory instruction in an open replay group may still read it; a VALU or SMEM
+    // write would need a wait). Past the kernel's SGPRs when it has too few free, up to kMaxSgprs.
+    const size_t wanted = needsTemps ? 3 + static_cast<size_t>(scratch) : 0;
     std::unordered_set<uint32_t> reserved;
     const auto reserve = [&](const RegUnit& u) {
         if (u.first == RegType::S) reserved.insert(u.second);
     };
-    for (const Var& v : vars_)
+    for (const Var& v : vars_) {
         if (v.compare != nullptr) forEachUnit(v.compare->getSrcRegs(), reserve);
+        for (const StinkyInstruction* s : v.slice) forEachUnit(s->getSrcRegs(), reserve);
+    }
     for (const StinkyInstruction* g : hoistSet_) forEachUnit(g->getDestRegs(), reserve);
+    // The last SCC writer in front of the window may move past the stage-one code (below).
+    StinkyInstruction* sccDef = nullptr;
+    for (IRBase* n = window_.wait->getPrev(); n != nullptr && sccDef == nullptr; n = n->getPrev())
+        if (auto* inst = dyn_cast<StinkyInstruction>(n);
+            inst && !isPseudoInst(inst) && writesUnit(*inst, kSccUnit))
+            sccDef = inst;
+    if (sccDef != nullptr) {
+        forEachUnit(sccDef->getSrcRegs(), reserve);
+        forEachUnit(sccDef->getDestRegs(), reserve);
+    }
     for (std::optional<int> r : {tags_.exit, tags_.counter, lastCopySgpr_})
         if (r) reserved.insert(static_cast<uint32_t>(*r));
     for (BasicBlock& b : func_)
@@ -965,26 +1229,48 @@ bool StageOnePlanner::emit(SwPrefetchStageOne& out) {
             forEachUnit(inst->getSrcRegs(), reserve);
             forEachUnit(inst->getDestRegs(), reserve);
         }
-    std::vector<uint32_t> temps;
     const uint32_t used = highestRegisterCount(func_, RegType::S);
-    for (uint32_t idx = 0; idx < used && temps.size() < 2; ++idx)
-        if (reserved.count(idx) == 0 && !isUnitLiveFrom(bb, at, RegUnit{RegType::S, idx}))
-            temps.push_back(idx);
-    const bool needsTemps = std::any_of(planned.begin(), planned.end(), [](const Planned& pl) {
-        return pl.entries.size() != 1 || !pl.entries[0].cond.isTrue();
-    });
-    if (needsTemps && temps.size() < 2) {
+    std::vector<bool> free(kMaxSgprs, false);
+    for (uint32_t idx = 0; idx < kMaxSgprs; ++idx)
+        free[idx] = idx >= used || (reserved.count(idx) == 0 &&
+                                    !isUnitLiveFrom(bb, at, RegUnit{RegType::S, idx}));
+    std::vector<uint32_t> pairTemps;  // even SGPRs
+    for (uint32_t idx = 0; idx + 1 < kMaxSgprs && needsTemps &&
+                           pairTemps.size() < static_cast<size_t>(scratchPairs);
+         idx += 2)
+        if (free[idx] && free[idx + 1]) {
+            pairTemps.push_back(idx);
+            free[idx] = free[idx + 1] = false;
+        }
+    std::vector<uint32_t> temps;
+    for (uint32_t idx = 0; idx < kMaxSgprs && temps.size() < wanted; ++idx)
+        if (free[idx]) temps.push_back(idx);
+    if (temps.size() < wanted || pairTemps.size() < static_cast<size_t>(scratchPairs)) {
         log("no free SGPR for the length select: no stage one");
         out.headBytes.clear();
         return false;
     }
+    uint32_t top = 0;
+    for (uint32_t idx : temps) top = std::max(top, idx + 1);
+    for (uint32_t idx : pairTemps) top = std::max(top, idx + 2);
+    if (top > used)
+        log("select registers: " + std::to_string(top - used) + " SGPR(s) past the kernel's " +
+            std::to_string(used));
 
     const auto moved = applyHoist();
+    // SCC live across the window: its last writer in front of it moves right in front of the
+    // window, past the stage-one code, when nothing it passes uses SCC or its registers.
+    StinkyInstruction* sccLate = nullptr;
     if (isUnitLiveFrom(bb, at, kSccUnit)) {
-        undoHoist(moved);
-        log("SCC is live at the window: no stage one");
-        out.headBytes.clear();
-        return false;
+        sccLate = movableSccDef(sccDef);
+        if (sccLate == nullptr) {
+            undoHoist(moved);
+            log("SCC is live at the window: no stage one");
+            out.headBytes.clear();
+            return false;
+        }
+        bb->removeIR(sccLate);
+        log("moved the SCC writer " + mnemonic(*sccLate) + " past the stage-one code");
     }
     if (!moved.empty())
         log("moved " + std::to_string(moved.size()) + " SALU(s) in front of the window");
@@ -999,39 +1285,101 @@ bool StageOnePlanner::emit(SwPrefetchStageOne& out) {
     const auto comment = [](StinkyInstruction* inst, const std::string& text) {
         inst->addModifier<CommentData>(CommentData{text});
     };
-    // SCC = the literal holds; returns false when SCC = it fails.
-    const auto emitTest = [&](const Lit& l) -> bool {
-        const Var& v = vars_.at(l.var);
+    // A Compare variable's compare (SCC = it holds), its operand SALUs first, each SGPR they write
+    // renamed to a scratch one (temps[3..]).
+    const auto emitCompare = [&](const Var& v, int idx) {
+        std::vector<const StinkyInstruction*> chain = v.slice;
+        chain.push_back(v.compare);
+        const ScratchMap map = *mapScratch(chain);
+        const auto scratchOf = [&](uint32_t idx) {
+            const int slot = map.slot.at(idx);
+            if ((slot & kPairSlot) == 0) return temps.at(3 + static_cast<size_t>(slot));
+            return pairTemps.at(static_cast<size_t>((slot & ~kPairSlot) >> 1)) +
+                   static_cast<uint32_t>(slot & 1);
+        };
+        std::unordered_map<uint32_t, uint32_t> renamed;  // SGPR the chain wrote -> scratch
+        const auto src = [&](const StinkyRegister& r) {
+            if (isSgprOrPair(r))
+                if (auto it = renamed.find(r.reg.idx); it != renamed.end())
+                    return StinkyRegister("s", it->second, r.reg.num);
+            return r;
+        };
+        for (size_t i = 0; i + 1 < chain.size(); ++i) {
+            StinkyInstruction* c = make(chain[i]->getHwInstDesc());
+            for (const StinkyRegister& r : chain[i]->getSrcRegs()) c->addSrcReg(src(r));
+            for (const StinkyRegister& r : chain[i]->getDestRegs()) {
+                if (!isSgprOrPair(r)) {
+                    c->addDestReg(r);
+                    continue;
+                }
+                const uint32_t s = scratchOf(r.reg.idx);
+                c->addDestReg(StinkyRegister("s", s, r.reg.num));
+                for (uint32_t k = 0; k < r.reg.num; ++k) renamed[r.reg.idx + k] = s + k;
+            }
+            comment(c, "stage-one prefetch: for " + varName(v, idx));
+        }
+        StinkyInstruction* cmp = make(v.compare->getHwInstDesc());
+        for (const StinkyRegister& r : v.compare->getSrcRegs()) cmp->addSrcReg(src(r));
+        return cmp;
+    };
+    const auto compareWith = [&](GFX op, uint32_t reg, int value) {
+        StinkyInstruction* cmp = make(getMCIDByUOp(op, archId));
+        cmp->addSrcReg(sgpr(reg));
+        cmp->addSrcReg(StinkyRegister(value));
+        return cmp;
+    };
+    const uint32_t t = needsTemps ? temps[0] : 0;
+    const uint32_t u = needsTemps ? temps[1] : 0;
+    const uint32_t m = needsTemps ? temps[2] : 0;
+    // An operand an SMEM load may still be writing: wait for it once, in front of the mask.
+    if (std::any_of(bitOf.begin(), bitOf.end(),
+                    [&](const auto& kb) { return vars_.at(kb.first.first).kmWait; })) {
+        StinkyInstruction* w = make(getMCIDByUOp(GFX::s_wait_kmcnt, archId));
+        w->addSrcReg(StinkyRegister(0));
+        SWaitCntData d;
+        d.kmcnt = 0;
+        w->addModifier<SWaitCntData>(d);
+        comment(w, "stage-one prefetch: kernel arguments the compares read");
+    }
+    // M bit b = (var, value) b holds. U is free until the first prefetch.
+    for (const auto& [key, bit] : bitOf) {
+        const Var& v = vars_.at(key.first);
         StinkyInstruction* cmp = nullptr;
-        bool positive = l.val == 1;
         switch (v.kind) {
             case VarKind::Exit:
-                cmp = make(getMCIDByUOp(GFX::s_cmp_lg_u32, archId));
-                cmp->addSrcReg(sgpr(static_cast<uint32_t>(*tags_.exit)));
-                cmp->addSrcReg(StinkyRegister(0));
+                cmp = compareWith(GFX::s_cmp_lg_u32, static_cast<uint32_t>(*tags_.exit), 0);
                 break;
             case VarKind::LastCopy:
-                cmp = make(getMCIDByUOp(GFX::s_cmp_eq_u32, archId));
-                cmp->addSrcReg(sgpr(static_cast<uint32_t>(*lastCopySgpr_)));
-                cmp->addSrcReg(StinkyRegister(l.val));
-                positive = true;
+                cmp = compareWith(GFX::s_cmp_eq_u32, static_cast<uint32_t>(*lastCopySgpr_),
+                                  key.second);
                 break;
             case VarKind::OneStep:
-                cmp = make(getMCIDByUOp(GFX::s_cmp_eq_u32, archId));
-                cmp->addSrcReg(sgpr(static_cast<uint32_t>(*tags_.counter)));
-                cmp->addSrcReg(StinkyRegister(1));
+                cmp = compareWith(GFX::s_cmp_eq_u32, static_cast<uint32_t>(*tags_.counter), 1);
                 break;
             case VarKind::Compare:
-                cmp = make(v.compare->getHwInstDesc());
-                for (const StinkyRegister& r : v.compare->getSrcRegs()) cmp->addSrcReg(r);
+                cmp = emitCompare(v, key.first);
                 break;
             case VarKind::Opaque:  // dropped while planning
-                return true;
+            case VarKind::PerWave:
+                continue;
         }
         cmp->addDestReg(StinkyRegister::getSCCRegister());
-        comment(cmp, "stage-one prefetch: " + varName(v, l.var));
-        return positive;
-    };
+        comment(cmp, "stage-one prefetch: bit " + std::to_string(bit) + " = " +
+                         varName(v, key.first) + "=" + std::to_string(key.second));
+        const uint32_t dst = bit == 0 ? m : u;
+        StinkyInstruction* sel = make(getMCIDByUOp(GFX::s_cselect_b32, archId));
+        sel->addDestReg(sgpr(dst));
+        sel->addSrcReg(StinkyRegister(static_cast<int>(1u << bit)));
+        sel->addSrcReg(StinkyRegister(0));
+        sel->addSrcReg(StinkyRegister::getSCCRegister());
+        if (bit != 0) {
+            StinkyInstruction* orr = make(getMCIDByUOp(GFX::s_or_b32, archId));
+            orr->addDestReg(sgpr(m));
+            orr->addSrcReg(sgpr(m));
+            orr->addSrcReg(sgpr(u));
+            orr->addDestReg(StinkyRegister::getSCCRegister());
+        }
+    }
     const auto select = [&](uint32_t dst, const StinkyRegister& a, const StinkyRegister& b) {
         StinkyInstruction* sel = make(getMCIDByUOp(GFX::s_cselect_b32, archId));
         sel->addDestReg(sgpr(dst));
@@ -1046,6 +1394,10 @@ bool StageOnePlanner::emit(SwPrefetchStageOne& out) {
         mov->addSrcReg(src);
         return mov;
     };
+    // Literal l holds when its bit is set (a binary variable's value 0: clear).
+    const auto holdsWhenSet = [&](const Lit& l) {
+        return vars_.at(l.var).kind == VarKind::LastCopy || l.val == 1;
+    };
 
     for (const Planned& pl : planned) {
         SwPrefetchStageOne::Prefetch pf;
@@ -1057,9 +1409,7 @@ bool StageOnePlanner::emit(SwPrefetchStageOne& out) {
             pf.inst = insertSwPrefetchInstPcRelWithLength(*bb, at, archId, emitXnackWait_,
                                                           StinkyRegister("null"));
         } else {
-            // T = the length register; U builds one cube (T when the cube fails).
-            const uint32_t t = temps[0];
-            const uint32_t u = temps[1];
+            // T = the length register, one select per cube (a later one overrides).
             comment(move(t, StinkyRegister(1)),
                     "stage-one prefetch of " + pl.node->getLabel() + ", 1 line by default");
             for (const Entry& e : pl.entries)
@@ -1069,20 +1419,31 @@ bool StageOnePlanner::emit(SwPrefetchStageOne& out) {
                         continue;
                     }
                     if (cube.size() == 1) {
-                        const bool pos = emitTest(cube[0]);
+                        StinkyInstruction* cmp = make(getMCIDByUOp(GFX::s_bitcmp1_b32, archId));
+                        cmp->addSrcReg(sgpr(m));
+                        cmp->addSrcReg(StinkyRegister(bitOf.at(bitKey(cube[0]))));
+                        cmp->addDestReg(StinkyRegister::getSCCRegister());
+                        const bool pos = holdsWhenSet(cube[0]);
                         StinkyInstruction* sel = pos ? select(t, StinkyRegister(0), sgpr(t))
                                                      : select(t, sgpr(t), StinkyRegister(0));
                         pf.constants.push_back({sel, pos ? 0u : 1u, e.until});
                         continue;
                     }
-                    pf.constants.push_back({move(u, StinkyRegister(0)), 0, e.until});
+                    uint32_t mask = 0;
+                    uint32_t want = 0;
                     for (const Lit& l : cube) {
-                        if (emitTest(l))
-                            select(u, sgpr(u), sgpr(t));
-                        else
-                            select(u, sgpr(t), sgpr(u));
+                        const uint32_t b = 1u << bitOf.at(bitKey(l));
+                        mask |= b;
+                        if (holdsWhenSet(l)) want |= b;
                     }
-                    move(t, sgpr(u));
+                    StinkyInstruction* andI = make(getMCIDByUOp(GFX::s_and_b32, archId));
+                    andI->addDestReg(sgpr(u));
+                    andI->addSrcReg(sgpr(m));
+                    andI->addSrcReg(StinkyRegister(static_cast<int>(mask)));
+                    andI->addDestReg(StinkyRegister::getSCCRegister());
+                    StinkyInstruction* cmp = compareWith(GFX::s_cmp_eq_u32, u, static_cast<int>(want));
+                    cmp->addDestReg(StinkyRegister::getSCCRegister());
+                    pf.constants.push_back({select(t, StinkyRegister(0), sgpr(t)), 0, e.until});
                 }
             pf.inst = insertSwPrefetchInstPcRelWithLength(*bb, at, archId, emitXnackWait_, sgpr(t));
         }
@@ -1090,7 +1451,28 @@ bool StageOnePlanner::emit(SwPrefetchStageOne& out) {
                 "stage-one prefetch of " + pl.node->getLabel() + (pl.part ? " +4 KiB" : ""));
         out.prefetches.push_back(std::move(pf));
     }
+    if (sccLate != nullptr) bb->insertIR(at, sccLate);
     return true;
+}
+
+/// \p def (the last SCC writer in front of the window) when it is a SALU in the window block that
+/// can move down to the window: nothing between reads SCC or touches what it writes, or writes
+/// what it reads.
+StinkyInstruction* StageOnePlanner::movableSccDef(StinkyInstruction* def) const {
+    if (def == nullptr || def->getParent() != window_.bb || !isScalarALU(*def) ||
+        hoistSet_.count(def) != 0)
+        return nullptr;
+    for (IRBase* n = def->getNext(); n != nullptr && n != window_.wait; n = n->getNext()) {
+        auto* x = dyn_cast<StinkyInstruction>(n);
+        if (x == nullptr || isPseudoInst(x)) continue;
+        bool clash = readsUnit(*x, kSccUnit) || writesUnit(*x, kSccUnit);
+        forEachUnit(def->getDestRegs(), [&](const RegUnit& u) {
+            clash = clash || (u != kSccUnit && (readsUnit(*x, u) || writesUnit(*x, u)));
+        });
+        forEachUnit(def->getSrcRegs(), [&](const RegUnit& u) { clash = clash || writesUnit(*x, u); });
+        if (clash) return nullptr;
+    }
+    return def;
 }
 
 std::optional<SwPrefetchStageOne> StageOnePlanner::run() {

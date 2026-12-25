@@ -10,6 +10,7 @@
 #include <map>
 #include <memory>
 #include <optional>
+#include <set>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -53,8 +54,16 @@ std::string loopCopy(const std::string& label, const std::string& exitBranch) {
 /// A PostLoopStoreInNll shape: plsinExit s6 and LoopCounterL s14 set before the window, lastCopy
 /// s64 after it (an s_mul: no SCC write); three loop copies, the i-th exit to the node of copy i +
 /// 1; LoopEndL then picks a branch on s30 (a VALU result: not known at the window) and jumps to
-/// End. \p beforeWindow / \p afterWindow go right around the window.
-std::string kernel(const std::string& beforeWindow = "", const std::string& afterWindow = "") {
+/// End. \p beforeWindow / \p afterWindow go right around the window. With \p edge, End tests
+/// (s20 & 255) > 0 (s20 set before the kernel, like a kernarg) and jumps to a far Edge node.
+std::string kernel(const std::string& beforeWindow = "", const std::string& afterWindow = "",
+                   bool edge = false) {
+    const std::string end =
+        edge ? pad(1) + salu("s40 = \"st.s_and_b32\"(s20, 255)") +
+                   salu("SCC3 = \"st.s_cmp_gt_u32\"(s40, 0)") +
+                   salu("\"st.s_cbranch_scc1\"(label_Edge, SCC3)") + "label_NonEdge:\n" + pad(4) +
+                   salu("\"st.s_endpgm\"()") + "label_Edge:\n" + pad(8) + salu("\"st.s_endpgm\"()")
+             : pad(10) + salu("\"st.s_endpgm\"()");
     return "label_start:\n" + salu("s6 = \"st.s_mov_b32\"(1)") + salu("s14 = \"st.s_mov_b32\"(7)") +
            "  s30 = \"st.v_readfirstlane_b32\"(v1) { issueCycles = 1, latencyCycles = 5 }\n" +
            pad(1) + beforeWindow + salu("\"st.s_wait_tensorcnt\"(0)") + afterWindow +
@@ -66,8 +75,7 @@ std::string kernel(const std::string& beforeWindow = "", const std::string& afte
            salu("\"st.s_cbranch_scc1\"(label_End, SCC1)") + "label_LoopEndL_rest:\n" + pad(2) +
            salu("\"st.s_branch\"(label_End)") + "label_Entry1:\n" + pad(8) +
            salu("\"st.s_branch\"(label_End)") + "label_Entry2:\n" + pad(8) +
-           salu("\"st.s_branch\"(label_End)") + "label_End:\n" + pad(10) +
-           salu("\"st.s_endpgm\"()");
+           salu("\"st.s_branch\"(label_End)") + "label_End:\n" + end;
 }
 
 class SwPrefetchStageOneTest : public ::testing::Test {
@@ -120,31 +128,32 @@ class SwPrefetchStageOneTest : public ::testing::Test {
         patchSwPrefetchStageOne(*stageOne, finalLayout);
     }
 
-    /// Lines \p pf fetches when the window sees \p regs: runs the SALUs in front of it.
+    /// Lines \p pf fetches when the window sees \p regs: runs the stage-one SALUs in front of it.
     int lines(const SwPrefetchStageOne::Prefetch& pf, std::map<std::string, int> regs) {
         const auto& srcs = pf.inst->getSrcRegs();
         const int klength = srcs[2].getLiteralInt();
         if (!srcs[1].isRegister()) return klength + 1;
-        // Back to the first SALU of its chain.
+        static const std::set<uint16_t> kOps = {
+            GFX::s_mov_b32,    GFX::s_cselect_b32, GFX::s_cmp_eq_u32, GFX::s_cmp_lg_u32,
+            GFX::s_cmp_le_u32, GFX::s_cmp_gt_u32,  GFX::s_cmp_ge_u32, GFX::s_and_b32,
+            GFX::s_or_b32,     GFX::s_add_u32,     GFX::s_bitcmp1_b32, GFX::s_prefetch_inst_pc_rel};
+        // Back to the first stage-one SALU (lastCopy's s_mul stops it).
         IRBase* node = pf.inst;
         while (node->getPrev() != nullptr) {
             auto* prev = dyn_cast<StinkyInstruction>(node->getPrev());
-            if (prev == nullptr) break;
-            const uint16_t op = prev->getUnifiedOpcode();
-            if (op != GFX::s_mov_b32 && op != GFX::s_cselect_b32 && op != GFX::s_cmp_eq_u32 &&
-                op != GFX::s_cmp_lg_u32 && op != GFX::s_cmp_le_u32)
-                break;
+            if (prev == nullptr || kOps.count(prev->getUnifiedOpcode()) == 0) break;
             node = prev;
         }
-        const auto value = [&](const StinkyRegister& r) {
-            if (!r.isRegister()) return r.getLiteralInt();
-            return regs.at("s" + std::to_string(r.reg.idx));
+        const auto value = [&](const StinkyRegister& r) -> uint32_t {
+            if (!r.isRegister()) return static_cast<uint32_t>(r.getLiteralInt());
+            return static_cast<uint32_t>(regs.at("s" + std::to_string(r.reg.idx)));
         };
         bool scc = false;
         for (; node != pf.inst; node = node->getNext()) {
             auto* inst = cast<StinkyInstruction>(node);
             const auto& s = inst->getSrcRegs();
             const auto dst = [&] { return "s" + std::to_string(inst->getDestRegs()[0].reg.idx); };
+            const auto set = [&](uint32_t v) { regs[dst()] = static_cast<int>(v); };
             switch (inst->getUnifiedOpcode()) {
                 case GFX::s_cmp_eq_u32:
                     scc = value(s[0]) == value(s[1]);
@@ -155,17 +164,36 @@ class SwPrefetchStageOneTest : public ::testing::Test {
                 case GFX::s_cmp_le_u32:
                     scc = value(s[0]) <= value(s[1]);
                     break;
+                case GFX::s_cmp_gt_u32:
+                    scc = value(s[0]) > value(s[1]);
+                    break;
+                case GFX::s_cmp_ge_u32:
+                    scc = value(s[0]) >= value(s[1]);
+                    break;
+                case GFX::s_bitcmp1_b32:
+                    scc = ((value(s[0]) >> value(s[1])) & 1) != 0;
+                    break;
                 case GFX::s_mov_b32:
-                    regs[dst()] = value(s[0]);
+                    set(value(s[0]));
                     break;
                 case GFX::s_cselect_b32:
-                    regs[dst()] = scc ? value(s[0]) : value(s[1]);
+                    set(scc ? value(s[0]) : value(s[1]));
+                    break;
+                case GFX::s_and_b32:
+                    set(value(s[0]) & value(s[1]));
+                    scc = (value(s[0]) & value(s[1])) != 0;
+                    break;
+                case GFX::s_or_b32:
+                    set(value(s[0]) | value(s[1]));
+                    break;
+                case GFX::s_add_u32:
+                    set(value(s[0]) + value(s[1]));
                     break;
                 default:
                     break;
             }
         }
-        return ((value(srcs[1]) + klength) & 31) + 1;
+        return static_cast<int>(((value(srcs[1]) + static_cast<uint32_t>(klength)) & 31) + 1);
     }
 
     const SwPrefetchStageOne::Prefetch* prefetch(const std::string& node, int part = 0) {
@@ -238,6 +266,31 @@ TEST_F(SwPrefetchStageOneTest, LoopExitNodesFollowLastCopy) {
     }
 }
 
+// A branch whose compare reads an SGPR its own block computes, from one that holds the same value
+// at the window (a kernarg): the window repeats the SALU into a scratch SGPR and the compare, so
+// the far node it selects (an edge tile's store) gets its head only when the tile takes it.
+TEST_F(SwPrefetchStageOneTest, RecomputedCompareSelectsTheNode) {
+    build(kernel("", "", true));
+    ASSERT_TRUE(stageOne.has_value()) << dbg.str();
+    const auto* edge = prefetch("label_Edge");
+    ASSERT_NE(edge, nullptr) << dbg.str();
+    // End runs on every path; Edge only when (s20 & 255) > 0.
+    const std::map<std::string, int> base = {{"s6", 1}, {"s14", 7}, {"s64", 0}};
+    auto with = [&](int s20) {
+        auto r = base;
+        r["s20"] = s20;
+        return r;
+    };
+    EXPECT_EQ(lines(*edge, with(0x100)), 1);
+    EXPECT_EQ(lines(*edge, with(0x101)), 32);
+    // The repeated s_and writes a scratch SGPR: s40 keeps no write in front of the window.
+    BasicBlock* start = block("label_start");
+    for (auto it = start->begin(); it != start->end(); ++it)
+        if (auto* inst = dyn_cast<StinkyInstruction>(it.getNodePtr()))
+            for (const StinkyRegister& d : inst->getDestRegs())
+                EXPECT_FALSE(d.isRegister() && d.reg.type == RegType::S && d.reg.idx == 40);
+}
+
 // Without the group tags nothing tells the loop exits apart: no node gets stage one, and the
 // IR is left as it was.
 TEST_F(SwPrefetchStageOneTest, NoTagsNoStageOne) {
@@ -247,12 +300,29 @@ TEST_F(SwPrefetchStageOneTest, NoTagsNoStageOne) {
     EXPECT_EQ(find(start, GFX::s_prefetch_inst_pc_rel), nullptr);
 }
 
-// SCC live across the window (set before it, read after it): no stage one, and lastCopy stays
-// where the scheduler put it.
-TEST_F(SwPrefetchStageOneTest, SccLiveAtTheWindowLeavesTheIrAlone) {
+// SCC live across the window (set before it, read after it): its writer moves past the stage-one
+// code, right in front of the window, so the reader still sees its value.
+TEST_F(SwPrefetchStageOneTest, SccWriterMovesPastTheStageOneCode) {
     build(kernel(salu("SCC2 = \"st.s_cmp_eq_u32\"(s14, 0)"),
                  salu("s20 = \"st.s_cselect_b32\"(1, 0, SCC2)")));
+    ASSERT_TRUE(stageOne.has_value()) << dbg.str();
+    BasicBlock* start = block("label_start");
+    StinkyInstruction* wait = find(start, GFX::s_wait_tensorcnt);
+    ASSERT_NE(wait, nullptr);
+    // The writer is the last instruction in front of the window, after every stage-one prefetch.
+    auto* before = dyn_cast<StinkyInstruction>(wait->getPrev());
+    ASSERT_NE(before, nullptr);
+    EXPECT_EQ(before->getUnifiedOpcode(), GFX::s_cmp_eq_u32);
+    EXPECT_EQ(before->getSrcRegs()[0].reg.idx, 14u);
+}
+
+// The SCC writer cannot move when something between it and the window reads what it writes: no
+// stage one, and lastCopy stays where the scheduler put it.
+TEST_F(SwPrefetchStageOneTest, SccLiveAtTheWindowLeavesTheIrAlone) {
+    build(kernel(salu("s20 = \"st.s_and_b32\"(s14, 1)") + salu("s21 = \"st.s_mov_b32\"(s20)"),
+                 salu("s22 = \"st.s_cselect_b32\"(1, 0, SCC2)")));
     EXPECT_FALSE(stageOne.has_value()) << dbg.str();
+    EXPECT_NE(dbg.str().find("SCC is live at the window"), std::string::npos) << dbg.str();
     BasicBlock* start = block("label_start");
     EXPECT_EQ(find(start, GFX::s_prefetch_inst_pc_rel), nullptr);
     // lastCopy is still past the window.
