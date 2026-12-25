@@ -1,0 +1,73 @@
+# Copyright Advanced Micro Devices, Inc., or its affiliates.
+# SPDX-License-Identifier: MIT
+#
+# BBS TN, UseLoopModel, MNK inner order (WmmaInnerOrder=3), MT 256x256, DepthU 128 (4 LoopIters).
+# InitCIterWmma=0: accumulator store begins at iteration 0 (not deferred to the last iter).
+# Useful as a minimal codegen reference for studying MNK WMMA loop structure.
+GlobalParameters:
+  SyncsPerBenchmark: 0
+  MinimumRequiredVersion: 5.0.0
+  NumElementsToValidate: 0
+  DataInitTypeBeta: 0
+  DataInitTypeAlpha: 1
+  Device: 0
+
+BenchmarkProblems:
+  -
+    -
+      OperationType: GEMM
+      DataType: b
+      DestDataType: b
+      ComputeDataType: s
+      HighPrecisionAccumulate: True
+      TransposeA: True
+      TransposeB: False
+      UseBeta: True
+      Batched: True
+    -
+      InitialSolutionParameters:
+      BenchmarkCommonParameters:
+        - KernelLanguage: ["Assembly"]
+      ForkParameters:
+        # 256x256 MacroTile: MIM=16, MIN=16, MIK=32, WaveTile=[8,8], WaveGroup=[2,2]
+        # MT_M = 16*8*2=256, MT_N = 16*8*2=256, LoopIters = DepthU/MIK = 128/32 = 4
+        - MatrixInstruction:
+          - [16, 16, 32, 1,  1,  8, 8,  2, 2]
+        - DepthU: [128]
+        - WavefrontSize: [32]
+        - UseLoopModel: [true]
+        - TDMInst: [3]
+        - LDSTrInst: [true]
+        - SourceSwap: [false]
+        - ExpandPointerSwap: [false]
+        - StaggerU: [0]
+        - ScheduleIterAlg: [4]
+        - PrefetchGlobalRead: [2]
+        - PrefetchLocalRead: [1]
+        - HalfPLR: [0]
+        # MNK = WmmaInnerOrder 3: M-outermost, N-middle, K-innermost in the WMMA unroll nest
+        - WmmaInnerOrder: [3]
+        - WmmaOuterOrder: [0]
+        - WmmaFactorM: [-1]
+        - WmmaFactorN: [-1]
+        - WmmaFactorK: [-1]
+        - VectorWidthA: [-1]
+        - VectorWidthB: [-1]
+        - 1LDSBuffer: [0]
+        # InitCIterWmma=0: start accumulator store from iteration 0, not from the last
+        - InitCIterWmma: [0]
+        - UseSubtileImpl: [false]
+        - GlobalSplitU: [1]
+        - GlobalSplitUAlgorithm: [MultipleBuffer]
+        - WorkGroupMapping: [1]
+        - StoreVectorWidth: [-1]
+        - GroupLoadStore: [true]
+        - WavefrontSize: [32]
+        - PreloadKernArgs: [true]
+      BenchmarkForkParameters:
+      JoinParameters:
+      BenchmarkJoinParameters:
+      BenchmarkFinalParameters:
+        - ProblemSizes:
+          - Exact: [256, 256, 1, 128]
+          - Exact: [1024, 1024, 1, 512]

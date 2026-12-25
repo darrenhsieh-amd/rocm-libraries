@@ -85,6 +85,10 @@ PLSIN_SHARED_LABEL = "PostLoopStore_Shared"
 _SHORT_BRANCH_MAX_INSTS = 16384
 # HalfPLR unrolls the main loop into three copies (loopCopies): the last k step runs in copy (k steps - 1) % 3.
 _HPLR_LOOP_COPIES = 3
+# StinkyTofu reads registers from these instruction groups (rocisa Modules of the name; PlsinGroupTags.hpp): one loop
+# exit compare `s_cmp_le_u32 LoopCounterL, plsinExit`, and the prologue SALUs whose last one writes lastCopy.
+PLSIN_LOOP_EXIT_GROUP = "plsinLoopExit"
+PLSIN_LAST_COPY_GROUP = "plsinLastCopy"
 
 
 class _StoreBackend:
@@ -1253,17 +1257,20 @@ def plsinHplrInit(writer, kernel):
     sCopy = writer.sgprPool.checkOut(1, "plsinLastCopy", preventOverflow=False)
   writer.states.plsinIterSgpr = sExit
   writer.states.plsinHplrCopySgpr = sCopy
-  writer.states.plsinHplrExitSgprIdx = sExit
+  writer.states.plsinLoopExitTagged = False
   writer.states.plsinHplrPrefixWmmas = 0
   writer.states.plsinHplrDirectExits = False
   writer.states.plsinHplrMac = {}
   module = Module("PostLoopStore HalfPLR loop exit")
   module.add(_plsinOkValue(writer, kernel, sExit, 1, 0))
+  # Tagged for StinkyTofu (the last instruction writes lastCopy; PLSIN_LAST_COPY_GROUP).
+  lastCopy = Module(PLSIN_LAST_COPY_GROUP)
   with writer.allocTmpSgpr(4, tag="plsinLastCopy") as tmpSgprInfo:
     t = tmpSgprInfo.idx
-    module.add(SSubU32(dst=sgpr(t), src0=sgpr("LoopCounterL"), src1=1, comment="k steps - 1"))
-    module.add(scalarStaticDivideAndRemainder(t + 1, sCopy, t, copies, ContinuousRegister(t + 2, 2), 2))
-    module.addComment0("%s: s%u = loop copy of the last k step" % (PLSIN_KEY, sCopy))
+    lastCopy.add(SSubU32(dst=sgpr(t), src0=sgpr("LoopCounterL"), src1=1, comment="k steps - 1"))
+    lastCopy.add(scalarStaticDivideAndRemainder(t + 1, sCopy, t, copies, ContinuousRegister(t + 2, 2), 2))
+  module.add(lastCopy)
+  module.addComment0("%s: s%u = loop copy of the last k step" % (PLSIN_KEY, sCopy))
   return module
 
 

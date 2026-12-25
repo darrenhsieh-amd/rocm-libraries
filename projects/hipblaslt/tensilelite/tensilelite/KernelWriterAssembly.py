@@ -107,7 +107,8 @@ from .Components.TDMFuse import TDM_SCALE_TENSORS, tdmFusePaired, tdmFusedGroups
                                 tdmRidesEveryWave, \
                                 tdmStashedMembers, tdmWaveComponents, tdmWaveGuard, \
                                 tdmWavePartition, tdmWaveRangeText, tdmWaveResident
-from .Components.PostLoopStoreInNll import PLSIN_SUMMATION_END_LABEL, plsinPrologueEpilogueLoad, plsinOptNllEnd
+from .Components.PostLoopStoreInNll import PLSIN_LOOP_EXIT_GROUP, PLSIN_SUMMATION_END_LABEL, plsinPrologueEpilogueLoad, \
+  plsinOptNllEnd
 from .Components.TDMStoreInst import storeRemapVectorWidth, tdmStoreBlocks, tdmStoreSinglePath
 from .SolutionStructs import isPackedIndex
 from .SolutionStructs.segment_interleave import b_rotate_mid_group as segBRotateMidGroup, \
@@ -12851,10 +12852,17 @@ class KernelWriterAssembly(KernelWriter):
           else:
             # counter <= plsinExit: == 0 for every other workgroup; a one on the PLSIN path leaves with one k step left (or,
             # with a single k step, after it, and takes the ordinary path).
-            module.add(SCmpLeU32(
+            cmp = SCmpLeU32(
                 src0=loopCounter, \
                 src1=plsinExit, \
-                comment="counter%s<=plsinExit (PostLoopStoreInNll: 1 when this workgroup takes the PLSIN path the last k step)"%loopChar ))
+                comment="counter%s<=plsinExit (PostLoopStoreInNll: 1 when this workgroup takes the PLSIN path the last k step)"%loopChar )
+            if not self.states.plsinLoopExitTagged:
+              # StinkyTofu reads LoopCounterL and plsinExit from one of them (a group spans first to last use).
+              self.states.plsinLoopExitTagged = True
+              tagged = Module(PLSIN_LOOP_EXIT_GROUP)
+              tagged.add(cmp)
+              cmp = tagged
+            module.add(cmp)
 
     jumpLabel = loopLabelEnd
     if not tailLoop and not kernel["SuppressNoLoadLoop"] and kernel["ExpandPointerSwap"]:

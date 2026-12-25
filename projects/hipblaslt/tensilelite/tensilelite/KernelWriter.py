@@ -665,7 +665,7 @@ class StateValues:
   plsinTdmFolds: object                  = None    # PostLoopStoreInNll + TDMStoreInst: {64 KiB step: VGPR = staged base + step}
   plsinTdmPrep: Optional[dict]           = None    # PostLoopStoreInNll + TDMStoreInst: staged-tile base / descriptor registers the store prep set
   plsinIterSgpr: object                  = None    # PostLoopStoreInNll + HalfPLR: SGPR the loop copies compare LoopCounterL with
-  plsinHplrExitSgprIdx: object           = None    # plsinIterSgpr kept past the loop, for StinkyTofu
+  plsinLoopExitTagged: bool              = False   # PostLoopStoreInNll + HalfPLR: a loop exit compare carries PLSIN_LOOP_EXIT_GROUP
   plsinHplrMac: object                   = None    # PostLoopStoreInNll + HalfPLR: {loop copy: its last-sub-iteration MAC code}
   plsinHplrCopySgpr: object              = None    # PostLoopStoreInNll + HalfPLR: SGPR = loop copy of the last k step
   plsinNoEpilogueSgpr: object            = None    # PostLoopStoreInNll + HalfPLR + StreamK: SGPR = 1 when the call uses no run-time epilogue
@@ -8898,10 +8898,6 @@ class KernelWriter(PersistentKernelState, StreamKKernelState, metaclass=abc.ABCM
         if self.states.plsinHplrDirectExits:
           exitLabels += [plsinEntryLabel(c).getLabelName() for c in range(1, self.states.unrollLoopCopies)]
         stinky_module_options["PostLoopPrefixExitLabel"] = ",".join(exitLabels)
-        if kernel["InitCIterWmma"] == 1:
-          # A single k step runs in the InitC clone, which then jumps into block 0 (RegionClonePass checks the join).
-          stinky_module_options["PostLoopWeaveExitSgpr"] = self.states.plsinHplrExitSgprIdx
-          stinky_module_options["PostLoopLoopCounterSgpr"] = self.sgprs["LoopCounter%s" % loopChar]
         # Each PLSIN block runs once, straight through, once a workgroup takes it: StinkyTofu prefetches its code
         # past the CP preload at the block's entry (block c ends where block c+1, or the PLSIN code, ends).
         copies = range(self.states.unrollLoopCopies)
