@@ -83,8 +83,14 @@ class PostLoopPrefixClonePass : public StinkyInstPass {
         : startLabel_(std::move(startLabel)),
           insertLabel_(std::move(insertLabel)),
           numWmmas_(numWmmas),
-          exitLabel_(std::move(exitLabel)),
-          skipExits_(skipExits) {}
+          skipExits_(skipExits) {
+        for (size_t pos = 0; pos <= exitLabel.size();) {
+            size_t comma = exitLabel.find(',', pos);
+            if (comma == std::string::npos) comma = exitLabel.size();
+            if (comma > pos) exitLabels_.insert(exitLabel.substr(pos, comma - pos));
+            pos = comma + 1;
+        }
+    }
 
     const char* getName() const override {
         return "PostLoopPrefixClonePass";
@@ -106,8 +112,8 @@ class PostLoopPrefixClonePass : public StinkyInstPass {
         if (hasGirFrameContract(func))
             report_fatal_error("PostLoopPrefixClonePass: the GIR frame pipeline is not supported");
 
-        // Loop copy skipExits_ in program order (it starts after the skipExits_-th branch to
-        // exitLabel_, the loop exit of the copy before it), up to its first branch.
+        // Loop copy skipExits_ in program order (it starts after the skipExits_-th branch to one
+        // of exitLabels_, the loop exit of the copy before it), up to its first branch.
         std::vector<StinkyInstruction*> copy;
         size_t cut = 0;
         int wmmas = 0;
@@ -118,7 +124,8 @@ class PostLoopPrefixClonePass : public StinkyInstPass {
                 auto* inst = dyn_cast<StinkyInstruction>(&node);
                 if (inst == nullptr || isPseudoInst(inst)) continue;
                 if (exitsSeen < skipExits_) {
-                    if (isBranch(*inst) && getBranchTarget(*inst) == exitLabel_) ++exitsSeen;
+                    if (isBranch(*inst) && exitLabels_.count(getBranchTarget(*inst)) != 0)
+                        ++exitsSeen;
                     continue;
                 }
                 if (isBranch(*inst)) {
@@ -274,7 +281,7 @@ class PostLoopPrefixClonePass : public StinkyInstPass {
     std::string startLabel_;
     std::string insertLabel_;
     int numWmmas_;
-    std::string exitLabel_;
+    std::set<std::string> exitLabels_;
     int skipExits_;
 };
 

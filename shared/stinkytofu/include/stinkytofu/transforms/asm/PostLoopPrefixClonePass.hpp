@@ -33,7 +33,8 @@ class Pass;
 /// a dropped one wrote, a dropped VALU feeds a WMMA, or a WMMA after the cut reads a register
 /// last written after the cut by something other than a WMMA or a copyable late ds_load.
 /// \p skipExits > 0 copies loop copy \p skipExits instead: it starts after the
-/// \p skipExits-th branch to \p exitLabel (the loop exit at the end of the copy before it).
+/// \p skipExits-th loop exit, a branch to any label of \p exitLabel (comma separated: each loop
+/// copy may leave the loop to its own place, e.g. the entry of the next copy's PLSIN block).
 STINKYTOFU_EXPORT std::unique_ptr<Pass> createPostLoopPrefixClonePass(std::string startLabel,
                                                                       std::string insertLabel,
                                                                       int numWmmas,

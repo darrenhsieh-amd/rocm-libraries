@@ -26,10 +26,12 @@ after the loop runs that k step (plsinHplrBlock):
 
   before the loop        plsinExit = plsin_ok ? 1 : 0;  lastCopy = (k steps - 1) % 3        (two SGPRs)
   loop exits             LoopCounterL <= plsinExit   (== 0 before: the same test for every other workgroup; the entry
-                         test keeps 0, so a single k step runs in the loop and takes the ordinary path)
-  after the loop         LoopCounterL == 0 -> ordinary path; else PLSIN block lastCopy (one per loop copy, in that
-                         copy's register layout): its sub-iterations 0 .. L-2 as the loop schedule has them (WMMAs and
-                         local reads; StinkyTofu copies them in) -> its last sub-iteration with the D store interleaved in
+                         test keeps 0, so a single k step runs in the loop and takes the ordinary path). Loop copy c - 1
+                         leaves straight for PLSIN block c's entry (the last copy falls through to LoopEndL, block 0's)
+  block entries          LoopCounterL == 0 -> ordinary path; else PLSIN block c (one per loop copy, in that copy's
+                         register layout): its sub-iterations 0 .. L-2 as the loop schedule has them (WMMAs and local
+                         reads; StinkyTofu copies them in) -> its last sub-iteration with the D store interleaved in.
+                         An exit too far for a short branch keeps a dispatch at LoopEndL on lastCopy instead.
 
 StreamK (persistent): plsin_ok also asks for a whole, real tile (_persistentPlsinOk; HalfPLR: _persistentPlsinOkValue, per
 tile in front of the main loop), the PLSIN path ends with a long branch to PersistentLoopClose, and with HalfPLR the
@@ -1230,6 +1232,7 @@ def plsinHplrInit(writer, kernel):
   writer.states.plsinHplrCopySgpr = sCopy
   writer.states.plsinHplrExitSgprIdx = sExit
   writer.states.plsinHplrPrefixWmmas = 0
+  writer.states.plsinHplrDirectExits = False
   writer.states.plsinHplrMac = {}
   module = Module("PostLoopStore HalfPLR loop exit")
   module.add(_plsinOkValue(writer, kernel, sExit, 1, 0))
@@ -1244,6 +1247,28 @@ def plsinHplrInit(writer, kernel):
 def plsinCopyLabel(lc):
   """The PLSIN block of loop copy lc (copy 0 keeps the shared block's name)."""
   return Label(PLSIN_SHARED_LABEL if lc == 0 else "PostLoopStore_Copy%u" % lc, "")
+
+
+def plsinEntryLabel(lc):
+  """Where loop copy lc - 1 leaves the loop for PLSIN block lc (lc >= 1; block 0's entry is LoopEndL)."""
+  return Label("PostLoopStore_Entry%u" % lc, "")
+
+
+def _plsinDirectExits(writer, kernel, loopModule, copies, sizes):
+  """The exit branches of loop copies 0 .. copies-2 (s_cbranch to LoopEndL, closeLoop's "exit Loop"), in program
+  order, when each can reach the block it retargets to with a short branch; None otherwise (the dispatch at LoopEndL
+  stays). Block lc's entry is past the rest of the loop and blocks 0 .. lc-1."""
+  loopChar = writer.states.indexChars[kernel["ProblemType"]["IndicesSummation"][writer.states.unrollIdx]]
+  loopEnd = Label(writer.rapLabel("LoopEnd%s" % loopChar), "").getLabelName()
+  flat = [it for it in loopModule.flatitems() if isinstance(it, Instruction)]
+  idx = [i for i, it in enumerate(flat) if isinstance(it, SCBranchSCC1) and it.labelName == loopEnd
+         and it.comment.startswith("exit Loop")]
+  if len(idx) != copies - 1:
+    return None
+  for lc, i in enumerate(idx, start=1):
+    if len(flat) - i + 4 * copies + sum(sizes[:lc]) > _SHORT_BRANCH_MAX_INSTS:
+      return None
+  return [flat[i] for i in idx]
 
 
 def plsinHplrCapture(writer, kernel, lc, u, subIterCode, macIterCode):
@@ -1279,13 +1304,12 @@ def plsinHplrBlock(writer, kernel, tPA, tPB, loopModule, loopExitCode):
   sExit, sCopy = writer.states.plsinIterSgpr, writer.states.plsinHplrCopySgpr
   module = Module("PostLoopStore HalfPLR")
   skipLabel = Label(PLSIN_SKIP_LABEL, "")
-  module.add(SCmpEQU32(src0=sgpr("LoopCounterL"), src1=0, comment="%s: the loop ran every k step?" % PLSIN_KEY))
   # Released before the blocks are generated (as before NLL3): the dispatch, which runs first, still reads sCopy.
   writer.sgprPool.checkIn(sExit)
   writer.sgprPool.checkIn(sCopy)
   writer.states.plsinIterSgpr = None
   writer.states.plsinHplrCopySgpr = None
-  blocks = Module("PostLoopStore HalfPLR blocks")
+  blocks = []
   for lc in range(copies):
     block = Module("PostLoopStore HalfPLR copy %u" % lc)
     block.add(plsinCopyLabel(lc))
@@ -1296,14 +1320,39 @@ def plsinHplrBlock(writer, kernel, tPA, tPB, loopModule, loopExitCode):
     block.add(body)
     # The next block (and the code after the last) assembles with the symbols from before this one.
     block.add(_restoreSymbols(writer, body))
-    blocks.add(block)
+    blocks.append(block)
   writer.states.plsinHplrMac = None
+  sizes = [countInstruction(b) + 2 * prefixWmmas for b in blocks]
+  exits = _plsinDirectExits(writer, kernel, loopModule, copies, sizes)
+  writer.states.plsinHplrDirectExits = exits is not None
+  if exits is not None:
+    # Direct exits: loop copy lc - 1 leaves the loop to block lc's entry (the last copy falls through to block 0's).
+    # Each entry sends a workgroup that ran every k step to the ordinary path.
+    for lc in range(copies):
+      if lc:
+        exits[lc - 1].labelName = plsinEntryLabel(lc).getLabelName()
+        module.add(plsinEntryLabel(lc))
+      module.add(SCmpEQU32(src0=sgpr("LoopCounterL"), src1=0, comment="%s: the loop ran every k step?" % PLSIN_KEY))
+      span = 4 * copies + sum(sizes[lc:])
+      if span > _SHORT_BRANCH_MAX_INSTS:
+        with writer.allocTmpSgpr(3, tag="plsinSkip") as tmpSgprInfo:
+          module.add(writer.longBranchScc1(skipLabel, posNeg=1, tmpSgprInfo=tmpSgprInfo,
+                                           comment="%s: ordinary path" % PLSIN_KEY))
+      else:
+        module.add(SCBranchSCC1(labelName=skipLabel.getLabelName(), comment="%s: ordinary path" % PLSIN_KEY))
+      module.add(deepcopy(loopExitCode))
+      module.add(SWaitCnt(dscnt=0, comment="%s: the local reads the loop issued for the last k step" % PLSIN_KEY))
+      module.add(blocks[lc])
+    module.add(skipLabel)
+    region = Module("noLoadLoopBody")
+    region.add(module)
+    return region
   # The dispatch branches to block lc over the blocks before it (s_cbranch reaches +-32K instructions; each copy
   # adds about two instructions per WMMA); past that reach they are long branches, as the ordinary-path one.
+  module.add(SCmpEQU32(src0=sgpr("LoopCounterL"), src1=0, comment="%s: the loop ran every k step?" % PLSIN_KEY))
   dispatch = Module("PostLoopStore HalfPLR dispatch")
   dispatch.add(deepcopy(loopExitCode))
   dispatch.add(SWaitCnt(dscnt=0, comment="%s: the local reads the loop issued for the last k step" % PLSIN_KEY))
-  sizes = [countInstruction(b) + 2 * prefixWmmas for b in blocks.items()]
   for lc in range(1, copies):
     dispatch.add(SCmpEQU32(src0=sgpr(sCopy), src1=lc, comment="%s: loop copy %u would run it?" % (PLSIN_KEY, lc)))
     if 4 * copies + sum(sizes[:lc]) > _SHORT_BRANCH_MAX_INSTS:
@@ -1320,7 +1369,8 @@ def plsinHplrBlock(writer, kernel, tPA, tPB, loopModule, loopExitCode):
   else:
     module.add(SCBranchSCC1(labelName=skipLabel.getLabelName(), comment="%s: ordinary path" % PLSIN_KEY))
   module.add(dispatch)
-  module.add(blocks)
+  for block in blocks:
+    module.add(block)
   module.add(skipLabel)
   # The region StinkyTofu schedules and inserts waits in: prologue through the last Module("noLoadLoopBody").
   region = Module("noLoadLoopBody")

@@ -191,6 +191,8 @@ def test_plsin_gfx1250_long_branches(monkeypatch, config, index):
     # (B-rotate's branch to the odd-wave copy spans one PLSIN path only and stays short)
     assert not re.search(r"s_cbranch_scc[01] label_PostLoopStore_End(_Opt)?\s", source), name
     if kernel["HalfPLR"]:
+      # the loop exits cannot reach the blocks either: the dispatch at LoopEndL picks the block
+      assert "PostLoopStore_Entry" not in source and "would run it?" in source, name
       continue
     lines = source.split("\n")
     after = [lines[i + 1] for i, line in enumerate(lines[:-1]) if line.startswith("s_cmp_eq_u32 s[sgprAlpha]")]
@@ -201,7 +203,9 @@ def test_plsin_gfx1250_long_branches(monkeypatch, config, index):
 
 def test_plsin_gfx1250_halfplr_block_per_loop_copy():
   """HalfPLR: every loop copy has a PLSIN block of its own, in loop copy order, each with its own store, so no
-  register moves run in front of a shared block."""
+  register moves run in front of a shared block. Loop copy c - 1 leaves the loop straight to block c's entry (the last
+  copy falls through to LoopEndL, block 0's), which sends a workgroup that ran every k step to the ordinary path: no
+  dispatch."""
   kernels, results = _emit("plsin_gfx1250.yaml", 10)
   checked = 0
   for (name, source, error), kernel in zip(results, kernels):
@@ -215,6 +219,13 @@ def test_plsin_gfx1250_halfplr_block_per_loop_copy():
     assert starts == sorted(starts), name
     for c in copies:
       assert "label_Summation_End_PostLoopStore_C%u:" % c in source, (name, c)
+    exits = re.findall(r"^s_cbranch_scc1 (\w+)\s+// exit Loop", source, re.M)
+    assert exits == ["label_PostLoopStore_Entry%u" % c for c in copies], (name, exits)
+    assert "would run it?" not in source, name
+    entries = [source.index("label_LoopEndL:")] + [source.index("label_PostLoopStore_Entry%u:" % c) for c in copies]
+    for entry, start in zip(entries, starts):
+      head = source[entry:start]
+      assert entry < start and "s_cmp_eq_u32 s[sgprLoopCounterL], 0" in head and "label_PostLoopStore_End" in head, name
     checked += 1
   assert checked, "no HalfPLR kernel in the group"
 

@@ -178,6 +178,37 @@ TEST_F(PostLoopPrefixClonePassTest, SkipExitsCopiesTheLaterLoopCopy) {
     EXPECT_NE(text(*out[1]).find("v90 = \"st.v_add_f32\""), std::string::npos);
 }
 
+// Direct loop exits: each loop copy leaves to its own label (copy 0 to entry1, copy 1 to entry2),
+// so the exit label is a list and loop copy 2 starts after one branch to each.
+TEST_F(PostLoopPrefixClonePassTest, ExitLabelListCountsEveryLoopExit) {
+    auto exitTo = [](const std::string& label) {
+        return "  \"st.s_cbranch_scc1\"(\"" + label +
+               "\", SCC0) { issueCycles = 1, latencyCycles = 1 }\n";
+    };
+    const std::string add =
+        "  v90 = \"st.v_add_f32\"(v91, v92) { issueCycles = 1, latencyCycles = 5 }\n";
+    const std::string ir = "st.func @plsin() {\n^loop1:\n" + wmma("0:7", "60:67") +
+                           exitTo("entry1") + "^copy1:\n" + wmma("16:23", "68:75") +
+                           exitTo("entry2") + "^copy2:\n" + wmma("24:31", "76:83") +
+                           exitTo("loop1") + "^exit:\n" + add + "^entry1:\n" + add + "^entry2:\n" +
+                           add + "^plsin2:\n" + add + "}\n";
+    StinkyIRConverter converter(arch);
+    Function* func = converter.convertToFunction(ir);
+    ASSERT_NE(func, nullptr);
+
+    PassContext passCtx;
+    AnalysisManager am;
+    registerAllAnalyses(am);
+    createPostLoopPrefixClonePass("loop1", "plsin2", 1, "exit,entry1,entry2", 2)
+        ->run(*func, passCtx, am);
+
+    const auto out = insts(*block(*func, "plsin2"));
+    ASSERT_EQ(out.size(), 2u);
+    EXPECT_NE(text(*out[0]).find("v[76:83] = \"st.v_wmma_f32_16x16x32_bf16\"(v[24:31]"),
+              std::string::npos)
+        << text(*out[0]);
+}
+
 // All late loads are copied, in scheduled order, even past the warning limit (9).
 TEST_F(PostLoopPrefixClonePassTest, TenLateLoadsWarnAndAreAllCopied) {
     StinkyIRConverter converter(arch);

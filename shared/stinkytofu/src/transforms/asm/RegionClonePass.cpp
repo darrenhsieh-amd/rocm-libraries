@@ -825,12 +825,18 @@ bool addSingleStepJump(Function& func, BasicBlock& cloneTail, BasicBlock* contin
             return skipSingleStep("instruction " + std::to_string(i) + " differs");
 
     // 2. No more memory ops in flight than the block's waits assume (in-order queues: the clone's
-    //    in-flight ops are then a tail of the block's).
+    //    in-flight ops are then a tail of the block's). More local reads only: the jump waits for
+    //    the oldest first (the block's waits can be looser than the clone, e.g. when only one loop
+    //    exit reaches the block).
     const InFlight cloneInFlight = inFlightAfter(clone);
     const InFlight copyInFlight = inFlightAfter(copy);
-    for (int c = 0; c < waitcnt::CK_Count; ++c)
-        if (cloneInFlight[c] > copyInFlight[c])
+    std::optional<int> drainDs;
+    for (int c = 0; c < waitcnt::CK_Count; ++c) {
+        if (cloneInFlight[c] <= copyInFlight[c]) continue;
+        if (c != waitcnt::CK_DS)
             return skipSingleStep("counter " + std::to_string(c) + " has more in flight");
+        drainDs = copyInFlight[c];
+    }
 
     // 3. What only the clone does is not observed past the join: registers its dropped
     //    instructions write, SCC (the branch's compare), and memory it writes.
@@ -960,12 +966,30 @@ bool addSingleStepJump(Function& func, BasicBlock& cloneTail, BasicBlock* contin
     }
     cmp->addModifier<CommentData>(
         CommentData{"PostLoopStoreInNll: single k step on the PLSIN path?"});
+    // With local reads to drain, the jump goes through a wait placed after the clone tail (reached
+    // only by the jump, so the path into the loop does not wait).
+    const std::string target = drainDs ? joinLabel + "_Wait" : joinLabel;
     StinkyInstruction* br = builder.create(getMCIDByUOp(GFX::s_cbranch_scc1, archId), tailBranch);
-    br->addSrcReg(StinkyRegister(joinLabel));
-    br->addModifier<LabelData>(LabelData{joinLabel});
+    br->addSrcReg(StinkyRegister(target));
+    br->addModifier<LabelData>(LabelData{target});
     br->addModifier<CommentData>(
         CommentData{"PostLoopStoreInNll: rest of the k step in the block"});
-    func.addEdge(&cloneTail, joinTail);
+    if (drainDs) {
+        BasicBlock* drain = func.createBasicBlockAfter(&cloneTail, target);
+        insertLabelAtStart(*drain, target, archId);
+        AsmIRBuilder drainBuilder(*drain, archId);
+        StinkyInstruction* wait = drainBuilder.create(getMCIDByUOp(GFX::s_wait_dscnt, archId));
+        wait->addSrcReg(StinkyRegister(*drainDs));
+        SWaitCntData data;
+        data.dlcnt = *drainDs;
+        wait->addModifier<SWaitCntData>(data);
+        wait->addModifier<CommentData>(
+            CommentData{"PostLoopStoreInNll: the block's waits allow fewer local reads"});
+        appendBranchTo(func, *drain, joinTail, joinLabel, archId);
+        func.addEdge(&cloneTail, drain);
+    } else {
+        func.addEdge(&cloneTail, joinTail);
+    }
     if (spill) {
         StinkyInstruction* restore =
             builder.create(getMCIDByUOp(GFX::s_cmp_eq_u32, archId), tailBranch);
@@ -975,7 +999,8 @@ bool addSingleStepJump(Function& func, BasicBlock& cloneTail, BasicBlock* contin
         restore->addModifier<CommentData>(CommentData{"restore SCC"});
     }
     PASS_DEBUG(std::cerr << "[RegionClonePass] single k step jump to " << joinLabel << " after "
-                         << numWmmas << " WMMAs" << (spill ? ", SCC kept" : "") << "\n");
+                         << numWmmas << " WMMAs" << (spill ? ", SCC kept" : "")
+                         << (drainDs ? ", local reads drained" : "") << "\n");
     return true;
 }
 

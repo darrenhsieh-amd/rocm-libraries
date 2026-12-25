@@ -39,8 +39,9 @@ class Pass;
 /// clone's tail into PLSIN block `blockLabel` right after the block's copy of the clone's last
 /// WMMA, so the rest of that k step runs in the block. The branch is added only when the block's
 /// copy matches the clone instruction for instruction, the block expects at least as many memory
-/// ops in flight, and nothing the clone wrote on its own is read past the join; otherwise the
-/// kernel keeps the ordinary path.
+/// ops in flight (local reads aside: the branch then goes through an s_wait_dscnt after the clone
+/// tail), and nothing the clone wrote on its own is read past the join; otherwise the kernel keeps
+/// the ordinary path.
 struct PostLoopSingleStepSpec {
     std::string loopLabel;
     std::string blockLabel;

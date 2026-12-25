@@ -65,7 +65,7 @@ from .Components.ClusterLoad import ClusterLoadTDM
 from .Components.TDMFuse import (tdmFusedGroups, tdmGroupWaveRanges, tdmGrouping,
                                  tdmLiveScales, tdmStashedMembers, TDM_GROUPING_DEFAULT)
 from .Components.PostLoopStoreInNll import plsinInThisNll, plsinSplit, plsinEpilogueLoad, plsinHalfPlr, plsinHplrInit, \
-  plsinHplrCapture, plsinHplrBlock, plsinHplrEpilogueFlag, plsinCopyLabel, PLSIN_SKIP_LABEL
+  plsinHplrCapture, plsinHplrBlock, plsinHplrEpilogueFlag, plsinCopyLabel, plsinEntryLabel, PLSIN_SKIP_LABEL
 from .Components.Subtile.Kernel import *
 from .Components.Subtile.SubtileLdsLayout import applyLdsLayout
 from .Components.Subtile.SubtileLsu import emitLsuTileReduction, releaseLsuTileReduction
@@ -670,6 +670,7 @@ class StateValues:
   plsinHplrCopySgpr: object              = None    # PostLoopStoreInNll + HalfPLR: SGPR = loop copy of the last k step
   plsinNoEpilogueSgpr: object            = None    # PostLoopStoreInNll + HalfPLR + StreamK: SGPR = 1 when the call uses no run-time epilogue
   plsinHplrPrefixWmmas: int              = 0       # PostLoopStoreInNll + HalfPLR: WMMAs of loop copy 0's sub-iterations 0..L-2
+  plsinHplrDirectExits: bool             = False   # PostLoopStoreInNll + HalfPLR: loop copy c leaves the loop to PLSIN block c+1
                                                    # (StinkyTofu copies them into the PLSIN block: PostLoopPrefixWmmas)
   plsinEntryLabels: list                 = field(default_factory=list)  # PostLoopStoreInNll without HalfPLR: (entry, end) of each PLSIN path
   subtileFusedStoreNoActivation: bool    = False   # fused arm emits only the no-activation store body
@@ -8888,8 +8889,11 @@ class KernelWriter(PersistentKernelState, StreamKKernelState, metaclass=abc.ABCM
           Label(self.rapLabel("LoopBegin%s" % loopChar), "").getLabelName()
         stinky_module_options["PostLoopPrefixInsertLabel"] = ",".join(
           plsinCopyLabel(c).getLabelName() for c in range(self.states.unrollLoopCopies))
-        stinky_module_options["PostLoopPrefixExitLabel"] = \
-          Label(self.rapLabel("LoopEnd%s" % loopChar), "").getLabelName()
+        # Loop copy c > 0 starts after c loop exits: with direct exits they branch to LoopEndL or a block's entry.
+        exitLabels = [Label(self.rapLabel("LoopEnd%s" % loopChar), "").getLabelName()]
+        if self.states.plsinHplrDirectExits:
+          exitLabels += [plsinEntryLabel(c).getLabelName() for c in range(1, self.states.unrollLoopCopies)]
+        stinky_module_options["PostLoopPrefixExitLabel"] = ",".join(exitLabels)
         if kernel["InitCIterWmma"] == 1:
           # A single k step runs in the InitC clone, which then jumps into block 0 (RegionClonePass checks the join).
           stinky_module_options["PostLoopWeaveExitSgpr"] = self.states.plsinHplrExitSgprIdx

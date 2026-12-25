@@ -1,11 +1,18 @@
 # Copyright Advanced Micro Devices, Inc., or its affiliates.
 # SPDX-License-Identifier: MIT
 """PostLoopStoreInNll placement helpers on their own (no kernel): stores per WMMA, the store window, where _interleaveStores puts
-the store units, the B-rotate accumulator map, and the alpha == 1 test in front of the two PLSIN stores."""
+the store units, the B-rotate accumulator map, the alpha == 1 test in front of the two PLSIN stores, and which loop exits
+HalfPLR retargets to the PLSIN blocks."""
 import pytest
 
 from tensilelite.Common.DataType import DataType
-from tensilelite.Components.PostLoopStoreInNll import _alphaIsOne, _bRotateAcc, _placeUnits, _plsinWindow, plsinStoresPerWmma
+from types import SimpleNamespace
+
+from rocisa.code import Label, Module
+from rocisa.instruction import SCBranchSCC0, SCBranchSCC1, SNop
+
+from tensilelite.Components.PostLoopStoreInNll import _alphaIsOne, _bRotateAcc, _placeUnits, _plsinDirectExits, _plsinWindow, \
+  plsinStoresPerWmma
 from tensilelite.SolutionStructs.segment_interleave import b_rotate_tile_swaps
 
 pytestmark = pytest.mark.unit
@@ -80,3 +87,44 @@ def test_alpha_is_one(compute, hpa, streamK, code):
   # The same compare as the OptNLL guard's, in the compute type, so W_a1 is taken exactly when OptNLL would be.
   kernel = {"ProblemType": {"ComputeDataType": DataType(compute), "HighPrecisionAccumulate": hpa}, "StreamK": streamK}
   assert [str(inst).split("//")[0].strip() for inst in _alphaIsOne(kernel, 10).flatitems()] == code
+
+
+def _loop(exits, nops=0, exitComment="exit LoopL"):
+  """Three loop copies, each ended by its exit (the last one by the branch back instead) after `nops` instructions."""
+  loop = Module("loop")
+  loop.add(Label("LoopBeginL", ""))
+  for c in range(3):
+    for _ in range(nops):
+      loop.add(SNop(waitState=0, comment=""))
+    if c < exits:
+      loop.add(SCBranchSCC1(labelName=Label("LoopEndL", "").getLabelName(), comment=exitComment))
+  loop.add(SCBranchSCC0(labelName=Label("LoopBeginL", "").getLabelName(), comment="restart LoopL"))
+  return loop
+
+
+_WRITER = SimpleNamespace(states=SimpleNamespace(indexChars="IJKL", unrollIdx=0), rapLabel=lambda name: name)
+_KERNEL = {"ProblemType": {"IndicesSummation": [3]}}
+
+
+def test_direct_exits_are_the_loop_copies_exits():
+  loop = _loop(2)
+  exits = _plsinDirectExits(_WRITER, _KERNEL, loop, 3, [10, 10, 10])
+  assert [e.labelName for e in exits] == ["label_LoopEndL"] * 2
+  # The very instructions in the loop, so retargeting one retargets the loop's branch.
+  exits[0].labelName = "label_PostLoopStore_Entry1"
+  assert [i.labelName for i in loop.flatitems() if isinstance(i, SCBranchSCC1)] == \
+    ["label_PostLoopStore_Entry1", "label_LoopEndL"]
+
+
+@pytest.mark.parametrize("exits, comment", [(1, "exit LoopL"), (2, "skip LoopL")], ids=["one_exit", "not_an_exit"])
+def test_direct_exits_need_one_exit_per_copy_but_the_last(exits, comment):
+  assert _plsinDirectExits(_WRITER, _KERNEL, _loop(exits, exitComment=comment), 3, [10, 10, 10]) is None
+
+
+def test_direct_exits_only_within_short_branch_reach():
+  # Copy 0's exit passes the rest of the loop and block 0; copy 1's also block 1.
+  nops = 100
+  rest0 = 2 * nops + 2 + 1  # copies 1 and 2, copy 1's exit, the branch back, and the exit itself
+  fits = 16384 - rest0 - 12
+  assert _plsinDirectExits(_WRITER, _KERNEL, _loop(2, nops), 3, [fits, 0, 0]) is not None
+  assert _plsinDirectExits(_WRITER, _KERNEL, _loop(2, nops), 3, [fits + 1, 0, 0]) is None
