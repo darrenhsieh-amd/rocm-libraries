@@ -60,6 +60,7 @@ SwPrefetchNodePlan findSwPrefetchNodes(Function& func, const SwPrefetchRelPhase1
     const std::vector<Loop> loops = detectLoops(func);
     const Loop* mainLoop = findMainLoop(loops, layout);
     if (mainLoop == nullptr) return plan;
+    plan.mainLoopHeader = mainLoop->headerBB;
     for (BasicBlock* bb : mainLoop->bodyBBs) {
         plan.mainLoopEnd = std::max(plan.mainLoopEnd, blockEnd(layout, bb));
         plan.mainLoopBlocks.push_back(bb);

@@ -1564,6 +1564,26 @@ std::vector<StinkyInstruction*> insertSwPrefetchInstPcRelAtBlockStart(BasicBlock
     return prefetches;
 }
 
+StinkyInstruction* insertSwPrefetchInstPcRelWithLength(BasicBlock& bb, IRList::iterator pos,
+                                                       GfxArchID archId, bool emitXnackWait,
+                                                       const StinkyRegister& length) {
+    const HwInstDesc* pfMc = getMCIDByUOp(GFX::s_prefetch_inst_pc_rel, archId);
+    if (pfMc == nullptr) return nullptr;
+    AsmIRBuilder builder(bb, archId);
+    if (needsSwPrefetchXcntWait(bb, pos, emitXnackWait)) {
+        if (const HwInstDesc* xcntMc = getMCIDByUOp(GFX::s_wait_xcnt, archId)) {
+            StinkyInstruction* xcnt = builder.create(xcntMc);
+            xcnt->addSrcReg(StinkyRegister(0));  // xcnt = 0
+            bb.insertIR(pos, xcnt);
+        }
+    }
+    StinkyInstruction* prefetch = builder.create(pfMc);
+    addSwPrefetchInstPcRelOperands(*prefetch);
+    prefetch->setSrcReg(1, length);
+    bb.insertIR(pos, prefetch);
+    return prefetch;
+}
+
 void setSwPrefetchInstPcRelOffset(StinkyInstruction& prefetch, int64_t offset) {
     prefetch.setSrcReg(0, StinkyRegister(static_cast<int32_t>(offset)));
 }
