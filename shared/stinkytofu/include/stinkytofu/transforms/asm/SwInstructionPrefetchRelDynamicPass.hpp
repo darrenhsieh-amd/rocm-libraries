@@ -20,16 +20,14 @@ class StinkyAsmModule;
 /// (`insertSwPrefetchLabelsDynamicPerBbAnchor`). When false, uses global `32640 + k×4096`.
 /// \p entryWindowBytes: 0 = off.
 ///
-/// \p entryLabels / \p entryEndLabels Entry bursts (comma separated, paired in order): the code
-/// from each entry label up to its end label is prefetched from the entry block; blocks it fetches
-/// in full get no grid prefetch. Empty = off. The module factory takes them from
-/// `SwPrefetchEntryLabel` / `SwPrefetchEntryEndLabel`.
+/// \p twoStage Two-stage prefetch past the main loop (SwPrefetchTwoStage.hpp): the entry window
+/// stops at the main loop end and each node past it is fetched on its own. Needs an entry window.
 STINKYTOFU_EXPORT std::unique_ptr<Pass> createSwInstructionPrefetchRelDynamicPass(
     const std::string& debugOutputPath, bool usePerBbAnchorPrefetchGrid = true,
-    int entryWindowBytes = 0, const std::string& entryLabels = {},
-    const std::string& entryEndLabels = {});
+    int entryWindowBytes = 0, bool twoStage = false);
 
-/// Reads `SwInstructionPrefetchEntryWindowBytes` from the module options. Debug output:
+/// Reads `SwInstructionPrefetchEntryWindowBytes` and `SwPrefetchTwoStage` from the module
+/// options. Debug output:
 /// `<outputDir>/<kernel_basename>/sw_inst_prefetch_rel_dynamic_pass.txt`
 STINKYTOFU_EXPORT std::unique_ptr<Pass> createSwInstructionPrefetchRelDynamicPass(
     StinkyAsmModule& module, bool usePerBbAnchorPrefetchGrid = true);

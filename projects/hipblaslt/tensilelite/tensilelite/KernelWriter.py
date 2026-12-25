@@ -65,7 +65,7 @@ from .Components.ClusterLoad import ClusterLoadTDM
 from .Components.TDMFuse import (tdmFusedGroups, tdmGroupWaveRanges, tdmGrouping,
                                  tdmLiveScales, tdmStashedMembers, TDM_GROUPING_DEFAULT)
 from .Components.PostLoopStoreInNll import plsinInThisNll, plsinSplit, plsinEpilogueLoad, plsinHalfPlr, plsinHplrInit, \
-  plsinHplrCapture, plsinHplrBlock, plsinEpilogueFlag, plsinCopyLabel, plsinEntryLabel, PLSIN_SKIP_LABEL
+  plsinHplrCapture, plsinHplrBlock, plsinEpilogueFlag, plsinCopyLabel, plsinEntryLabel, PLSIN_KEY
 from .Components.Subtile.Kernel import *
 from .Components.Subtile.SubtileLdsLayout import applyLdsLayout
 from .Components.Subtile.SubtileLsu import emitLsuTileReduction, releaseLsuTileReduction
@@ -672,7 +672,6 @@ class StateValues:
   plsinHplrPrefixWmmas: int              = 0       # PostLoopStoreInNll + HalfPLR: WMMAs of loop copy 0's sub-iterations 0..L-2
   plsinHplrDirectExits: bool             = False   # PostLoopStoreInNll + HalfPLR: loop copy c leaves the loop to PLSIN block c+1
                                                    # (StinkyTofu copies them into the PLSIN block: PostLoopPrefixWmmas)
-  plsinEntryLabels: list                 = field(default_factory=list)  # PostLoopStoreInNll without HalfPLR: (entry, end) of each PLSIN path
   subtileFusedStoreNoActivation: bool    = False   # fused arm emits only the no-activation store body
   subtileM32ValidBlocksSgpr: Optional[int] = None  # SubtileMGuard SGPR
   subtileN16ValidBlocksSgpr: Optional[int] = None  # SubtileNGuard SGPR
@@ -8898,16 +8897,11 @@ class KernelWriter(PersistentKernelState, StreamKKernelState, metaclass=abc.ABCM
         if self.states.plsinHplrDirectExits:
           exitLabels += [plsinEntryLabel(c).getLabelName() for c in range(1, self.states.unrollLoopCopies)]
         stinky_module_options["PostLoopPrefixExitLabel"] = ",".join(exitLabels)
-        # Each PLSIN block runs once, straight through, once a workgroup takes it: StinkyTofu prefetches its code
-        # past the CP preload at the block's entry (block c ends where block c+1, or the PLSIN code, ends).
-        copies = range(self.states.unrollLoopCopies)
-        stinky_module_options["SwPrefetchEntryLabel"] = ",".join(plsinCopyLabel(c).getLabelName() for c in copies)
-        stinky_module_options["SwPrefetchEntryEndLabel"] = ",".join(
-          (plsinCopyLabel(c + 1) if c + 1 < len(copies) else Label(PLSIN_SKIP_LABEL, "")).getLabelName() for c in copies)
-      elif self.states.plsinEntryLabels:
-        # Without HalfPLR each PLSIN path (OptNLL's, the NLL's) also runs once, straight through: the same entry prefetch.
-        stinky_module_options["SwPrefetchEntryLabel"] = ",".join(Label(e, "").getLabelName() for e, _ in self.states.plsinEntryLabels)
-        stinky_module_options["SwPrefetchEntryEndLabel"] = ",".join(Label(x, "").getLabelName() for _, x in self.states.plsinEntryLabels)
+      # Two-stage instruction prefetch past the main loop (StinkyTofu SwInstructionPrefetchRelDynamicPass): the
+      # kernel-entry window stops at the main loop end and each path after it is fetched on its own. On for PLSIN
+      # kernels; the rest follow SwPrefetchTwoStageNonPlsin.
+      stinky_module_options["SwPrefetchTwoStage"] = bool(kernel.get(PLSIN_KEY)) \
+        or bool(globalParameters.get("SwPrefetchTwoStageNonPlsin", False))
       # Prefetch lead before its tensor_load, in WMMA windows. With HalfPLR the loop body holds
       # three TDM stages: measured best ~25 when A is sub-byte and ~30 otherwise on gfx1250
       # MAF (it was 40 while the hazard model delayed each prefetch by about 5 windows).

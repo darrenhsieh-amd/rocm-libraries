@@ -1358,8 +1358,8 @@ int insertSwPrefetchLabelsDynamicPerBbAnchor(
 
 int insertSwPrefetchEntryWindow(Function& func, GfxArchID archId, int64_t windowBytes,
                                 const std::unordered_map<std::string, int64_t>* asmSetSymbols,
-                                bool emitXnackWait, std::ostream* dbgOut,
-                                const char* debugPassTag) {
+                                bool emitXnackWait, std::ostream* dbgOut, const char* debugPassTag,
+                                std::vector<StinkyInstruction*>* hintsOut) {
     if (windowBytes <= 0) return 0;
     const HwInstDesc* pfMc = getMCIDByUOp(GFX::s_prefetch_inst_pc_rel, archId);
     if (pfMc == nullptr) return 0;
@@ -1442,6 +1442,7 @@ int insertSwPrefetchEntryWindow(Function& func, GfxArchID archId, int64_t window
                     << " target=" << int64_t(k) * kSwPrefetchSpacingBytes << " koffset=" << koffset
                     << "\n";
     }
+    if (hintsOut != nullptr) *hintsOut = hints;
     return count;
 }
 
@@ -1565,5 +1566,9 @@ std::vector<StinkyInstruction*> insertSwPrefetchInstPcRelAtBlockStart(BasicBlock
 
 void setSwPrefetchInstPcRelOffset(StinkyInstruction& prefetch, int64_t offset) {
     prefetch.setSrcReg(0, StinkyRegister(static_cast<int32_t>(offset)));
+}
+
+void setSwPrefetchInstPcRelLines(StinkyInstruction& prefetch, int64_t lines) {
+    prefetch.setSrcReg(2, StinkyRegister(static_cast<int32_t>(lines - 1)));
 }
 }  // namespace stinkytofu
