@@ -12,7 +12,10 @@ copy of that sub-iteration, with the store of every B tile placed after the WMMA
   last sub-iteration copy + D store  -->  kernel end
 
 plsin_ok is decided at run time per workgroup: GSU == 1, beta == 0, alpha == 1 and K needs no tail loop. Every other
-tile keeps today's path. Edge tiles take the PLSIN path too: the store backend bounds them (_StoreBackend).
+tile keeps today's path. Edge tiles take the PLSIN path too: the store backend bounds them (_StoreBackend). A kernel
+with a run-time epilogue (bias / ScaleAlphaVec / activation a call may leave off) loads those kernargs early in the
+prologue and folds them into one SGPR, plsinNoEpilogue, in front of the first wait for the tensor loads
+(plsinEpilogueFlag); plsin_ok reads it.
 The PLSIN store has no alpha multiply: one store only, so the code after it stays where it was (a second store with
 alpha moved the code behind it by thousands of instructions and cost more than it saved).
 
@@ -24,7 +27,8 @@ HalfPLR (1 or 2) has no NLL: the main loop's last k step plays its part. A workg
 k step early, at the loop's own entry / exit tests, so the loop code and its schedule do not change; the PLSIN block
 after the loop runs that k step (plsinHplrBlock):
 
-  before the loop        plsinExit = plsin_ok ? 1 : 0;  lastCopy = (k steps - 1) % 3        (two SGPRs)
+  prologue               plsinExit = plsin_ok ? 1 : 0;  lastCopy = (k steps - 1) % 3        (two SGPRs; in front of
+                         the first wait for the tensor loads, where the wave idles)
   loop exits             LoopCounterL <= plsinExit   (== 0 before: the same test for every other workgroup; the entry
                          test keeps 0, so a single k step runs in the loop and takes the ordinary path). Loop copy c - 1
                          leaves straight for PLSIN block c's entry (the last copy falls through to LoopEndL, block 0's)
@@ -35,7 +39,7 @@ after the loop runs that k step (plsinHplrBlock):
 
 StreamK (persistent): plsin_ok also asks for a whole, real tile (_persistentPlsinOk; HalfPLR: _persistentPlsinOkValue, per
 tile in front of the main loop), the PLSIN path ends with a long branch to PersistentLoopClose, and with HalfPLR the
-run-time epilogue term is one kernel-wide flag set in front of the persistent loop (plsinHplrEpilogueFlag). With a spatial
+run-time epilogue term is one kernel-wide flag set in front of the persistent loop (plsinEpilogueFlag). With a spatial
 cluster the HalfPLR plsin_ok has no phantom term: the peers of a cluster share the work item, so they leave the main loop
 together (a phantom peer on the ordinary path would run the loop's last k step, with its cluster barrier, alone); the
 phantom peer's TDM store is skipped in the flush instead.
@@ -79,6 +83,8 @@ PLSIN_SKIP_LABEL = "PostLoopStore_End"
 PLSIN_SHARED_LABEL = "PostLoopStore_Shared"
 # s_cbranch reaches +-32K instructions; past this size the skip branch goes long.
 _SHORT_BRANCH_MAX_INSTS = 16384
+# HalfPLR unrolls the main loop into three copies (loopCopies): the last k step runs in copy (k steps - 1) % 3.
+_HPLR_LOOP_COPIES = 3
 
 
 class _StoreBackend:
@@ -371,11 +377,12 @@ def plsinEpilogueLoad(writer, kernel, where="ord"):
   epilogue kernargs into temporaries that go back to the pool after plsin_ok.
 
   where "opt" (OptNLL, generated on copies of the register pools): no UNDEFs, the ordinary NLL follows in the file; the
-  set of lent SGPR variables is put back when OptNLL ends (plsinOptNllEnd)."""
+  set of lent SGPR variables is put back when OptNLL ends (plsinOptNllEnd). where "prologue" (plsinPrologueEpilogueLoad):
+  the run-time epilogue kernargs only, into temporaries; the NLL then loads none of them (plsinNoEpilogue holds them)."""
   writer.states.plsinEpilogueRegs = None
   if where == "opt":
     writer.states.plsinOptNllLent = set(writer.states.freeSgprVarPool)
-  if plsinSharedStoreSgprs(writer, kernel):
+  if plsinSharedStoreSgprs(writer, kernel) and where != "prologue":
     module = Module("PostLoopStore store kernargs")
     module.addComment1("%s: store kernargs for plsin_ok and both paths (no wait here)" % PLSIN_KEY)
     # The pool moves made between here and endSummation, so the store SGPRs land where they would have.
@@ -388,7 +395,7 @@ def plsinEpilogueLoad(writer, kernel, where="ord"):
     return module
   terms = plsinEpilogueTerms(kernel)
   module = Module("PostLoopStore epilogue kernargs")
-  if not terms:
+  if not terms or (writer.states.plsinNoEpilogueSgpr is not None and where != "prologue"):
     return module
   module.addComment1("%s: load %s for plsin_ok (no wait here)" % (PLSIN_KEY, ", ".join(terms)))
   dwords = [(t, 1 if t == "ActivationType" else 2) for t in terms]
@@ -424,8 +431,14 @@ def plsinEpilogueLoad(writer, kernel, where="ord"):
 
 
 def _plsinEpilogueOk(writer, kernel, skipLabel, isLongBranch):
-  """plsin_ok term: every run-time epilogue kernarg loaded at the NLL start is 0."""
+  """plsin_ok term: every run-time epilogue kernarg is 0 (plsinNoEpilogue, folded in the prologue)."""
   module = Module("plsin_ok epilogue")
+  flag = writer.states.plsinNoEpilogueSgpr
+  if flag is not None:
+    module.add(SCmpEQU32(src0=sgpr(flag), src1=1, comment="plsinNoEpilogue (set in the prologue)"))
+    with (writer.allocTmpSgpr(3, tag="plsinEpilogueOk") if isLongBranch else nullcontext()) as tmpSgprInfo:
+      module.add(_branchOut(writer, skipLabel, isLongBranch, tmpSgprInfo)("the call uses a run-time epilogue"))
+    return module
   if writer.states.plsinStoreSgprsLoaded:
     terms = plsinEpilogueTerms(kernel)
     if not terms:
@@ -521,6 +534,10 @@ def _plsinOkCheck(writer, kernel, skipLabel, isLongBranch, epilogueOnly=False):
   # First, on the registers loaded at the NLL start, which go back to the pool before the other terms take theirs.
   module.add(_plsinEpilogueOk(writer, kernel, skipLabel, isLongBranch))
   _releaseEpilogueRegs(writer, checkIn=False)  # plsinSplit returned them to the pool before the body
+  if writer.states.plsinNoEpilogueSgpr is not None and not persistent:
+    # the last reader (OptNLL's check came first)
+    writer.sgprPool.checkIn(writer.states.plsinNoEpilogueSgpr)
+    writer.states.plsinNoEpilogueSgpr = None
   with writer.allocTmpSgpr(4, tag="plsinOkCheck") as tmpSgprInfo:
     tmpSgpr = tmpSgprInfo.idx
     branchOut = _branchOut(writer, skipLabel, isLongBranch, tmpSgprInfo)
@@ -1115,21 +1132,26 @@ def _keepLentSgprVars(writer):
       writer.sgprPool.addFromCheckOut(writer.sgprs[n])
 
 
-def plsinHplrEpilogueLoad(writer, kernel):
-  """Early in the prologue (once the kernarg SGPRs are defined): issue the run-time epilogue kernarg loads that
-  plsinHplrInit checks in front of the main loop, so the prologue hides their latency."""
-  if not plsinHalfPlr(kernel):
-    return Module("PostLoopStore HalfPLR epilogue kernargs (none)")
+def plsinPrologueEpilogueLoad(writer, kernel):
+  """Early in the prologue (once the kernarg SGPRs are defined): issue the run-time epilogue kernarg loads, so the
+  prologue hides their latency. HalfPLR: plsinHplrInit checks them in front of the main loop; otherwise
+  plsinEpilogueFlag folds them into plsinNoEpilogue there and the NLL's plsin_ok reads that (no load in the NLL)."""
+  if not plsinEpilogueTerms(kernel):
+    return Module("PostLoopStore epilogue kernargs (none)")
   with _keepLentSgprVars(writer):
-    return plsinEpilogueLoad(writer, kernel)
+    return plsinEpilogueLoad(writer, kernel, where="prologue")
 
 
-def plsinHplrEpilogueFlag(writer, kernel):
-  """Persistent kernel, in front of the persistent loop: fold the run-time epilogue kernargs plsinHplrEpilogueLoad
-  issued into one SGPR, plsinNoEpilogue = 1 when the call uses none, kept for the whole kernel. plsinHplrInit runs per
-  tile and reads it (the loaded words go back to the pool here); the kernargs are the same for every tile."""
-  module = Module("PostLoopStore HalfPLR epilogue flag")
-  if not (plsinHalfPlr(kernel) and isPersistent(kernel)) or not writer.states.plsinEpilogueRegs:
+def plsinEpilogueFlag(writer, kernel, persistentLoop):
+  """Fold the run-time epilogue kernargs plsinPrologueEpilogueLoad issued into one SGPR, plsinNoEpilogue = 1 when the
+  call uses none (the loaded words go back to the pool here); plsin_ok reads it.
+  persistentLoop: a persistent kernel, in front of the persistent loop; the flag is kept for the whole kernel (the
+  kernargs are the same for every tile). Otherwise, without HalfPLR (plsinHplrInit folds them itself): in the prologue,
+  in front of the first wait for the tensor loads; the flag lives through the main loop to the NLL's plsin_ok."""
+  module = Module("PostLoopStore epilogue flag")
+  if persistentLoop != isPersistent(kernel) or not writer.states.plsinEpilogueRegs:
+    return module
+  if not persistentLoop and plsinHalfPlr(kernel):
     return module
   base, regs = writer.states.plsinEpilogueRegs
   words = [(name, reg + d, d) for name, reg, n in regs for d in range(n)]
@@ -1137,7 +1159,8 @@ def plsinHplrEpilogueFlag(writer, kernel):
   with _keepLentSgprVars(writer):
     sFlag = writer.sgprPool.checkOut(1, "plsinNoEpilogue", preventOverflow=False)
   writer.states.plsinNoEpilogueSgpr = sFlag
-  module.addComment1("%s: no run-time epilogue (bias / ScaleAlphaVec / activation)? one value for every tile" % PLSIN_KEY)
+  module.addComment1("%s: no run-time epilogue (bias / ScaleAlphaVec / activation)?%s"
+                     % (PLSIN_KEY, " one value for every tile" if persistentLoop else ""))
   module.add(SWaitCnt(kmcnt=0, comment="%s: epilogue kernargs (issued by plsinEpilogueLoad)" % PLSIN_KEY))
   for name, reg, d in words[:-1]:
     module.add(SOrB32(dst=sgpr(acc), src0=sgpr(reg), src1=sgpr(acc), comment="|= %s[%u]" % (name, d)))
@@ -1174,7 +1197,7 @@ def _persistentPlsinOkValue(writer, kernel, okIf, tmpSgpr):
 def _plsinOkValue(writer, kernel, sIter, okValue, failValue):
   """plsin_ok as a value, without branches (HalfPLR): sIter = okValue when every term holds, else failValue. Each
   term sets SCC and an s_cselect folds it in; the terms are the ones _plsinOkCheck branches on (StreamK: with the
-  whole-tile terms, _persistentPlsinOkValue; the epilogue term reads the kernel-wide flag plsinHplrEpilogueFlag set)."""
+  whole-tile terms, _persistentPlsinOkValue; the epilogue term reads the kernel-wide flag plsinEpilogueFlag set)."""
   module = Module("plsin_ok value")
   module.addComment1("%s: plsin_ok = no run-time epilogue, GSU == 1, beta == 0, alpha == 1, no K tail%s (the store bounds "
                      "edge tiles)" % (PLSIN_KEY, ", a whole StreamK tile" if isPersistent(kernel) else ""))
@@ -1218,13 +1241,13 @@ def _plsinOkValue(writer, kernel, sIter, okValue, failValue):
 
 
 def plsinHplrInit(writer, kernel):
-  """In front of the main loop, without branches:
+  """In the prologue, in front of the first wait for the tensor loads (the wave idles there), without branches:
     plsinExit = 1 when this workgroup takes the PLSIN path (plsin_ok), else 0. The loop's exit tests compare LoopCounterL <=
       plsinExit in place of == 0 (KernelWriterAssembly._plsinLoopEnd), so a workgroup on the PLSIN path leaves the loop one k
       step early, at a test the loop already has: the loop code and its schedule do not change.
     lastCopy = (k steps - 1) % 3: the loop copy that would have run the last k step (its register layout).
-  Both stay checked out until plsinHplrBlock. The epilogue kernargs were loaded by plsinHplrEpilogueLoad."""
-  copies = writer.states.unrollLoopCopies if writer.states.unrollLoopCopies else 3
+  Both stay checked out until plsinHplrBlock. The epilogue kernargs were loaded by plsinPrologueEpilogueLoad."""
+  copies = _HPLR_LOOP_COPIES  # before the main loop sets unrollLoopCopies; plsinHplrBlock checks they agree
   with _keepLentSgprVars(writer):
     sExit = writer.sgprPool.checkOut(1, "plsinExit", preventOverflow=False)
     sCopy = writer.sgprPool.checkOut(1, "plsinLastCopy", preventOverflow=False)
@@ -1296,7 +1319,8 @@ def plsinHplrBlock(writer, kernel, tPA, tPB, loopModule, loopExitCode):
   PostLoopPrefixClonePass, from loop copy c), then the last one with the D store interleaved in. The blocks are a
   Module("noLoadLoopBody"), so StinkyTofu schedules them and inserts its waits on every path into them."""
   macs = writer.states.plsinHplrMac
-  copies = writer.states.unrollLoopCopies if writer.states.unrollLoopCopies else 3
+  copies = writer.states.unrollLoopCopies
+  assert copies == _HPLR_LOOP_COPIES, "%s: HalfPLR: %u loop copies, lastCopy assumed %u" % (PLSIN_KEY, copies, _HPLR_LOOP_COPIES)
   assert sorted(macs) == list(range(copies)) and all(countInstruction(m) for m in macs.values()), \
     "%s: HalfPLR: last sub-iteration not captured for every loop copy (%s)" % (PLSIN_KEY, sorted(macs))
   prefixWmmas = writer.states.plsinHplrPrefixWmmas

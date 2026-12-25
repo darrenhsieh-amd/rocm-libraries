@@ -8,6 +8,7 @@ from pathlib import Path
 import pytest
 
 import config_harness
+from tensilelite.ExecutionPolicy import isPersistent
 
 pytestmark = pytest.mark.unit
 _DIR = Path(__file__).resolve().parents[1] / "common/gemm/gfx12"
@@ -228,6 +229,51 @@ def test_plsin_gfx1250_halfplr_block_per_loop_copy():
       assert entry < start and "s_cmp_eq_u32 s[sgprLoopCounterL], 0" in head and "label_PostLoopStore_End" in head, name
     checked += 1
   assert checked, "no HalfPLR kernel in the group"
+
+
+def test_plsin_gfx1250_halfplr_gate_before_tensor_wait():
+  """HalfPLR: plsin_ok and lastCopy are computed in the prologue in front of the first wait for the tensor loads (the
+  wave idles there), with lastCopy = (k steps - 1) % 3 (three loop copies)."""
+  kernels, results = _emit("plsin_gfx1250.yaml", 10)
+  checked = 0
+  for (name, source, error), kernel in zip(results, kernels):
+    assert error == 0, (name, error)
+    if not kernel["HalfPLR"]:
+      continue
+    lines = source.split("\n")
+    gate = next(i for i, l in enumerate(lines) if "PostLoopStoreInNll: PLSIN unless a term fails" in l)
+    loop = next(i for i, l in enumerate(lines) if l.startswith("label_LoopBeginL"))
+    # (the drain when PGR = 2 but the loop runs once is not the window)
+    waits = [i for i, l in enumerate(lines[:loop]) if l.startswith("s_wait_tensorcnt") and
+             not lines[i - 1].startswith("label_skipPGR2_1")]
+    assert waits and gate < waits[0], (name, gate, waits[:1])
+    assert any("STATIC_DIV: divisor=3" in l for l in lines[gate:loop]), name
+    checked += 1
+  assert checked, "no HalfPLR kernel in the group"
+
+
+@pytest.mark.parametrize("config, index", [("plsin_gfx1250.yaml", 9), ("plsin_streamk_gfx1250.yaml", 5)],
+                         ids=["nll", "streamk"])
+def test_plsin_gfx1250_epilogue_flag_in_prologue(config, index):
+  """HalfPLR 0 with a run-time epilogue: its kernargs are loaded early in the prologue and folded into plsinNoEpilogue
+  before the main loop (StreamK: in front of the persistent loop; otherwise in front of the first wait for the tensor
+  loads); the NLL's plsin_ok reads the flag, with no kernarg load or wait of its own."""
+  kernels, results = _emit(config, index)
+  for (name, source, error), kernel in zip(results, kernels):
+    assert error == 0, (name, error)
+    lines = source.split("\n")
+    flag = next(i for i, l in enumerate(lines) if "PostLoopStoreInNll: plsinNoEpilogue" in l)
+    loop = next(i for i, l in enumerate(lines) if l.startswith("label_LoopBeginL"))
+    if isPersistent(kernel):
+      assert flag < next(i for i, l in enumerate(lines) if l.startswith("label_PersistentLoopStart")), name
+    else:
+      waits = [i for i, l in enumerate(lines[:loop]) if l.startswith("s_wait_tensorcnt") and
+               not lines[i - 1].startswith("label_skipPGR2_1")]
+      assert waits and lines.index(next(l for l in lines if "epilogue kernargs (issued by plsinEpilogueLoad)" in l)) < \
+        waits[0], name
+    after = "\n".join(lines[loop:])
+    assert "issued by plsinEpilogueLoad" not in after and "epilogue kernargs in the user struct" not in after, name
+    assert after.count("plsinNoEpilogue (set in the prologue)") >= 1, name
 
 
 def test_plsin_gfx1250_unknown_buffer_layout(monkeypatch):

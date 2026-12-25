@@ -107,7 +107,7 @@ from .Components.TDMFuse import TDM_SCALE_TENSORS, tdmFusePaired, tdmFusedGroups
                                 tdmRidesEveryWave, \
                                 tdmStashedMembers, tdmWaveComponents, tdmWaveGuard, \
                                 tdmWavePartition, tdmWaveRangeText, tdmWaveResident
-from .Components.PostLoopStoreInNll import PLSIN_SUMMATION_END_LABEL, plsinHplrEpilogueLoad, plsinOptNllEnd
+from .Components.PostLoopStoreInNll import PLSIN_SUMMATION_END_LABEL, plsinPrologueEpilogueLoad, plsinOptNllEnd
 from .Components.TDMStoreInst import storeRemapVectorWidth, tdmStoreBlocks, tdmStoreSinglePath
 from .SolutionStructs import isPackedIndex
 from .SolutionStructs.segment_interleave import b_rotate_mid_group as segBRotateMidGroup, \
@@ -5065,7 +5065,7 @@ class KernelWriterAssembly(KernelWriter):
 
     # define the rest of sgprs
     module.addModuleAsFlatItems(self.defineVariableSgprs(kernel))
-    module.add(plsinHplrEpilogueLoad(self, kernel))
+    module.add(plsinPrologueEpilogueLoad(self, kernel))
 
     needPackK16  = False
     needPackK8Lw = False

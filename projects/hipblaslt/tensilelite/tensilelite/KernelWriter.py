@@ -65,7 +65,7 @@ from .Components.ClusterLoad import ClusterLoadTDM
 from .Components.TDMFuse import (tdmFusedGroups, tdmGroupWaveRanges, tdmGrouping,
                                  tdmLiveScales, tdmStashedMembers, TDM_GROUPING_DEFAULT)
 from .Components.PostLoopStoreInNll import plsinInThisNll, plsinSplit, plsinEpilogueLoad, plsinHalfPlr, plsinHplrInit, \
-  plsinHplrCapture, plsinHplrBlock, plsinHplrEpilogueFlag, plsinCopyLabel, plsinEntryLabel, PLSIN_SKIP_LABEL
+  plsinHplrCapture, plsinHplrBlock, plsinEpilogueFlag, plsinCopyLabel, plsinEntryLabel, PLSIN_SKIP_LABEL
 from .Components.Subtile.Kernel import *
 from .Components.Subtile.SubtileLdsLayout import applyLdsLayout
 from .Components.Subtile.SubtileLsu import emitLsuTileReduction, releaseLsuTileReduction
@@ -6750,6 +6750,12 @@ class KernelWriter(PersistentKernelState, StreamKKernelState, metaclass=abc.ABCM
         # init Sreg only. Call A only because Sreg is common for A and B
         module.add(self.lraAddressesInitFor3LDSBlk(kernel, tensorParametersA, True, False))
 
+      # PostLoopStoreInNll: the gate (HalfPLR) or the run-time epilogue flag goes in front of the first wait for the
+      # tensor loads, where the wave would otherwise idle (the window stage 1 of the PLSIN instruction prefetch uses).
+      if plsinHalfPlr(kernel):
+        module.add(plsinHplrInit(self, kernel))
+      module.add(plsinEpilogueFlag(self, kernel, persistentLoop=False))
+
       # sync threads before prefetch-local
       if self.states.numItersPLR:
         # not generate wait for local write if LDS write code is not generated
@@ -6979,8 +6985,6 @@ class KernelWriter(PersistentKernelState, StreamKKernelState, metaclass=abc.ABCM
                                      preLoopLocalReadDrainEmitted):
         module.add(SWaitCnt(dscnt=0, vlcnt=-1, vscnt=-1,
                             comment="complete one-time pre-loop local reads"))
-      if plsinHalfPlr(kernel):
-        module.add(plsinHplrInit(self, kernel))
       module.add(self.openLoop(kernel, tensorParametersA, tensorParametersB, self.states.unrollIdx, beginLabelOnly=False, nta=nta, ntb=ntb))
 
       loop = Module("loopBody")
@@ -7981,7 +7985,7 @@ class KernelWriter(PersistentKernelState, StreamKKernelState, metaclass=abc.ABCM
 
     if isTensorLoadNoopAtomic(kernel):
       module.add(tensorLoadNoopAtomic(self, kernel, "before the wave's first tensor load"))
-    module.add(plsinHplrEpilogueFlag(self, kernel))
+    module.add(plsinEpilogueFlag(self, kernel, persistentLoop=True))
     module.add(loopComponent.openPersistentLoop(self, kernel))
     pack = loopComponent.compute(self, kernel, tensorParametersA, tensorParametersB, module, expand, tPM)
 
