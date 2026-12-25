@@ -144,11 +144,12 @@ STINKYTOFU_EXPORT int insertSwPrefetchLabelsDynamic(
     const char* debugPassTag = "SwInstructionPrefetchRelDynamicPass");
 
 /// Prefetches [0, min(windowBytes, kernel size)) before the entry block's first instruction.
-/// Returns the number of hints inserted.
+/// Returns the number of hints inserted; \p hintsOut, when given, receives them in order.
 STINKYTOFU_EXPORT int insertSwPrefetchEntryWindow(
     Function& func, GfxArchID archId, int64_t windowBytes,
     const std::unordered_map<std::string, int64_t>* asmSetSymbols, bool emitXnackWait,
-    std::ostream* dbgOut, const char* debugPassTag = "SwInstructionPrefetchRelDynamicPass");
+    std::ostream* dbgOut, const char* debugPassTag = "SwInstructionPrefetchRelDynamicPass",
+    std::vector<StinkyInstruction*>* hintsOut = nullptr);
 
 /// Alternate Phase-2 pipeline: same two-condition insert test (with **closed-left** match when
 /// `P == bbGridAnchorGlobal == layoutBefore` so `P_bb(0)==A==layoutStart` inserts **before** the
@@ -172,5 +173,8 @@ STINKYTOFU_EXPORT std::vector<StinkyInstruction*> insertSwPrefetchInstPcRelAtBlo
 
 /// Sets the `koffset` (bytes from the next instruction) of a prefetch made by the helpers above.
 STINKYTOFU_EXPORT void setSwPrefetchInstPcRelOffset(StinkyInstruction& prefetch, int64_t offset);
+
+/// Sets how many 128 B lines (1..32) a prefetch made by the helpers above fetches.
+STINKYTOFU_EXPORT void setSwPrefetchInstPcRelLines(StinkyInstruction& prefetch, int64_t lines);
 
 }  // namespace stinkytofu

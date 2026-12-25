@@ -461,6 +461,10 @@ globalParameters["StinkyTofuPrintAfterPass"] = ""
 # Unmatched pass names are silently ignored
 globalParameters["StinkyTofuDebugPass"] = ""
 
+# Two-stage instruction prefetch (SwInstructionPrefetch 1) for kernels without PostLoopStoreInNll; PLSIN kernels
+# always use it. Off until the regression FLOPS of the non-PLSIN yamls decide the default.
+globalParameters["SwPrefetchTwoStageNonPlsin"] = False
+
 # Before/after instruction-order JSON for tools/stinkytofu-analysis (empty = disabled).
 # When set, PassManager records snapshots for passes listed in StinkyTofuDebugPass
 # (defaults to StinkyDAGSchedulerPass only when StinkyTofuDebugPass is empty).

@@ -287,39 +287,34 @@ def test_plsin_gfx1250_unknown_buffer_layout(monkeypatch):
     _checkPlsinStores(kernel, name, source)
 
 
-def test_plsin_gfx1250_halfplr_block_entry_prefetch():
-  """HalfPLR with SwInstructionPrefetch: a workgroup runs its PLSIN block once, straight through, so StinkyTofu
-  prefetches the block's code from its entry (SwPrefetchEntryLabel): the block starts with s_prefetch_inst_pc_rel."""
-  kernels, results = _emit("plsin_gfx1250.yaml", 10)
+def _firstInstruction(source, label):
+  """The first instruction after `label:` (an s_wait_xcnt the XNACK rule puts in front of a prefetch aside)."""
+  lines = source[source.index(label + ":"):].split("\n")[1:]
+  return next(l.strip() for l in lines
+              if l.strip() and not l.lstrip().startswith(("//", "/*", ".set", "s_wait_xcnt", "label_")))
+
+
+@pytest.mark.parametrize("group", [9, 10])
+def test_plsin_gfx1250_two_stage_prefetch(group):
+  """PLSIN with SwInstructionPrefetch 1: two-stage prefetch (SwPrefetchTwoStage). The kernel-entry window stops at
+  the main loop end (here under 32 KiB: fewer than 8 hints), and each path after the loop is a node fetched from
+  its entry: the ordinary path (PostLoopStore_End) and, with HalfPLR, the blocks the direct loop exits reach start
+  with s_prefetch_inst_pc_rel. Group 9 is HalfPLR 0, group 10 HalfPLR 1."""
+  kernels, results = _emit("plsin_gfx1250.yaml", group)
   checked = 0
   for (name, source, error), kernel in zip(results, kernels):
     assert error == 0, (name, error)
-    if not (kernel["HalfPLR"] and kernel["SwInstructionPrefetch"]):
+    if not kernel["SwInstructionPrefetch"] or "label_PostLoopStore_End:" not in source:
       continue
-    for c in re.findall(r"^label_PostLoopStore_Copy(\d+):", source, re.M):
-      lines = source[source.index("label_PostLoopStore_Copy%s:" % c):].split("\n")[1:]
-      # the first instruction of the block (an s_wait_xcnt the XNACK rule puts in front of the burst aside)
-      first = next(l for l in lines if l.strip() and not l.lstrip().startswith(("//", "/*", "s_wait_xcnt")))
-      assert first.startswith("s_prefetch_inst_pc_rel"), (name, c, first)
+    # the kernel-entry hints: the first run of prefetches in the kernel
+    lines = source.split("\n")
+    first = next(i for i, l in enumerate(lines) if l.startswith("s_prefetch_inst_pc_rel"))
+    hints = next(i for i, l in enumerate(lines[first:]) if not l.startswith("s_prefetch_inst_pc_rel"))
+    assert 1 <= hints < 8, (name, lines[first:first + 10])
+    labels = ["label_PostLoopStore_End"]
+    if kernel["HalfPLR"]:
+      labels += ["label_PostLoopStore_Entry%u" % c for c in (1, 2)]
+    for label in labels:
+      assert _firstInstruction(source, label).startswith("s_prefetch_inst_pc_rel"), (name, label)
     checked += 1
-  assert checked, "no HalfPLR kernel with SwInstructionPrefetch in the group"
-
-
-def test_plsin_gfx1250_path_entry_prefetch():
-  """Without HalfPLR the PLSIN path also runs once, straight through: StinkyTofu prefetches its code past the CP
-  preload from its entry (SwPrefetchEntryLabel). Group 9 puts the NLL's PLSIN path ~129 KB into the kernel: it starts
-  with a burst of s_prefetch_inst_pc_rel (the per-BB grid would put one there)."""
-  kernels, results = _emit("plsin_gfx1250.yaml", 9)
-  checked = 0
-  for (name, source, error), kernel in zip(results, kernels):
-    assert error == 0, (name, error)
-    if kernel["HalfPLR"] or not kernel["SwInstructionPrefetch"] or "label_Summation_End_PostLoopStore:" not in source:
-      continue
-    lines = source[source.index("label_Summation_End_PostLoopStore:"):].split("\n")[1:]
-    body = [l.strip() for l in lines if l.strip() and not l.lstrip().startswith(("//", "/*", ".set", "s_wait_xcnt", "s_nop"))]
-    burst = 0
-    while body[burst].startswith("s_prefetch_inst_pc_rel"):
-      burst += 1
-    assert burst >= 2, (name, body[:4])
-    checked += 1
-  assert checked, "no HalfPLR 0 kernel with SwInstructionPrefetch in the group"
+  assert checked, "no PLSIN kernel with SwInstructionPrefetch in the group"

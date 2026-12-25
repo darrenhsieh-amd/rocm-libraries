@@ -136,8 +136,6 @@
     X(PostLoopPrefixStartLabel, std::string)      \
     X(PostLoopPrefixInsertLabel, std::string)     \
     X(PostLoopPrefixExitLabel, std::string)       \
-    X(SwPrefetchEntryLabel, std::string)          \
-    X(SwPrefetchEntryEndLabel, std::string)       \
     X(DsReadQueueDepth, int)                      \
     X(DsReadDrainLatency, int)                    \
     X(WmmaRefillMode, int)                        \
@@ -179,6 +177,7 @@
     X(TensorLoadWmmaSpace, int, -1) /* <0 unset; 0 = off; >0 = WMMA windows of exclusive space */  \
     X(TensorLoadDsLoadGapCycles, int, -1) /* <0 unset; 0 = off; >0 = extra gap cycles */           \
     X(SwInstructionPrefetchEntryWindowBytes, int, 0)                                               \
+    X(SwPrefetchTwoStage, bool, false) /* two-stage prefetch past the main loop */                 \
     X(VgprMsbUnusedSlotsDontCare, bool, true)
 
 namespace stinkytofu {
