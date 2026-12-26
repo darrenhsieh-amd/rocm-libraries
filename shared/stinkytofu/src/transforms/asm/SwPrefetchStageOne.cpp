@@ -1,0 +1,2552 @@
+// Copyright Advanced Micro Devices, Inc., or its affiliates.
+// SPDX-License-Identifier: MIT
+
+// Two-stage instruction prefetch, stage one: a static decision tree (see SwPrefetchTwoStage.hpp).
+//
+// 1. Conditions. Every block past the anchor gets the condition, in disjunctive normal form, under
+//    which a tile that ran the anchor reaches it. Variables are evaluated at the anchor with one
+//    scalar compare each: plsinExit != 0, lastCopy == v (one value per loop copy), LoopCounterL
+//    == 1, and the branches' own compares, repeated at the anchor with the SALUs computing their
+//    operands when every SGPR those read holds the same value there. A branch the anchor cannot
+//    evaluate is an opaque variable: its two arms cancel when they join.
+// 2. Tree. Split on the variables in program order (plsinExit first) while a split changes some
+//    node's head by two lines or more; a leaf fetches, for each node, the head up to the last
+//    block it can still run there (variables left unsplit count both ways).
+// 3. Code. Prefetches every leaf under a tree node shares move up to it, and subtrees that end up
+//    the same are emitted once. The tree goes in new blocks in front of the anchor; the SALUs
+//    computing plsinExit and lastCopy move in front of it when the scheduler put them after.
+
+#include <algorithm>
+#include <cctype>
+#include <cerrno>
+#include <cstdlib>
+#include <functional>
+#include <limits>
+#include <map>
+#include <optional>
+#include <ostream>
+#include <set>
+#include <sstream>
+#include <string>
+#include <unordered_map>
+#include <unordered_set>
+
+#include "stinkytofu/analysis/controlflow/Dominance.hpp"
+#include "stinkytofu/core/BasicBlock.hpp"
+#include "stinkytofu/core/Function.hpp"
+#include "stinkytofu/ir/asm/StinkyAsmIR.hpp"
+#include "stinkytofu/ir/asm/StinkyModifiers.hpp"
+#include "stinkytofu/ir/asm/StinkySignature.hpp"
+#include "stinkytofu/support/Casting.hpp"
+#include "stinkytofu/support/LoopDetection.hpp"
+#include "stinkytofu/transforms/asm/Gfx1250ReplayGroup.hpp"
+#include "stinkytofu/transforms/asm/InstructionSizeCosting.hpp"
+#include "stinkytofu/transforms/asm/RegUnitLiveness.hpp"
+#include "stinkytofu/transforms/asm/SwPrefetchRelCommon.hpp"
+#include "stinkytofu/transforms/asm/SwPrefetchTwoStage.hpp"
+#include "stinkytofu/transforms/asm/ra/RegisterBudget.hpp"
+
+namespace stinkytofu {
+namespace {
+
+constexpr int64_t kLineBytes = 128;
+constexpr int64_t kLinesPerPrefetch = kSwPrefetchSpacingBytes / kLineBytes;
+constexpr size_t kMaxCubes = 64;
+/// SALUs a compare may need repeated in front of it at the anchor.
+constexpr size_t kMaxRecomputeSalus = 12;
+/// Addressable SGPRs on gfx1250 (rocisa MaxSgpr); scratch SGPRs stay below it.
+constexpr uint32_t kMaxSgprs = 106;
+/// A variable splits the tree only when some node's head (0 lines where the node does not run)
+/// differs by this many lines between its values; below it the union (a few spare lines, often in
+/// the same prefetch) costs less than a compare and a branch per value on every path below.
+constexpr int64_t kSplitMinLines = 4;
+/// Leaves past this: no stage one for the kernel.
+constexpr size_t kMaxLeaves = 64;
+/// Two heads one prefetch fetches together leave this many lines spare for the final layout.
+constexpr int64_t kMergeSlackLines = 1;
+/// I$ budget: launches past this many (values of the branches a launch takes one way) count as
+/// one, every head any wave may fetch.
+constexpr size_t kMaxLaunchGroups = 4096;
+/// I$ budget: the main loop end may move past the tree's bytes by up to an alignment.
+constexpr int64_t kTreeAlignSlackBytes = 256;
+
+std::string mnemonic(const StinkyInstruction& inst) {
+    const HwInstDesc* d = inst.getHwInstDesc();
+    return d && d->mnemonic ? d->mnemonic : "?";
+}
+
+std::string comment(const StinkyInstruction& inst) {
+    const auto* c = inst.getModifier<CommentData>();
+    return c ? c->comment : "";
+}
+
+void setComment(StinkyInstruction* inst, const std::string& text) {
+    inst->addModifier<CommentData>(CommentData{text});
+}
+
+// ------------------------------------------------------------------------------------------
+// Conditions
+
+struct Lit {
+    int var;
+    int val;
+    bool operator==(const Lit&) const = default;
+};
+using Cube = std::vector<Lit>;  // sorted by var, one literal per variable; empty = true
+
+struct Cond {
+    std::vector<Cube> cubes;  // empty = false
+    bool unknown = false;     // plus a disjunct nothing evaluates
+
+    static Cond True() {
+        Cond c;
+        c.cubes.push_back({});
+        return c;
+    }
+    static Cond Unknown() {
+        Cond c;
+        c.unknown = true;
+        return c;
+    }
+    static Cond Literal(int var, int val) {
+        Cond c;
+        c.cubes.push_back({Lit{var, val}});
+        return c;
+    }
+    bool isFalse() const {
+        return cubes.empty() && !unknown;
+    }
+};
+
+/// b's literals include a's: b implies a.
+bool cubeImplies(const Cube& b, const Cube& a) {
+    return std::all_of(a.begin(), a.end(),
+                       [&](const Lit& l) { return std::find(b.begin(), b.end(), l) != b.end(); });
+}
+
+std::optional<Cube> andCube(const Cube& a, const Cube& b) {
+    Cube out = a;
+    for (const Lit& l : b) {
+        auto it =
+            std::find_if(out.begin(), out.end(), [&](const Lit& o) { return o.var == l.var; });
+        if (it == out.end())
+            out.push_back(l);
+        else if (it->val != l.val)
+            return std::nullopt;
+    }
+    std::sort(out.begin(), out.end(), [](const Lit& x, const Lit& y) { return x.var < y.var; });
+    return out;
+}
+
+class CondAlgebra {
+   public:
+    explicit CondAlgebra(const std::vector<int>& domains) : domains_(domains) {}
+
+    Cond orCond(const Cond& a, const Cond& b) const {
+        Cond out = a;
+        out.unknown = a.unknown || b.unknown;
+        out.cubes.insert(out.cubes.end(), b.cubes.begin(), b.cubes.end());
+        return simplify(out);
+    }
+
+    Cond andCond(const Cond& a, const Cond& b) const {
+        Cond out;
+        for (const Cube& x : a.cubes)
+            for (const Cube& y : b.cubes)
+                if (auto c = andCube(x, y)) out.cubes.push_back(*c);
+        out.unknown = (a.unknown && !b.isFalse()) || (b.unknown && !a.isFalse());
+        return simplify(out);
+    }
+
+    Cond notCond(const Cond& a) const {
+        if (a.unknown) return Cond::Unknown();
+        Cond out = Cond::True();
+        for (const Cube& cube : a.cubes) {
+            Cond notCube;  // OR of the negated literals
+            for (const Lit& l : cube)
+                for (int v = 0; v < domains_.at(l.var); ++v)
+                    if (v != l.val) notCube.cubes.push_back({Lit{l.var, v}});
+            out = andCond(out, notCube);
+        }
+        return out;
+    }
+
+   private:
+    Cond simplify(Cond c) const {
+        for (bool changed = true; changed;) {
+            changed = false;
+            // Absorption and duplicates.
+            for (size_t i = 0; i < c.cubes.size() && !changed; ++i)
+                for (size_t j = 0; j < c.cubes.size() && !changed; ++j)
+                    if (i != j && cubeImplies(c.cubes[j], c.cubes[i])) {
+                        c.cubes.erase(c.cubes.begin() + static_cast<std::ptrdiff_t>(j));
+                        changed = true;
+                    }
+            if (changed) continue;
+            // Cubes equal but for one variable taking every value: drop the variable.
+            for (size_t i = 0; i < c.cubes.size() && !changed; ++i) {
+                for (const Lit& l : c.cubes[i]) {
+                    Cube rest;
+                    for (const Lit& o : c.cubes[i])
+                        if (o.var != l.var) rest.push_back(o);
+                    std::vector<size_t> holders;
+                    for (int v = 0; v < domains_.at(l.var); ++v) {
+                        Cube want = rest;
+                        want.push_back(Lit{l.var, v});
+                        std::sort(want.begin(), want.end(),
+                                  [](const Lit& x, const Lit& y) { return x.var < y.var; });
+                        auto it = std::find(c.cubes.begin(), c.cubes.end(), want);
+                        if (it == c.cubes.end()) break;
+                        holders.push_back(static_cast<size_t>(it - c.cubes.begin()));
+                    }
+                    if (holders.size() != static_cast<size_t>(domains_.at(l.var))) continue;
+                    std::sort(holders.rbegin(), holders.rend());
+                    for (size_t h : holders)
+                        c.cubes.erase(c.cubes.begin() + static_cast<std::ptrdiff_t>(h));
+                    c.cubes.push_back(rest);
+                    changed = true;
+                    break;
+                }
+            }
+        }
+        if (c.cubes.size() > kMaxCubes) {
+            c.cubes.clear();
+            c.unknown = true;
+        }
+        return c;
+    }
+
+    const std::vector<int>& domains_;
+};
+
+/// Partial assignment: value per variable, -1 when not decided.
+using Assignment = std::vector<int>;
+
+/// Some cube of \p c agrees with \p a (undecided variables can take any value).
+bool satisfiable(const Cond& c, const Assignment& a) {
+    return std::any_of(c.cubes.begin(), c.cubes.end(), [&](const Cube& cube) {
+        return std::all_of(cube.begin(), cube.end(),
+                           [&](const Lit& l) { return a.at(l.var) < 0 || a.at(l.var) == l.val; });
+    });
+}
+
+// ------------------------------------------------------------------------------------------
+// Registers and paths
+
+StinkyInstruction* asInst(IRBase* node) {
+    return node == nullptr ? nullptr : dyn_cast<StinkyInstruction>(node);
+}
+
+bool isSgprOrPair(const StinkyRegister& r) {
+    return r.isRegister() && r.reg.type == RegType::S &&
+           (r.reg.num == 1 || (r.reg.num == 2 && r.reg.idx % 2 == 0));
+}
+
+using BlockSet = std::unordered_set<const BasicBlock*>;
+
+/// Blocks on some path from \p from to \p to (both included) that enters no block of \p avoid
+/// but \p to; empty when none.
+std::unordered_set<BasicBlock*> blocksBetween(BasicBlock* from, BasicBlock* to,
+                                              const BlockSet* avoid = nullptr) {
+    std::unordered_set<BasicBlock*> fwd{from};
+    std::vector<BasicBlock*> work{from};
+    while (!work.empty()) {
+        BasicBlock* bb = work.back();
+        work.pop_back();
+        if (bb == to && bb != from) continue;
+        for (BasicBlock* s : bb->getSuccessors())
+            if ((s == to || avoid == nullptr || avoid->count(s) == 0) && fwd.insert(s).second)
+                work.push_back(s);
+    }
+    std::unordered_set<BasicBlock*> both;
+    if (fwd.count(to) == 0) return both;
+    both.insert(to);
+    work = {to};
+    while (!work.empty()) {
+        BasicBlock* bb = work.back();
+        work.pop_back();
+        for (BasicBlock* p : bb->getPredecessors())
+            if (fwd.count(p) != 0 && both.insert(p).second) work.push_back(p);
+    }
+    return both;
+}
+
+bool reachesItself(BasicBlock* bb, const std::unordered_set<BasicBlock*>& within) {
+    std::unordered_set<BasicBlock*> seen;
+    std::vector<BasicBlock*> work(bb->getSuccessors().begin(), bb->getSuccessors().end());
+    while (!work.empty()) {
+        BasicBlock* b = work.back();
+        work.pop_back();
+        if (b == bb) return true;
+        if (within.count(b) == 0 || !seen.insert(b).second) continue;
+        for (BasicBlock* s : b->getSuccessors()) work.push_back(s);
+    }
+    return false;
+}
+
+/// \p a comes before \p b in their (common) block.
+bool comesBefore(const StinkyInstruction* a, const StinkyInstruction* b) {
+    for (const IRBase* n = a->getNext(); n != nullptr; n = n->getNext())
+        if (n == b) return true;
+    return false;
+}
+
+/// Calls \p fn on every real instruction on some path from \p from (included) to \p to
+/// (excluded). False when no path joins them. A block a path can run twice counts whole.
+bool forEachBetween(StinkyInstruction* from, StinkyInstruction* to,
+                    const std::function<void(StinkyInstruction*)>& fn,
+                    const BlockSet* avoid = nullptr) {
+    BasicBlock* fromBB = from->getParent();
+    BasicBlock* toBB = to->getParent();
+    const auto visit = [&](IRList::iterator b, IRList::iterator e) {
+        for (auto it = b; it != e; ++it)
+            if (auto* inst = dyn_cast<StinkyInstruction>(it.getNodePtr());
+                inst != nullptr && !isPseudoInst(inst))
+                fn(inst);
+    };
+    const std::unordered_set<BasicBlock*> path = blocksBetween(fromBB, toBB, avoid);
+    if (path.empty()) return false;
+    if (fromBB == toBB && !reachesItself(fromBB, path)) {
+        if (from != to && !comesBefore(from, to)) return false;
+        visit(IRList::iterator(from), IRList::iterator(to));
+        return true;
+    }
+    for (BasicBlock& block : *fromBB->getParent()) {  // layout order
+        BasicBlock* bb = &block;
+        if (path.count(bb) == 0) continue;
+        IRList::iterator b = bb->begin();
+        IRList::iterator e = bb->end();
+        const bool cycles = reachesItself(bb, path);
+        if (bb == fromBB && !cycles) b = IRList::iterator(from);
+        if (bb == toBB && !cycles) e = IRList::iterator(to);
+        visit(b, e);
+    }
+    return true;
+}
+
+/// Nothing on a path from \p from (included) to \p to (excluded) writes \p unit, but \p skip.
+bool unwrittenBetween(StinkyInstruction* from, StinkyInstruction* to, const RegUnit& unit,
+                      const std::unordered_set<const StinkyInstruction*>& skip = {},
+                      const BlockSet* avoid = nullptr) {
+    bool written = false;
+    const bool joined = forEachBetween(
+        from, to,
+        [&](StinkyInstruction* inst) {
+            if (skip.count(inst) == 0 && (writesUnit(*inst, unit) || isCall(*inst))) written = true;
+        },
+        avoid);
+    return joined && !written;
+}
+
+/// How complete the value \p unit holds in front of \p at is. Ready: on every path back, the
+/// latest writer is a SALU, an SMEM load behind an s_wait_kmcnt 0, or a SALU / SMEM reads the unit
+/// first (the waits in front of that read already cover it); a path that reaches the kernel entry
+/// or comes back around a loop adds nothing. AfterKmWait: some path has an SMEM load and no wait
+/// after it. No: some path has another writer (a VALU result needs its own wait).
+enum class Readiness { Ready, AfterKmWait, No };
+Readiness readiness(StinkyInstruction* at, const RegUnit& unit) {
+    std::set<std::pair<BasicBlock*, bool>> seen;
+    Readiness worst = Readiness::Ready;
+    const std::function<void(BasicBlock*, IRBase*, bool)> walk = [&](BasicBlock* bb, IRBase* node,
+                                                                     bool sawKmWait) {
+        for (; node != nullptr && worst != Readiness::No; node = node->getPrev()) {
+            auto* inst = dyn_cast<StinkyInstruction>(node);
+            if (inst == nullptr || isPseudoInst(inst)) continue;
+            if (inst->getUnifiedOpcode() == GFX::s_wait_kmcnt && !inst->getSrcRegs().empty() &&
+                inst->getSrcRegs()[0].dataType == StinkyRegister::Type::LiteralInt &&
+                inst->getSrcRegs()[0].getLiteralInt() == 0)
+                sawKmWait = true;
+            if (writesUnit(*inst, unit)) {
+                if (isSMemLoad(*inst) && !sawKmWait)
+                    worst = Readiness::AfterKmWait;
+                else if (!isScalarALU(*inst) && !isSMemLoad(*inst))
+                    worst = Readiness::No;
+                return;
+            }
+            if (readsUnit(*inst, unit) && (isScalarALU(*inst) || isSMemLoad(*inst))) return;
+        }
+        for (BasicBlock* p : bb->getPredecessors())
+            if (worst != Readiness::No && seen.insert({p, sawKmWait}).second)
+                walk(p, p->empty() ? nullptr : p->rbegin().getNodePtr(), sawKmWait);
+    };
+    walk(at->getParent(), at->getPrev(), false);
+    return worst;
+}
+
+bool readyAt(StinkyInstruction* at, const RegUnit& unit) {
+    return readiness(at, unit) == Readiness::Ready;
+}
+
+/// Scratch for the SGPRs \p chain writes (all but its last instruction): one per SGPR, one
+/// aligned pair per pair group (an even SGPR and the next one, written or read as a pair). Slot =
+/// single index, or pair index | kPairSlot (+ 1 for the odd half). Nothing when a pair read mixes
+/// a written half with an unwritten one.
+constexpr unsigned kPairSlot = 0x10000U;  // bit 16
+struct ScratchMap {
+    std::unordered_map<uint32_t, unsigned> slot;  // written SGPR -> slot
+    unsigned singles = 0;
+    unsigned pairs = 0;
+};
+std::optional<ScratchMap> mapScratch(const std::vector<const StinkyInstruction*>& chain) {
+    std::set<uint32_t> written;
+    for (size_t i = 0; i + 1 < chain.size(); ++i)
+        for (const StinkyRegister& r : chain[i]->getDestRegs())
+            if (r.isRegister() && r.reg.type == RegType::S)
+                for (uint32_t k = 0; k < r.reg.num; ++k) written.insert(r.reg.idx + k);
+    std::set<uint32_t> pairGroups;  // even SGPR
+    std::set<uint32_t> seen;
+    for (const StinkyInstruction* inst : chain) {
+        for (const StinkyRegister& r : inst->getSrcRegs()) {
+            if (!r.isRegister() || r.reg.type != RegType::S || r.reg.num != 2) continue;
+            if (seen.count(r.reg.idx) != seen.count(r.reg.idx + 1)) return std::nullopt;
+            if (written.count(r.reg.idx) || written.count(r.reg.idx + 1))
+                pairGroups.insert(r.reg.idx);
+        }
+        for (const StinkyRegister& r : inst->getDestRegs())
+            if (r.isRegister() && r.reg.type == RegType::S) {
+                for (uint32_t k = 0; k < r.reg.num; ++k) seen.insert(r.reg.idx + k);
+                if (r.reg.num == 2) pairGroups.insert(r.reg.idx);
+            }
+    }
+    ScratchMap m;
+    for (uint32_t even : pairGroups) {
+        m.slot[even] = kPairSlot | m.pairs << 1U;
+        m.slot[even + 1] = kPairSlot | (m.pairs << 1U | 1U);
+        ++m.pairs;
+    }
+    for (uint32_t idx : written)
+        if (pairGroups.count(idx & ~1u) == 0) m.slot[idx] = m.singles++;
+    return m;
+}
+
+/// One opcode per compare and its negation, so a branch on `x != 0` and one on `x == 0` test the
+/// same variable: SCC of \p op = (SCC of the returned opcode) xor negate.
+struct CanonicalCompare {
+    GFX op;
+    bool negate;
+};
+CanonicalCompare canonicalCompare(GFX op, const std::vector<StinkyRegister>& srcs) {
+    const bool zero = srcs.size() == 2 && srcs[1].dataType == StinkyRegister::Type::LiteralInt &&
+                      srcs[1].getLiteralInt() == 0;
+    switch (op) {
+        case GFX::s_cmp_lg_u32:
+            return {GFX::s_cmp_eq_u32, true};
+        case GFX::s_cmp_le_u32:  // unsigned x <= 0 is x == 0
+            return {zero ? GFX::s_cmp_eq_u32 : GFX::s_cmp_le_u32, false};
+        case GFX::s_cmp_gt_u32:
+            return {zero ? GFX::s_cmp_eq_u32 : GFX::s_cmp_le_u32, true};
+        case GFX::s_cmp_lt_u32:
+            return {GFX::s_cmp_ge_u32, true};
+        case GFX::s_cmp_lg_i32:
+            return {GFX::s_cmp_eq_i32, true};
+        case GFX::s_cmp_gt_i32:
+            return {GFX::s_cmp_le_i32, true};
+        case GFX::s_cmp_lt_i32:
+            return {GFX::s_cmp_ge_i32, true};
+        case GFX::s_cmp_lg_u64:
+            return {GFX::s_cmp_eq_u64, true};
+        default:
+            return {op, false};
+    }
+}
+
+/// A literal operand spelled as text ("0x0", "-1"): its value, when it is a 32-bit integer.
+std::optional<int> parseIntLiteral(const std::string& text) {
+    if (text.empty()) return std::nullopt;
+    char* end = nullptr;
+    errno = 0;
+    const long long value = std::strtoll(text.c_str(), &end, 0);
+    if (errno != 0 || end != text.c_str() + text.size() ||
+        value < std::numeric_limits<int>::min() || value > std::numeric_limits<int>::max())
+        return std::nullopt;
+    return static_cast<int>(value);
+}
+
+bool isScalarCompare(const StinkyInstruction& inst) {
+    const std::string m = mnemonic(inst);
+    return m.rfind("s_cmp_", 0) == 0 || m.rfind("s_bitcmp", 0) == 0;
+}
+
+// ------------------------------------------------------------------------------------------
+// Planning
+
+/// Opaque: a branch the anchor cannot evaluate; it only lets both arms of the branch join back to
+/// what reached it. PerWave: a branch on the wave id from vgprSerial; the waves of a workgroup take
+/// both arms and share the instruction cache, so it counts both ways even at a node entry.
+enum class VarKind { Exit, LastCopy, OneStep, Compare, Opaque, PerWave };
+
+struct Var {
+    VarKind kind;
+    int domain = 2;
+    const StinkyInstruction* compare = nullptr;  // Compare: the compare; Opaque: the key
+    GFX op = GFX::s_nop;                         // Compare: canonical opcode, SCC = value 1
+    /// Compare: the SALUs computing its operands, repeated at the anchor into scratch SGPRs.
+    std::vector<const StinkyInstruction*> slice;
+    std::vector<StinkyRegister> cmpSrcs;  // Compare: its operands, constants folded in
+    std::string key;                      // Compare: same key, same value at the anchor
+    unsigned scratch = 0;                 // Compare: scratch SGPRs the slice needs, past the pairs
+    unsigned pairs = 0;                   // Compare: scratch SGPR pairs the slice needs
+};
+
+struct Anchor {
+    BasicBlock* bb = nullptr;
+    StinkyInstruction* at = nullptr;  // stage one goes in front of it
+};
+
+/// A node's head on one path: from its first line to `end`, the end of block `until` (or the
+/// head's end, when `until` runs past it).
+struct Head {
+    int64_t end = 0;
+    const BasicBlock* until = nullptr;
+};
+
+/// One prefetch of a leaf, before merging: node index (into heads_), part, last block (nullptr:
+/// part 0 of a head past 4 KiB, all 32 lines).
+struct PfDesc {
+    int node;
+    int part;
+    const BasicBlock* until;
+    bool operator==(const PfDesc&) const = default;
+    bool operator<(const PfDesc& o) const {
+        return std::tie(node, part, until) < std::tie(o.node, o.part, o.until);
+    }
+};
+
+struct TreeNode {
+    Assignment assign;
+    int var = -1;                                 // split variable, -1 = leaf
+    std::vector<std::unique_ptr<TreeNode>> kids;  // by value
+    std::vector<PfDesc> leaf;                     // leaf: its prefetches
+    std::vector<PfDesc> common;                   // every leaf below fetches these
+    int seq = -1;                                 // the emitted sequence for this subtree
+};
+
+/// Emitted shape: a sequence of prefetches, then a split (or the end of the tree).
+struct DagSeq {
+    std::vector<PfDesc> pfs;
+    int split = -1;
+};
+struct DagSplit {
+    int var;
+    std::vector<int> seqByValue;
+};
+
+class Planner {
+   public:
+    Planner(Function& func, const SwPrefetchNodePlan& plan, const SwPrefetchRelPhase1Accum& layout,
+            const SwPrefetchStageOneTags& tags, Anchor anchor, int64_t windowMax, std::ostream* dbg)
+        : func_(func),
+          plan_(plan),
+          layout_(layout),
+          tags_(tags),
+          anchor_(anchor),
+          windowMax_(windowMax),
+          dbg_(dbg),
+          algebra_(domains_) {}
+
+    /// Plans everything; the IR is not touched. False: no stage one at this anchor.
+    bool run();
+    /// The stage-one node set (entries), for comparing anchors.
+    std::set<const BasicBlock*> stageOneNodes() const;
+    bool hasTagVars() const {
+        return varExit_ >= 0 && varLastCopy_ >= 0;
+    }
+    bool hasOneStep() const {
+        return varOneStep_ >= 0;
+    }
+    std::optional<SwPrefetchStageOne> emit(GfxArchID archId, bool emitXnackWait);
+
+   private:
+    friend class Emitter;
+
+    void log(const std::string& msg) const {
+        if (dbg_ != nullptr) *dbg_ << "[SwPrefetchStageOne] " << msg << "\n";
+    }
+    int64_t layoutStart(const BasicBlock* bb) const {
+        return layout_.layoutStart.at(const_cast<BasicBlock*>(bb));
+    }
+    int64_t layoutEnd(const BasicBlock* bb) const {
+        return layoutStart(bb) + layout_.blockLocalBytes.at(const_cast<BasicBlock*>(bb));
+    }
+    int addVar(Var v) {
+        vars_.push_back(std::move(v));
+        domains_.push_back(vars_.back().domain);
+        return static_cast<int>(vars_.size()) - 1;
+    }
+    /// After the anchor (on a path from it, the anchor instruction included).
+    bool afterAnchor(const StinkyInstruction* inst) const {
+        auto* bb = const_cast<BasicBlock*>(inst->getParent());
+        if (bb == anchor_.bb) return inst == anchor_.at || comesBefore(anchor_.at, inst);
+        return !blocksBetween(anchor_.bb, bb).empty();
+    }
+
+    BasicBlock* idom(const BasicBlock* bb) const {
+        auto i = dom_.rpoIndex.find(bb);
+        if (i == dom_.rpoIndex.end()) return nullptr;
+        const unsigned up = dom_.idom[i->second];
+        if (up == DominanceInfo::kUndef || up == i->second) return nullptr;
+        return dom_.rpo[up];
+    }
+
+    bool readyFor(StinkyInstruction* use, const RegUnit& unit) const;
+    bool readWithoutKmWait(StinkyInstruction* use, const RegUnit& unit) const;
+    bool readyByAnotherRead(const RegUnit& unit) const;
+    bool provide(const RegUnit& unit, StinkyInstruction* def, const char* what);
+    bool checkMoves();
+    void setUpVars();
+    Cond compareCond(StinkyInstruction* def);
+    std::optional<Var> recompute(StinkyInstruction* def, bool* perWave);
+    Cond opaque(const StinkyInstruction* key, VarKind kind = VarKind::Opaque);
+    bool hasOpaque(const Cond& c) const;
+    Cond dropOpaque(const Cond& c) const;
+    void noteUse(const Cond& c, const BasicBlock* from);
+    Cond edgeCond(BasicBlock* from, BasicBlock* to);
+    void computeReach();
+    void collectHeads();
+    std::map<int, Head> content(const Assignment& a) const;
+    int64_t lines(int node, int64_t end) const;
+    std::vector<PfDesc> descs(const std::map<int, Head>& c) const;
+    std::vector<int> splitOrder(const Assignment& a) const;
+    std::unique_ptr<TreeNode> build(const Assignment& a, size_t& leaves);
+    void hoist(TreeNode& t);
+    int intern(TreeNode& t, const std::vector<PfDesc>& above);
+    bool buildTree();
+    bool named(const std::string& label) const;
+    std::vector<StinkyInstruction*> reachingDefs(StinkyInstruction* at, const RegUnit& unit,
+                                                 bool& fromEntry, const BasicBlock** orphan) const;
+    bool launchUniform(std::vector<std::pair<StinkyInstruction*, RegUnit>> uses,
+                       std::vector<StinkyInstruction*> defs, std::string& why) const;
+    bool launchUniformVar(int var, std::string& why) const;
+    int64_t treeBytes() const;
+    bool fitBudget();
+    bool allocateScratch();
+    std::string varName(int idx) const;
+    std::string condString(const Cond& c) const;
+
+    Function& func_;
+    const SwPrefetchNodePlan& plan_;
+    const SwPrefetchRelPhase1Accum& layout_;
+    const SwPrefetchStageOneTags& tags_;
+    Anchor anchor_;
+    const int64_t windowMax_;
+    std::ostream* dbg_;
+    /// SGPRs the dispatch fills with kernel arguments (s[0:1] when the descriptor does not say).
+    const uint32_t userSgprs_ = static_cast<uint32_t>(
+        std::max<uint64_t>(2, func_.getMetaData(kSigUserSgprsMetaKey).value_or(2)));
+
+    std::vector<Var> vars_;
+    std::vector<int> domains_;
+    CondAlgebra algebra_;
+    std::unordered_set<const BasicBlock*> mainLoop_;
+    std::vector<Loop> loops_;
+    DominanceInfo dom_;
+    int varExit_ = -1;
+    int varLastCopy_ = -1;
+    int varOneStep_ = -1;
+    StinkyInstruction* loopExitCompare_ = nullptr;
+    /// LoopCounterL: every SGPR a loop exit compare reads (RA can give each loop copy its own),
+    /// and the one live into the main loop.
+    std::set<uint32_t> counters_;
+    std::optional<uint32_t> entryCounter_;
+    StinkyInstruction* lastCopyDef_ = nullptr;
+    bool singleStepJump_ = false;
+
+    /// SALUs that move in front of the anchor (all in one block), and that block.
+    std::unordered_set<const StinkyInstruction*> moves_;
+    BasicBlock* moveBlock_ = nullptr;
+    /// Units the moved SALUs read in front of the tree: final there.
+    std::set<RegUnit> readyAtAnchor_;
+    mutable std::map<RegUnit, bool> readyByRead_;
+    mutable std::vector<std::string> texts_;  // every text operand (labels, expressions)
+    /// SCC is live at the anchor: its last writer in front of it moves past the tree.
+    StinkyInstruction* sccLate_ = nullptr;
+
+    std::vector<BasicBlock*> region_;  // reachable from the anchor, reverse post order
+    std::unordered_map<const BasicBlock*, Cond> reach_;
+    std::map<std::pair<const BasicBlock*, const BasicBlock*>, Cond> loopExits_;
+
+    /// Per stage-one node: its blocks in the head, with conditions; head bytes.
+    struct NodeHeads {
+        int idx;  // into plan_.nodes
+        int64_t lineStart;
+        int64_t headEnd;
+        std::vector<std::pair<Cond, Head>> blocks;
+    };
+    std::vector<NodeHeads> heads_;
+    std::vector<int> splittable_;  // variables the tree may split on
+    /// Branches using each variable: (variable, the branching block).
+    std::vector<std::pair<int, const BasicBlock*>> uses_;
+
+    std::unique_ptr<TreeNode> tree_;
+    std::vector<DagSeq> seqs_;
+    std::vector<DagSplit> splits_;
+    std::map<std::string, int> seqKeys_, splitKeys_;
+    int64_t window_ = 0;  // the entry window the I$ budget assumes
+
+    std::vector<uint32_t> scratch_;      // single scratch SGPRs
+    std::vector<uint32_t> scratchPair_;  // even SGPRs of scratch pairs
+};
+
+/// \p unit holds its final value at the anchor, for \p use past it that reads it there: ready on
+/// every path, or only an SMEM load can still be in flight and no s_wait_kmcnt runs from the
+/// anchor to \p use - whatever wait makes the read legal where it is (on the paths that load the
+/// value) then runs before the anchor.
+bool Planner::readyFor(StinkyInstruction* use, const RegUnit& unit) const {
+    if (readyAtAnchor_.count(unit) != 0) return true;
+    const Readiness r = readiness(anchor_.at, unit);
+    if (r != Readiness::AfterKmWait) return r == Readiness::Ready;
+    return readWithoutKmWait(use, unit) || readyByAnotherRead(unit);
+}
+
+/// No s_wait_kmcnt on any path from the anchor to \p use: if \p use reads the anchor's value,
+/// the load is done at the anchor already.
+bool Planner::readWithoutKmWait(StinkyInstruction* use, const RegUnit& unit) const {
+    bool kmWait = false;
+    const bool joined = forEachBetween(anchor_.at, use, [&](StinkyInstruction* inst) {
+        kmWait = kmWait || inst->getUnifiedOpcode() == GFX::s_wait_kmcnt;
+    });
+    return joined && !kmWait;
+}
+
+/// Some other SALU behind the anchor reads \p unit that way (a compare the code repeats behind a
+/// wait for other loads reads the same value).
+bool Planner::readyByAnotherRead(const RegUnit& unit) const {
+    if (auto it = readyByRead_.find(unit); it != readyByRead_.end()) return it->second;
+    bool ready = false;
+    for (BasicBlock& bb : func_)
+        for (auto it = bb.begin(); !ready && it != bb.end(); ++it)
+            if (auto* inst = dyn_cast<StinkyInstruction>(it.getNodePtr());
+                inst != nullptr && !isPseudoInst(inst) && isScalarALU(*inst) &&
+                readsUnit(*inst, unit) && afterAnchor(inst))
+                ready = readWithoutKmWait(inst, unit) && unwrittenBetween(anchor_.at, inst, unit);
+    readyByRead_[unit] = ready;
+    return ready;
+}
+
+/// Brings the value \p def leaves in \p unit to the anchor: \p def sits in front of it and nothing
+/// rewrites the unit in between, or \p def and the SALUs it reads from move there (checkMoves
+/// decides whether they may). \p def nullptr: the unit's value as it reaches the anchor.
+bool Planner::provide(const RegUnit& unit, StinkyInstruction* def, const char* what) {
+    const auto fail = [&](const std::string& why) {
+        log(std::string(what) + " unusable: " + why);
+        return false;
+    };
+    if (def == nullptr || !afterAnchor(def)) {
+        if (def != nullptr) {
+            // The anchor still sees what def wrote.
+            IRBase* next = def->getNext();
+            while (next != nullptr && !isa<StinkyInstruction>(next)) next = next->getNext();
+            auto* nextInst = asInst(next);
+            if (nextInst != nullptr && nextInst != anchor_.at &&
+                !unwrittenBetween(nextInst, anchor_.at, unit))
+                return fail("rewritten before the anchor");
+        }
+        return readyAt(anchor_.at, unit) || fail("not ready at the anchor");
+    }
+    BasicBlock* bb = def->getParent();
+    if (moveBlock_ != nullptr && moveBlock_ != bb) return fail("computed in a second block");
+    if (mainLoop_.count(bb) != 0) return fail("computed in the main loop");
+    // Backward slice of def in its block, past the anchor.
+    std::vector<RegUnit> live;
+    const auto addReads = [&](const StinkyInstruction& inst) {
+        forEachUnit(inst.getSrcRegs(), [&](const RegUnit& u) { live.push_back(u); });
+        if (inst.is(InstFlag::IF_ImplicitReadSCC)) live.push_back(kSccUnit);
+    };
+    std::vector<const StinkyInstruction*> slice;
+    for (IRBase* node = def; node != nullptr; node = node->getPrev()) {
+        auto* inst = dyn_cast<StinkyInstruction>(node);
+        if (inst == nullptr || isPseudoInst(inst)) continue;
+        if (bb == anchor_.bb && !afterAnchor(inst)) break;
+        const bool feeds = inst == def || std::any_of(live.begin(), live.end(), [&](auto& u) {
+                               return writesUnit(*inst, u);
+                           });
+        if (!feeds) continue;
+        bool sgprDests = isScalarALU(*inst);
+        forEachUnit(inst->getDestRegs(), [&](const RegUnit& u) {
+            sgprDests = sgprDests && (u.first == RegType::S || u == kSccUnit);
+        });
+        if (!sgprDests) return fail(mnemonic(*inst) + " computes it");
+        live.erase(std::remove_if(live.begin(), live.end(),
+                                  [&](const RegUnit& u) { return writesUnit(*inst, u); }),
+                   live.end());
+        slice.push_back(inst);
+        addReads(*inst);
+    }
+    moveBlock_ = bb;
+    moves_.insert(slice.begin(), slice.end());
+    return true;
+}
+
+/// The moved SALUs M go, in their order, in front of the anchor; R = what runs between the anchor
+/// and them. Legal when (1) every value M reads comes from M or from in front of the anchor, ready
+/// there and not rewritten by R; (2) nothing M writes is live at the anchor; (3) a value M writes
+/// and something outside M reads (an output) is not written by R either, and SCC is no output.
+bool Planner::checkMoves() {
+    if (moves_.empty()) return true;
+    const auto fail = [&](const std::string& why) {
+        log("moving the plsinExit / lastCopy SALUs in front of the anchor: " + why);
+        return false;
+    };
+    std::vector<StinkyInstruction*> m;  // block order
+    for (auto it = moveBlock_->begin(); it != moveBlock_->end(); ++it)
+        if (auto* inst = dyn_cast<StinkyInstruction>(it.getNodePtr()); moves_.count(inst))
+            m.push_back(inst);
+    std::vector<StinkyInstruction*> r;
+    if (!forEachBetween(anchor_.at, m.back(), [&](StinkyInstruction* inst) {
+            if (moves_.count(inst) == 0) r.push_back(inst);
+        }))
+        return fail("no path from the anchor");
+    for (StinkyInstruction* x : r)
+        if (isCall(*x)) return fail("a call runs in between");
+    const auto writtenByR = [&](const RegUnit& u) {
+        return std::any_of(r.begin(), r.end(),
+                           [&](const StinkyInstruction* x) { return writesUnit(*x, u); });
+    };
+    // (1) Each read's reaching writer: M, or (outside the move block / past nothing) the anchor's.
+    for (StinkyInstruction* inst : m) {
+        std::vector<RegUnit> reads;
+        forEachUnit(inst->getSrcRegs(), [&](const RegUnit& u) { reads.push_back(u); });
+        if (inst->is(InstFlag::IF_ImplicitReadSCC)) reads.push_back(kSccUnit);
+        for (const RegUnit& u : reads) {
+            StinkyInstruction* writer = nullptr;
+            for (IRBase* n = inst->getPrev(); n != nullptr && writer == nullptr; n = n->getPrev())
+                if (auto* w = dyn_cast<StinkyInstruction>(n);
+                    w != nullptr && !isPseudoInst(w) && writesUnit(*w, u))
+                    writer = w;
+            if (writer != nullptr && moves_.count(writer)) continue;
+            if (writer != nullptr && afterAnchor(writer))
+                return fail(mnemonic(*inst) + " reads what " + mnemonic(*writer) + " leaves");
+            const std::string name = regTypeToString(u.first) + std::to_string(u.second);
+            if (writtenByR(u))
+                return fail(mnemonic(*inst) + " reads " + name + ", written after the anchor");
+            if (!readyFor(inst, u))
+                return fail(mnemonic(*inst) + " reads " + name + ", not ready at the anchor");
+            readyAtAnchor_.insert(u);
+        }
+    }
+    // (2), (3)
+    std::set<RegUnit> dests;
+    for (StinkyInstruction* inst : m)
+        forEachUnit(inst->getDestRegs(), [&](const RegUnit& u) { dests.insert(u); });
+    for (StinkyInstruction* inst : m)
+        if (inst->is(InstFlag::IF_ImplicitWriteSCC)) dests.insert(kSccUnit);
+    for (const RegUnit& u : dests) {
+        const std::string name = regTypeToString(u.first) + std::to_string(u.second);
+        // The anchor's value: M itself may read it (M runs first), nothing else before M rewrites.
+        const auto mReads = [&](const StinkyInstruction& x) {
+            return moves_.count(&x) != 0 && !writesUnit(x, u);
+        };
+        const auto mRewrites = [&](BasicBlock*, BasicBlock::iterator it) {
+            return moves_.count(asInst(it.getNodePtr())) != 0;
+        };
+        if (isUnitLiveFrom(anchor_.bb, IRList::iterator(anchor_.at), u, mRewrites, nullptr,
+                           std::nullopt, mReads))
+            return fail(name + " is live at the anchor");
+        // Output: read outside M after M last writes it, or between M's instructions.
+        StinkyInstruction* lastM = m.back();
+        bool output = isUnitLiveFrom(moveBlock_, std::next(IRList::iterator(lastM)), u);
+        bool written = false;
+        for (IRBase* n = m.front(); n != lastM && !output; n = n->getNext()) {
+            auto* x = dyn_cast<StinkyInstruction>(n);
+            if (x == nullptr || isPseudoInst(x)) continue;
+            if (moves_.count(x)) {
+                written = written || writesUnit(*x, u);
+                continue;
+            }
+            if (written && readsUnit(*x, u)) output = true;
+            if (writesUnit(*x, u)) written = false;
+        }
+        if (output && (u == kSccUnit || writtenByR(u)))
+            return fail(name + " is read past the moved SALUs and rewritten before them");
+    }
+    return true;
+}
+
+void Planner::setUpVars() {
+    // The loop exit compares `s_cmp_le_u32 LoopCounterL, plsinExit`, one per loop copy: the tagged
+    // one gives plsinExit, all of them LoopCounterL.
+    const auto singleSgpr = [](const StinkyRegister& r) {
+        return r.isRegister() && r.reg.type == RegType::S && r.reg.num <= 1;
+    };
+    if (tags_.counter && tags_.exit) {
+        counters_.insert(static_cast<uint32_t>(*tags_.counter));
+        for (const BasicBlock* cb : plan_.mainLoopBlocks) {
+            auto* bb = const_cast<BasicBlock*>(cb);
+            for (auto it = bb->begin(); it != bb->end(); ++it) {
+                auto* inst = dyn_cast<StinkyInstruction>(it.getNodePtr());
+                if (inst == nullptr || inst->getUnifiedOpcode() != GFX::s_cmp_le_u32) continue;
+                const auto& srcs = inst->getSrcRegs();
+                if (srcs.size() != 2 || !singleSgpr(srcs[0]) || !singleSgpr(srcs[1]) ||
+                    static_cast<int>(srcs[1].reg.idx) != *tags_.exit)
+                    continue;
+                counters_.insert(srcs[0].reg.idx);
+                if (static_cast<int>(srcs[0].reg.idx) == *tags_.counter) loopExitCompare_ = inst;
+            }
+        }
+        for (uint32_t c : counters_)
+            if (isUnitLiveFrom(plan_.mainLoopHeader, plan_.mainLoopHeader->begin(),
+                               RegUnit{RegType::S, c})) {
+                if (entryCounter_) {
+                    entryCounter_.reset();
+                    break;
+                }
+                entryCounter_ = c;
+            }
+    }
+    // plsinExit: its last writer in front of the main loop, if past the anchor, moves; the loop
+    // exit compare must still see it.
+    if (loopExitCompare_ != nullptr) {
+        const RegUnit unit{RegType::S, static_cast<uint32_t>(*tags_.exit)};
+        StinkyInstruction* def = nullptr;
+        forEachBetween(anchor_.at, loopExitCompare_, [&](StinkyInstruction* inst) {
+            if (mainLoop_.count(inst->getParent()) == 0 && writesUnit(*inst, unit)) {
+                if (def == nullptr || def->getParent() != inst->getParent() ||
+                    comesBefore(def, inst))
+                    def = inst;
+            }
+        });
+        if (provide(unit, def, "plsinExit")) {
+            std::unordered_set<const StinkyInstruction*> skip(moves_.begin(), moves_.end());
+            StinkyInstruction* header = nullptr;
+            for (auto it = plan_.mainLoopHeader->begin(); it != plan_.mainLoopHeader->end(); ++it)
+                if (auto* i = dyn_cast<StinkyInstruction>(it.getNodePtr()); i && !isPseudoInst(i)) {
+                    header = i;
+                    break;
+                }
+            if (header != nullptr && unwrittenBetween(anchor_.at, header, unit, skip, &mainLoop_))
+                varExit_ = addVar(Var{VarKind::Exit});
+            else
+                log("plsinExit unusable: written twice before the loop");
+        }
+    }
+    // lastCopy: the plsinLastCopy group's last instruction writes it.
+    std::optional<uint32_t> lastCopySgpr;
+    if (!tags_.lastCopyRange.empty()) {
+        lastCopyDef_ = tags_.lastCopyRange.back();
+        int sgprDests = 0;
+        for (const StinkyRegister& d : lastCopyDef_->getDestRegs()) {
+            if (!d.isRegister() || d.reg.type == RegType::SCC) continue;
+            ++sgprDests;
+            if (d.reg.type == RegType::S && d.reg.num <= 1) lastCopySgpr = d.reg.idx;
+        }
+        if (sgprDests != 1) lastCopySgpr.reset();
+    }
+    if (!lastCopySgpr)
+        log("lastCopy unusable: no plsinLastCopy group writing one SGPR");
+    else if (provide(RegUnit{RegType::S, *lastCopySgpr}, lastCopyDef_, "lastCopy"))
+        varLastCopy_ = addVar(Var{VarKind::LastCopy, 3});
+    // One k step: LoopCounterL as the anchor sees it is the loop's k step count.
+    if (!counters_.empty() && plan_.mainLoopHeader != nullptr) {
+        StinkyInstruction* header = nullptr;
+        for (auto it = plan_.mainLoopHeader->begin(); it != plan_.mainLoopHeader->end(); ++it)
+            if (auto* i = dyn_cast<StinkyInstruction>(it.getNodePtr()); i && !isPseudoInst(i)) {
+                header = i;
+                break;
+            }
+        const RegUnit unit{RegType::S, entryCounter_.value_or(0)};
+        if (header != nullptr && entryCounter_ && readyAt(anchor_.at, unit) &&
+            unwrittenBetween(anchor_.at, header, unit, {}, &mainLoop_))
+            varOneStep_ = addVar(Var{VarKind::OneStep});
+        else
+            log("one k step unusable: LoopCounterL not final at the anchor");
+        // The single k step jump (RegionClonePass): s_cmp_lt/le LoopCounterL, plsinExit in front
+        // of the main loop.
+        for (BasicBlock& bb : func_) {
+            if (mainLoop_.count(&bb) != 0 || layoutStart(&bb) >= plan_.mainLoopEnd) continue;
+            for (auto it = bb.begin(); it != bb.end(); ++it) {
+                auto* inst = dyn_cast<StinkyInstruction>(it.getNodePtr());
+                if (inst == nullptr) continue;
+                const uint16_t op = inst->getUnifiedOpcode();
+                if (op != GFX::s_cmp_lt_u32 && op != GFX::s_cmp_le_u32) continue;
+                const auto& srcs = inst->getSrcRegs();
+                if (srcs.size() == 2 && singleSgpr(srcs[0]) && singleSgpr(srcs[1]) &&
+                    counters_.count(srcs[0].reg.idx) != 0 &&
+                    static_cast<int>(srcs[1].reg.idx) == *tags_.exit)
+                    singleStepJump_ = true;
+            }
+        }
+    }
+    log(std::string("variables: plsinExit ") + (varExit_ >= 0 ? "yes" : "no") + ", lastCopy " +
+        (varLastCopy_ >= 0 ? "yes" : "no") + ", one k step " + (varOneStep_ >= 0 ? "yes" : "no") +
+        ", single-step jump " + (singleStepJump_ ? "yes" : "no") + ", " +
+        std::to_string(moves_.size()) + " SALU(s) to move");
+}
+
+/// SCC == 1 after \p def, as a condition at the anchor.
+Cond Planner::compareCond(StinkyInstruction* def) {
+    if (!isScalarCompare(*def)) return opaque(def);
+    const auto& srcs = def->getSrcRegs();
+    const uint16_t op = def->getUnifiedOpcode();
+    const auto isSgpr = [](const StinkyRegister& r, std::optional<int> idx) {
+        return idx && r.isRegister() && r.reg.type == RegType::S && r.reg.num <= 1 &&
+               static_cast<int>(r.reg.idx) == *idx;
+    };
+    const bool readsCounter = std::any_of(srcs.begin(), srcs.end(), [&](const auto& r) {
+        return r.isRegister() && r.reg.type == RegType::S && r.reg.num <= 1 &&
+               counters_.count(r.reg.idx) != 0;
+    });
+    const BasicBlock* bb = def->getParent();
+    if (readsCounter && mainLoop_.count(bb) == 0) {
+        const bool zeroOther = srcs.size() == 2 &&
+                               srcs[1].dataType == StinkyRegister::Type::LiteralInt &&
+                               srcs[1].getLiteralInt() == 0;
+        if (layoutStart(bb) >= plan_.mainLoopEnd && zeroOther &&
+            (op == GFX::s_cmp_eq_u32 || op == GFX::s_cmp_lg_u32)) {
+            // Past the loop LoopCounterL == 0 means the loop ran every k step: the ordinary path
+            // (and, without the single-step jump, a one-step PLSIN tile too).
+            if (varExit_ < 0) return opaque(def);
+            Cond ordinary = Cond::Literal(varExit_, 0);
+            if (!singleStepJump_) {
+                if (varOneStep_ < 0) return opaque(def);
+                ordinary = algebra_.orCond(ordinary, Cond::Literal(varOneStep_, 1));
+            }
+            return op == GFX::s_cmp_eq_u32 ? ordinary : algebra_.notCond(ordinary);
+        }
+        if (layoutStart(bb) < plan_.mainLoopEnd && srcs.size() == 2 &&
+            isSgpr(srcs[1], tags_.exit) && (op == GFX::s_cmp_lt_u32 || op == GFX::s_cmp_le_u32) &&
+            afterAnchor(def) && varExit_ >= 0 && varOneStep_ >= 0) {
+            // The single-step jump: taken by a PLSIN tile with one k step. Without the one-step
+            // variable (LoopCounterL still changes past the anchor) the compare is repeated.
+            return algebra_.andCond(Cond::Literal(varExit_, 1), Cond::Literal(varOneStep_, 1));
+        }
+    }
+    // plsinExit tested against 0 where it still holds its value at the anchor: the Exit variable.
+    if (varExit_ >= 0 && srcs.size() == 2 && isSgpr(srcs[0], tags_.exit) &&
+        srcs[1].dataType == StinkyRegister::Type::LiteralInt && srcs[1].getLiteralInt() == 0 &&
+        (op == GFX::s_cmp_eq_u32 || op == GFX::s_cmp_lg_u32) &&
+        (!afterAnchor(def) ||
+         unwrittenBetween(anchor_.at, def, {RegType::S, static_cast<uint32_t>(*tags_.exit)},
+                          {moves_.begin(), moves_.end()}))) {
+        return Cond::Literal(varExit_, op == GFX::s_cmp_lg_u32 ? 1 : 0);
+    }
+    bool perWave = false;
+    std::optional<Var> v = recompute(def, &perWave);
+    if (perWave) return opaque(def, VarKind::PerWave);
+    if (!v) return opaque(def);
+    const int value = canonicalCompare(static_cast<GFX>(op), v->cmpSrcs).negate ? 0 : 1;
+    int idx = -1;
+    for (size_t i = 0; i < vars_.size() && idx < 0; ++i)
+        if (vars_[i].kind == VarKind::Compare && vars_[i].key == v->key) idx = static_cast<int>(i);
+    if (idx < 0) idx = addVar(std::move(*v));
+    // x < plsinExit (unsigned) never holds off the PLSIN path (the single-step jump).
+    if (op == GFX::s_cmp_lt_u32 && srcs.size() == 2 && isSgpr(srcs[1], tags_.exit) && varExit_ >= 0)
+        return algebra_.andCond(Cond::Literal(varExit_, 1), Cond::Literal(idx, value));
+    return Cond::Literal(idx, value);
+}
+
+/// A compare the anchor can repeat: \p def and the SALUs computing its operands past the anchor
+/// (in its block, then up through single predecessors), when everything else they read is an
+/// SGPR holding the same value at the anchor. The SALUs write scratch SGPRs there, so nothing
+/// they wrote here changes. \p perWave: the operands come from the wave id instead
+/// (v_readfirstlane of vgprSerial).
+std::optional<Var> Planner::recompute(StinkyInstruction* def, bool* perWave) {
+    const auto reject = [&](const std::string& why) -> std::optional<Var> {
+        const std::string c = comment(*def);
+        log("cannot repeat " + mnemonic(*def) + (c.empty() ? "" : "(" + c + ")") +
+            " at the anchor: " + why);
+        return std::nullopt;
+    };
+    std::vector<const StinkyInstruction*> chain{def};  // backwards for now
+    std::vector<RegUnit> live;
+    bool ok = true;
+    const auto addReads = [&](const StinkyInstruction& inst) {
+        for (const StinkyRegister& r : inst.getSrcRegs()) {
+            if (!r.isRegister()) continue;
+            if (r.reg.type == RegType::SCC) {
+                live.push_back(kSccUnit);
+                continue;
+            }
+            if (r.reg.type != RegType::S || isPseudoReg(r)) ok = false;
+            forEachUnit({r}, [&](const RegUnit& u) { live.push_back(u); });
+        }
+        if (inst.is(InstFlag::IF_ImplicitReadSCC)) live.push_back(kSccUnit);
+    };
+    addReads(*def);
+    const bool defAfter = afterAnchor(def);
+    BasicBlock* bb = def->getParent();
+    std::unordered_set<BasicBlock*> seen{bb};
+    for (IRBase* node = def->getPrev(); ok && defAfter && !live.empty();) {
+        if (node == nullptr) {
+            // Up into the immediate dominator, when the blocks between (a diamond) write nothing
+            // the chain still reads; not past the anchor's block, not into the main loop.
+            if (bb == anchor_.bb) break;
+            BasicBlock* up = idom(bb);
+            if (up == nullptr || mainLoop_.count(up) != 0 || !seen.insert(up).second ||
+                blocksBetween(anchor_.bb, up).empty())
+                break;
+            bool clean = true;
+            for (BasicBlock* mid : blocksBetween(up, bb)) {
+                if (mid == up || mid == bb) continue;
+                clean = clean && mid != anchor_.bb && mainLoop_.count(mid) == 0;
+                for (auto it = mid->begin(); clean && it != mid->end(); ++it)
+                    if (auto* x = dyn_cast<StinkyInstruction>(it.getNodePtr());
+                        x != nullptr && !isPseudoInst(x))
+                        clean = !isCall(*x) &&
+                                std::none_of(live.begin(), live.end(),
+                                             [&](const RegUnit& u) { return writesUnit(*x, u); });
+            }
+            if (!clean) break;
+            bb = up;
+            node = bb->empty() ? nullptr : bb->rbegin().getNodePtr();
+            continue;
+        }
+        auto* inst = dyn_cast<StinkyInstruction>(node);
+        node = node->getPrev();
+        if (inst == nullptr || isPseudoInst(inst)) continue;
+        if (bb == anchor_.bb && !afterAnchor(inst)) break;
+        if (std::none_of(live.begin(), live.end(),
+                         [&](const RegUnit& u) { return writesUnit(*inst, u); }))
+            continue;
+        if (inst->getUnifiedOpcode() == GFX::v_readfirstlane_b32 && !inst->getSrcRegs().empty() &&
+            inst->getSrcRegs()[0].getSymbolicName() == "vgprSerial") {
+            *perWave = true;
+            return std::nullopt;
+        }
+        if (moves_.count(inst) != 0) {
+            // Moves in front of the anchor: the value it leaves is there.
+            live.erase(std::remove_if(live.begin(), live.end(),
+                                      [&](const RegUnit& u) { return writesUnit(*inst, u); }),
+                       live.end());
+            continue;
+        }
+        if (!isScalarALU(*inst)) return reject(mnemonic(*inst) + " computes an operand");
+        if (chain.size() > kMaxRecomputeSalus) return reject("more than 12 SALUs");
+        for (const StinkyRegister& d : inst->getDestRegs())
+            if (d.isRegister() && d.reg.type != RegType::SCC && !isSgprOrPair(d))
+                return reject(mnemonic(*inst) + " writes more than an SGPR pair");
+        live.erase(std::remove_if(live.begin(), live.end(),
+                                  [&](const RegUnit& u) { return writesUnit(*inst, u); }),
+                   live.end());
+        chain.push_back(inst);
+        addReads(*inst);
+    }
+    if (!ok) return reject("reads a VGPR or a pseudo register");
+    std::reverse(chain.begin(), chain.end());
+    // A compare operand an s_mov of a constant sets (and nothing else reads): the constant.
+    std::vector<StinkyRegister> cmpSrcs = def->getSrcRegs();
+    for (StinkyRegister& r : cmpSrcs) {
+        if (r.dataType == StinkyRegister::Type::LiteralString)  // "0x0": an integer
+            if (std::optional<int> value = parseIntLiteral(r.getLiteralString())) r = *value;
+        if (!r.isRegister() || r.reg.type != RegType::S || r.reg.num != 1) continue;
+        for (size_t i = chain.size() - 1; i-- > 0;) {
+            const StinkyInstruction* mov = chain[i];
+            if (!writesUnit(*mov, RegUnit{RegType::S, r.reg.idx})) continue;
+            const bool constant = mov->getUnifiedOpcode() == GFX::s_mov_b32 &&
+                                  mov->getSrcRegs().size() == 1 &&
+                                  mov->getSrcRegs()[0].dataType == StinkyRegister::Type::LiteralInt;
+            const bool readElsewhere = std::any_of(
+                chain.begin() + static_cast<std::ptrdiff_t>(i) + 1, chain.end() - 1,
+                [&](const StinkyInstruction* x) { return readsUnit(*x, {RegType::S, r.reg.idx}); });
+            if (constant && !readElsewhere) {
+                r = mov->getSrcRegs()[0];
+                chain.erase(chain.begin() + static_cast<std::ptrdiff_t>(i));
+            }
+            break;
+        }
+    }
+    const std::optional<ScratchMap> scratch = mapScratch(chain);
+    if (!scratch) return reject("reads half of an SGPR pair it writes");
+    std::unordered_set<const StinkyInstruction*> skip(moves_.begin(), moves_.end());
+    skip.insert(chain.begin(), chain.end());
+    for (const RegUnit& u : live) {
+        const std::string name = regTypeToString(u.first) + std::to_string(u.second);
+        if (u == kSccUnit) return reject("reads SCC from before");
+        const bool movedHere =
+            std::any_of(moves_.begin(), moves_.end(), [&](auto* g) { return writesUnit(*g, u); });
+        if (!movedHere && !(defAfter ? readyFor(def, u) : readyAt(anchor_.at, u)))
+            return reject(name + " not ready");
+        if (defAfter) {
+            if (!unwrittenBetween(anchor_.at, def, u, skip)) return reject(name + " rewritten");
+        } else {
+            // The compare ran in front of the anchor: its operands must still hold.
+            auto* next = asInst(def->getNext());
+            if (next != nullptr && next != anchor_.at && !unwrittenBetween(next, anchor_.at, u))
+                return reject(name + " rewritten before the anchor");
+        }
+    }
+
+    Var v{VarKind::Compare, 2, def};
+    v.op = canonicalCompare(static_cast<GFX>(def->getUnifiedOpcode()), cmpSrcs).op;
+    v.slice.assign(chain.begin(), chain.end() - 1);
+    v.cmpSrcs = cmpSrcs;
+    // Key: the chain with the values it writes numbered, the compare canonical.
+    std::unordered_map<uint32_t, int> defs;
+    int n = 0;
+    const auto operand = [&](const StinkyRegister& r) -> std::string {
+        switch (r.dataType) {
+            case StinkyRegister::Type::Register:
+                if (auto it = defs.find(r.reg.idx); it != defs.end() && isSgprOrPair(r))
+                    return "%" + std::to_string(it->second) +
+                           (r.reg.num == 2 ? "," + std::to_string(defs.at(r.reg.idx + 1)) : "");
+                return regTypeToString(r.reg.type) + std::to_string(r.reg.idx) + ":" +
+                       std::to_string(r.reg.num);
+            case StinkyRegister::Type::LiteralInt:
+                return "#" + std::to_string(r.getLiteralInt());
+            case StinkyRegister::Type::LiteralString:
+                return "'" + r.getLiteralString();
+            default:
+                return "?";
+        }
+    };
+    for (const StinkyInstruction* inst : chain) {
+        v.key += inst == def ? std::to_string(static_cast<int>(v.op)) : mnemonic(*inst);
+        for (const StinkyRegister& r : inst == def ? cmpSrcs : inst->getSrcRegs())
+            v.key += " " + operand(r);
+        for (const StinkyRegister& r : inst->getDestRegs())
+            if (isSgprOrPair(r))
+                for (uint32_t k = 0; k < r.reg.num; ++k) defs[r.reg.idx + k] = n++;
+        v.key += ';';
+    }
+    v.scratch = scratch->singles;
+    v.pairs = scratch->pairs;
+    return v;
+}
+
+Cond Planner::opaque(const StinkyInstruction* key, VarKind kind) {
+    for (size_t i = 0; i < vars_.size(); ++i)
+        if (vars_[i].kind == kind && vars_[i].compare == key)
+            return Cond::Literal(static_cast<int>(i), 1);
+    return Cond::Literal(addVar(Var{kind, 2, key}), 1);
+}
+
+bool Planner::hasOpaque(const Cond& c) const {
+    for (const Cube& cube : c.cubes)
+        for (const Lit& l : cube)
+            if (vars_.at(l.var).kind == VarKind::Opaque) return true;
+    return false;
+}
+
+/// Opaque and per-wave literals dropped: the branch counts both ways.
+Cond Planner::dropOpaque(const Cond& c) const {
+    Cond out;
+    out.unknown = c.unknown;
+    for (const Cube& cube : c.cubes) {
+        Cube kept;
+        for (const Lit& l : cube)
+            if (vars_.at(l.var).kind != VarKind::Opaque && vars_.at(l.var).kind != VarKind::PerWave)
+                kept.push_back(l);
+        out = algebra_.orCond(out, Cond{{kept}, false});
+    }
+    return out;
+}
+
+void Planner::noteUse(const Cond& c, const BasicBlock* from) {
+    for (const Cube& cube : c.cubes)
+        for (const Lit& l : cube) uses_.push_back({l.var, from});
+}
+
+Cond Planner::edgeCond(BasicBlock* from, BasicBlock* to) {
+    if (from->getSuccessors().size() == 1) return Cond::True();
+    // The block's conditional branch: the last one in it (an s_branch, and SALUs that restore
+    // SCC for the fall-through, may follow it).
+    StinkyInstruction* term = nullptr;
+    for (auto it = from->rbegin(); it != from->rend() && term == nullptr; ++it)
+        if (auto* inst = dyn_cast<StinkyInstruction>(it.getNodePtr());
+            inst && !isPseudoInst(inst) && isConditionalBranch(*inst))
+            term = inst;
+    if (term == nullptr || from->getSuccessors().size() != 2) return Cond::Unknown();
+    if (from->getSuccessors()[0] == from->getSuccessors()[1]) return Cond::True();
+    const std::string target = getBranchTarget(*term);
+    BasicBlock* taken = nullptr;
+    for (BasicBlock* s : from->getSuccessors())
+        if (s->getLabel() == target) taken = s;
+    if (taken == nullptr) return Cond::Unknown();
+    const uint16_t op = term->getUnifiedOpcode();
+    if (op != GFX::s_cbranch_scc0 && op != GFX::s_cbranch_scc1) {
+        const Cond c = opaque(term);
+        return to == taken ? c : algebra_.notCond(c);
+    }
+    // The SCC writer feeding the branch: in this block, else up through single predecessors.
+    StinkyInstruction* def = nullptr;
+    BasicBlock* in = from;
+    std::unordered_set<BasicBlock*> seen{from};
+    for (IRBase* node = term->getPrev(); def == nullptr;) {
+        if (node == nullptr) {
+            std::unordered_set<BasicBlock*> preds(in->getPredecessors().begin(),
+                                                  in->getPredecessors().end());
+            if (preds.size() != 1 || in == anchor_.bb) break;
+            in = *preds.begin();
+            if (mainLoop_.count(in) != 0 || !seen.insert(in).second) break;
+            node = in->empty() ? nullptr : in->rbegin().getNodePtr();
+            continue;
+        }
+        auto* inst = dyn_cast<StinkyInstruction>(node);
+        node = node->getPrev();
+        if (inst != nullptr && !isPseudoInst(inst) && writesUnit(*inst, kSccUnit)) def = inst;
+    }
+    const Cond scc = def != nullptr ? compareCond(def) : opaque(term);
+    const bool whenScc1 = (to == taken) == (op == GFX::s_cbranch_scc1);
+    return whenScc1 ? scc : algebra_.notCond(scc);
+}
+
+void Planner::computeReach() {
+    // Blocks reachable from the anchor, reverse post order (a tile that did not run the anchor
+    // runs no stage one: what reaches a block around it does not count).
+    {
+        std::unordered_set<const BasicBlock*> seen{anchor_.bb};
+        std::vector<std::pair<BasicBlock*, size_t>> stack{{anchor_.bb, 0}};
+        std::vector<BasicBlock*> post;
+        while (!stack.empty()) {
+            auto& [bb, i] = stack.back();
+            if (i < bb->getSuccessors().size()) {
+                BasicBlock* s = bb->getSuccessors()[i++];
+                if (seen.insert(s).second) stack.push_back({s, 0});
+                continue;
+            }
+            post.push_back(bb);
+            stack.pop_back();
+        }
+        region_.assign(post.rbegin(), post.rend());
+    }
+    std::unordered_map<const BasicBlock*, size_t> rpo;
+    for (size_t i = 0; i < region_.size(); ++i) rpo[region_[i]] = i;
+
+    // Main loop exits: the i-th (layout order) reaches the block of loop copy i + 1 (mod the exit
+    // count), i.e. lastCopy == (i + 1) % m. One exit, or all exits into one block, needs no
+    // condition: the loop ends, and every way out lands there.
+    std::vector<std::pair<BasicBlock*, BasicBlock*>> exits;
+    for (const BasicBlock* cb : plan_.mainLoopBlocks) {
+        BasicBlock* b = const_cast<BasicBlock*>(cb);
+        for (BasicBlock* s : b->getSuccessors())
+            if (mainLoop_.count(s) == 0) exits.push_back({b, s});
+    }
+    std::sort(exits.begin(), exits.end(), [&](const auto& x, const auto& y) {
+        return layoutEnd(x.first) < layoutEnd(y.first);
+    });
+    const int m = static_cast<int>(exits.size());
+    const bool oneTarget = std::all_of(exits.begin(), exits.end(), [&](const auto& e) {
+        return e.second == exits.front().second;
+    });
+    for (int i = 0; i < m; ++i) {
+        Cond c = Cond::True();
+        if (m > 1 && !oneTarget)
+            c = varLastCopy_ >= 0 && m == domains_.at(varLastCopy_)
+                    ? Cond::Literal(varLastCopy_, (i + 1) % m)
+                    : Cond::Unknown();
+        noteUse(c, exits[i].first);
+        loopExits_[{exits[i].first, exits[i].second}] = c;
+    }
+    // Other loops past the anchor with a single exit: it is always taken in the end.
+    std::set<std::pair<const BasicBlock*, const BasicBlock*>> singleExit;
+    for (const Loop& loop : loops_) {
+        if (loop.headerBB == plan_.mainLoopHeader || loop.contains(anchor_.bb)) continue;
+        std::vector<std::pair<const BasicBlock*, const BasicBlock*>> out;
+        for (BasicBlock* b : loop.bodyBBs)
+            for (BasicBlock* s : b->getSuccessors())
+                if (!loop.contains(s)) out.push_back({b, s});
+        if (out.size() == 1) singleExit.insert(out[0]);
+    }
+
+    reach_[anchor_.bb] = Cond::True();
+    for (BasicBlock* b : region_) {
+        if (b == anchor_.bb) continue;
+        if (mainLoop_.count(b) != 0 && b != plan_.mainLoopHeader) {
+            auto h = reach_.find(plan_.mainLoopHeader);
+            if (h != reach_.end()) reach_[b] = h->second;
+            continue;
+        }
+        Cond acc;  // false
+        bool any = false;
+        for (BasicBlock* p : b->getPredecessors()) {
+            auto pi = rpo.find(p);
+            if (pi == rpo.end() || pi->second >= rpo.at(b)) continue;  // outside, or back edge
+            auto r = reach_.find(p);
+            if (r == reach_.end()) continue;
+            Cond e;
+            if (mainLoop_.count(p) != 0 && mainLoop_.count(b) == 0) {
+                auto ex = loopExits_.find({p, b});
+                e = ex != loopExits_.end() ? ex->second : Cond::Unknown();
+            } else if (singleExit.count({p, b}) != 0) {
+                e = Cond::True();
+            } else {
+                e = edgeCond(p, b);
+                noteUse(e, p);
+            }
+            acc = algebra_.orCond(acc, algebra_.andCond(r->second, e));
+            any = true;
+        }
+        if (any) reach_[b] = acc;
+    }
+    if (dbg_ != nullptr)
+        for (BasicBlock* b : region_)
+            if (auto r = reach_.find(b); r != reach_.end() && mainLoop_.count(b) == 0)
+                *dbg_ << "[SwPrefetchStageOne] reach " << b->getLabel() << ": "
+                      << condString(r->second) << "\n";
+}
+
+int64_t Planner::lines(int node, int64_t end) const {
+    const NodeHeads& h = heads_.at(static_cast<size_t>(node));
+    return (end - h.lineStart + kLineBytes - 1) / kLineBytes;
+}
+
+/// For each stage-one node: its blocks in the head (H bytes from its first line) with their
+/// conditions. A block whose condition holds an unknown, or an entry depending on an opaque
+/// branch, leaves the node to stage two.
+void Planner::collectHeads() {
+    std::unordered_map<const BasicBlock*, int64_t> start;
+    for (BasicBlock& b : func_) start[&b] = layoutStart(&b);
+    for (size_t i = 0; i < plan_.nodes.size(); ++i) {
+        const SwPrefetchNode& node = plan_.nodes[i];
+        NodeHeads h;
+        h.idx = static_cast<int>(i);
+        h.lineStart = node.start / kLineBytes * kLineBytes;
+        h.headEnd =
+            std::min(node.end, h.lineStart + (node.hasWmma ? kSwPrefetchStageOneHeadBytes
+                                                           : kSwPrefetchStageOneHeadBytesNoWmma));
+        if (node.end <= node.start) continue;  // empty
+        bool unknown = false;
+        for (BasicBlock& b : func_) {
+            const int64_t s = start.at(&b);
+            if (s < node.start || s >= h.headEnd) continue;
+            auto rb = reach_.find(&b);
+            if (rb == reach_.end() || rb->second.isFalse()) continue;
+            if (rb->second.unknown || (&b == node.entry && hasOpaque(rb->second))) {
+                unknown = true;
+                break;
+            }
+            h.blocks.push_back(
+                {dropOpaque(rb->second), Head{std::min(layoutEnd(&b), h.headEnd), &b}});
+        }
+        if (unknown) {
+            log("node " + node.entry->getLabel() + ": reached under a branch the anchor cannot " +
+                "evaluate, stage two only");
+            continue;
+        }
+        if (h.blocks.empty()) continue;  // not reached from the anchor
+        heads_.push_back(std::move(h));
+    }
+}
+
+/// Per node index into heads_: the head the tile may run, for the variables \p a leaves open
+/// either way.
+std::map<int, Head> Planner::content(const Assignment& a) const {
+    std::map<int, Head> out;
+    for (size_t n = 0; n < heads_.size(); ++n)
+        for (const auto& [cond, head] : heads_[n].blocks) {
+            if (!satisfiable(cond, a)) continue;
+            auto it = out.find(static_cast<int>(n));
+            if (it == out.end() || head.end > it->second.end) out[static_cast<int>(n)] = head;
+        }
+    return out;
+}
+
+std::vector<PfDesc> Planner::descs(const std::map<int, Head>& c) const {
+    std::vector<PfDesc> out;
+    for (const auto& [n, head] : c) {
+        const int64_t l = lines(n, head.end);
+        if (l <= kLinesPerPrefetch) {
+            out.push_back({n, 0, head.until});
+            continue;
+        }
+        out.push_back({n, 0, nullptr});
+        out.push_back({n, 1, head.until});
+    }
+    return out;
+}
+
+/// Split order: plsinExit, then the program order of the first branch using each variable among
+/// the blocks the tiles of \p a can still run.
+std::vector<int> Planner::splitOrder(const Assignment& a) const {
+    std::map<int, int64_t> first;
+    for (int v : splittable_)
+        if (a.at(v) < 0)
+            first[v] = vars_.at(v).kind == VarKind::Exit ? -1 : std::numeric_limits<int64_t>::max();
+    for (const auto& [v, from] : uses_) {
+        auto it = first.find(v);
+        auto r = reach_.find(from);
+        if (it != first.end() && r != reach_.end() && satisfiable(r->second, a))
+            it->second = std::min(it->second, layoutStart(from));
+    }
+    std::vector<int> order;
+    order.reserve(first.size());
+    for (const auto& [v, byte] : first) order.push_back(v);
+    std::stable_sort(order.begin(), order.end(),
+                     [&](int x, int y) { return first.at(x) < first.at(y); });
+    return order;
+}
+
+std::unique_ptr<TreeNode> Planner::build(const Assignment& a, size_t& leaves) {
+    auto t = std::make_unique<TreeNode>();
+    t->assign = a;
+    for (int v : splitOrder(a)) {
+        std::vector<std::map<int, Head>> per;
+        for (int c = 0; c < vars_.at(v).domain; ++c) {
+            Assignment b = a;
+            b[v] = c;
+            per.push_back(content(b));
+        }
+        // Material: some node's head (0 lines where it does not run) differs by kSplitMinLines.
+        bool material = false;
+        for (size_t n = 0; n < heads_.size() && !material; ++n) {
+            int64_t lo = std::numeric_limits<int64_t>::max();
+            int64_t hi = 0;
+            for (const auto& c : per) {
+                auto it = c.find(static_cast<int>(n));
+                const int64_t l = it == c.end() ? 0 : lines(static_cast<int>(n), it->second.end);
+                lo = std::min(lo, l);
+                hi = std::max(hi, l);
+            }
+            material = hi - lo >= kSplitMinLines;
+        }
+        if (!material) continue;
+        t->var = v;
+        for (int c = 0; c < vars_.at(v).domain; ++c) {
+            Assignment b = a;
+            b[v] = c;
+            t->kids.push_back(build(b, leaves));
+        }
+        return t;
+    }
+    t->leaf = descs(content(a));
+    ++leaves;
+    return t;
+}
+
+/// common = what every leaf below fetches.
+void Planner::hoist(TreeNode& t) {
+    if (t.var < 0) {
+        t.common = t.leaf;
+        std::sort(t.common.begin(), t.common.end());
+        return;
+    }
+    for (auto& k : t.kids) hoist(*k);
+    t.common = t.kids.front()->common;
+    for (auto& k : t.kids) {
+        std::vector<PfDesc> both;
+        std::set_intersection(t.common.begin(), t.common.end(), k->common.begin(), k->common.end(),
+                              std::back_inserter(both));
+        t.common = std::move(both);
+    }
+}
+
+/// Emitted shape of \p t: its own prefetches (common minus what \p above fetched), then its split.
+/// Equal shapes are emitted once.
+int Planner::intern(TreeNode& t, const std::vector<PfDesc>& above) {
+    DagSeq seq;
+    std::set_difference(t.common.begin(), t.common.end(), above.begin(), above.end(),
+                        std::back_inserter(seq.pfs));
+    std::ostringstream key;
+    for (const PfDesc& d : seq.pfs) key << d.node << "." << d.part << "." << d.until << ";";
+    if (t.var >= 0) {
+        DagSplit split{t.var, {}};
+        std::ostringstream sk;
+        sk << t.var << ":";
+        for (auto& k : t.kids) {
+            split.seqByValue.push_back(intern(*k, t.common));
+            sk << split.seqByValue.back() << ",";
+        }
+        auto [it, inserted] = splitKeys_.insert({sk.str(), static_cast<int>(splits_.size())});
+        if (inserted) splits_.push_back(std::move(split));
+        seq.split = it->second;
+        key << "|" << seq.split;
+    }
+    auto [it, inserted] = seqKeys_.insert({key.str(), static_cast<int>(seqs_.size())});
+    if (inserted) seqs_.push_back(std::move(seq));
+    t.seq = it->second;
+    return t.seq;
+}
+
+/// Scratch SGPRs for the repeated SALUs: dead at the anchor, not read by any compare or moved SALU,
+/// not written by the moved SALUs, and not touched by any non-SALU (a memory instruction in an open
+/// replay group may still read it; a VALU or SMEM write would need a wait). Past the kernel's SGPRs
+/// when it has too few free, up to kMaxSgprs.
+bool Planner::allocateScratch() {
+    unsigned singles = 0;
+    unsigned pairs = 0;
+    for (const DagSplit& s : splits_) {
+        singles = std::max(singles, vars_.at(s.var).scratch);
+        pairs = std::max(pairs, vars_.at(s.var).pairs);
+    }
+    if (singles == 0 && pairs == 0) return true;
+    std::unordered_set<uint32_t> reserved;
+    const auto reserve = [&](const RegUnit& u) {
+        if (u.first == RegType::S) reserved.insert(u.second);
+    };
+    for (const Var& v : vars_) {
+        if (v.compare != nullptr) forEachUnit(v.compare->getSrcRegs(), reserve);
+        for (const StinkyInstruction* s : v.slice) forEachUnit(s->getSrcRegs(), reserve);
+    }
+    for (const StinkyInstruction* g : moves_) {
+        forEachUnit(g->getDestRegs(), reserve);
+        forEachUnit(g->getSrcRegs(), reserve);
+    }
+    if (sccLate_ != nullptr) {
+        forEachUnit(sccLate_->getSrcRegs(), reserve);
+        forEachUnit(sccLate_->getDestRegs(), reserve);
+    }
+    if (tags_.exit) reserved.insert(static_cast<uint32_t>(*tags_.exit));
+    reserved.insert(counters_.begin(), counters_.end());
+    for (BasicBlock& b : func_)
+        for (auto it = b.begin(); it != b.end(); ++it) {
+            auto* inst = dyn_cast<StinkyInstruction>(it.getNodePtr());
+            if (inst == nullptr || isPseudoInst(inst) || isScalarALU(*inst) || isBranch(*inst))
+                continue;
+            forEachUnit(inst->getSrcRegs(), reserve);
+            forEachUnit(inst->getDestRegs(), reserve);
+        }
+    const uint32_t used = highestRegisterCount(func_, RegType::S);
+    std::vector<bool> free(kMaxSgprs, false);
+    for (uint32_t idx = 0; idx < kMaxSgprs; ++idx)
+        free[idx] = idx >= used || (reserved.count(idx) == 0 &&
+                                    !isUnitLiveFrom(anchor_.bb, IRList::iterator(anchor_.at),
+                                                    RegUnit{RegType::S, idx}));
+    for (uint32_t idx = 0; idx + 1 < kMaxSgprs && scratchPair_.size() < pairs; idx += 2)
+        if (free[idx] && free[idx + 1]) {
+            scratchPair_.push_back(idx);
+            free[idx] = free[idx + 1] = false;
+        }
+    for (uint32_t idx = 0; idx < kMaxSgprs && scratch_.size() < singles; ++idx)
+        if (free[idx]) scratch_.push_back(idx);
+    if (scratch_.size() < singles || scratchPair_.size() < pairs) {
+        log("no free SGPR for the repeated compares");
+        return false;
+    }
+    uint32_t top = 0;
+    for (uint32_t idx : scratch_) top = std::max(top, idx + 1);
+    for (uint32_t idx : scratchPair_) top = std::max(top, idx + 2);
+    if (top > used)
+        log("scratch: " + std::to_string(top - used) + " SGPR(s) past the kernel's " +
+            std::to_string(used));
+    return true;
+}
+
+std::string Planner::varName(int idx) const {
+    const Var& v = vars_.at(static_cast<size_t>(idx));
+    switch (v.kind) {
+        case VarKind::Exit:
+            return "plsinExit";
+        case VarKind::LastCopy:
+            return "lastCopy";
+        case VarKind::OneStep:
+            return "oneKStep";
+        case VarKind::PerWave:
+            return "waveId#" + std::to_string(idx);
+        case VarKind::Opaque:
+        case VarKind::Compare: {
+            std::string s = (v.kind == VarKind::Opaque ? "opaque " : "") + mnemonic(*v.compare) +
+                            "#" + std::to_string(idx);
+            const std::string c = comment(*v.compare);
+            if (!c.empty()) s += "(" + c + ")";
+            return s;
+        }
+    }
+    return "?";
+}
+
+std::string Planner::condString(const Cond& c) const {
+    if (c.isFalse()) return "false";
+    std::string out;
+    for (const Cube& cube : c.cubes) {
+        if (!out.empty()) out += " | ";
+        if (cube.empty()) out += "true";
+        for (size_t i = 0; i < cube.size(); ++i) {
+            if (i) out += '&';
+            out += varName(cube[i].var) + "=" + std::to_string(cube[i].val);
+        }
+    }
+    if (c.unknown) out += (out.empty() ? "" : " | ") + std::string("?");
+    return out;
+}
+
+bool Planner::buildTree() {
+    seqs_.clear();
+    splits_.clear();
+    seqKeys_.clear();
+    splitKeys_.clear();
+    size_t leaves = 0;
+    tree_ = build(Assignment(vars_.size(), -1), leaves);
+    if (leaves > kMaxLeaves) {
+        log("decision tree has " + std::to_string(leaves) + " leaves (more than " +
+            std::to_string(kMaxLeaves) + "): no stage one");
+        return false;
+    }
+    hoist(*tree_);
+    intern(*tree_, {});
+    return true;
+}
+
+/// Some instruction's text operand names \p label (a branch target, a jump offset expression).
+bool Planner::named(const std::string& label) const {
+    if (texts_.empty())
+        for (BasicBlock& b : func_)
+            for (auto it = b.begin(); it != b.end(); ++it)
+                if (auto* inst = dyn_cast<StinkyInstruction>(it.getNodePtr()))
+                    for (const StinkyRegister& r : inst->getSrcRegs())
+                        if (r.dataType == StinkyRegister::Type::LiteralString)
+                            texts_.push_back(r.getLiteralString());
+    const auto word = [](char c) {
+        return std::isalnum(static_cast<unsigned char>(c)) || c == '_';
+    };
+    for (const std::string& t : texts_)
+        for (size_t at = t.find(label); at != std::string::npos; at = t.find(label, at + 1))
+            if ((at == 0 || !word(t[at - 1])) &&
+                (at + label.size() == t.size() || !word(t[at + label.size()])))
+                return true;
+    return false;
+}
+
+/// The instructions writing \p unit whose value reaches \p at; \p fromEntry: the kernel entry
+/// reaches it with \p unit unwritten; \p orphan: so does a block with no predecessor that is not
+/// the entry and that some instruction names (a computed jump may reach it). A block no
+/// instruction names and nothing falls into never runs.
+std::vector<StinkyInstruction*> Planner::reachingDefs(StinkyInstruction* at, const RegUnit& unit,
+                                                      bool& fromEntry,
+                                                      const BasicBlock** orphan) const {
+    fromEntry = false;
+    *orphan = nullptr;
+    const auto lastWriter = [&](IRBase* node) -> StinkyInstruction* {
+        for (; node != nullptr; node = node->getPrev())
+            if (auto* inst = dyn_cast<StinkyInstruction>(node);
+                inst && !isPseudoInst(inst) && writesUnit(*inst, unit))
+                return inst;
+        return nullptr;
+    };
+    if (StinkyInstruction* d = lastWriter(at->getPrev())) return {d};
+    std::vector<StinkyInstruction*> out;
+    std::vector<BasicBlock*> work;
+    const auto up = [&](BasicBlock* bb) {
+        if (bb->getPredecessors().empty()) {
+            if (bb == &*func_.begin())
+                fromEntry = true;
+            else if (named(bb->getLabel()))
+                *orphan = bb;
+        }
+        for (BasicBlock* p : bb->getPredecessors()) work.push_back(p);
+    };
+    up(at->getParent());
+    std::unordered_set<BasicBlock*> seen;
+    while (!work.empty()) {
+        BasicBlock* bb = work.back();
+        work.pop_back();
+        if (!seen.insert(bb).second) continue;
+        if (StinkyInstruction* d = lastWriter(bb->empty() ? nullptr : bb->rbegin().getNodePtr()))
+            out.push_back(d);
+        else
+            up(bb);
+    }
+    return out;
+}
+
+/// Every wave of a launch reads the same value at each of \p uses (instruction, unit) and gets
+/// the same from each of \p defs: all of it comes from SALUs and SMEM loads on constants and the
+/// kernel argument pointer, never from a VGPR, a hardware register or a workgroup id (ttmp).
+bool Planner::launchUniform(std::vector<std::pair<StinkyInstruction*, RegUnit>> uses,
+                            std::vector<StinkyInstruction*> defs, std::string& why) const {
+    std::set<std::pair<const StinkyInstruction*, RegUnit>> seenUse;
+    std::unordered_set<const StinkyInstruction*> seenDef;
+    const auto no = [&](const StinkyInstruction* inst, const std::string& what) {
+        const std::string c = inst ? comment(*inst) : "";
+        why = (inst ? mnemonic(*inst) + (c.empty() ? "" : "(" + c + ")") + " " : "") + what;
+        return false;
+    };
+    for (;;) {
+        while (!defs.empty()) {
+            StinkyInstruction* d = defs.back();
+            defs.pop_back();
+            if (!seenDef.insert(d).second) continue;
+            if (!isScalarALU(*d) && !isSMemLoad(*d)) return no(d, "is not a SALU or an SMEM load");
+            if (d->is(InstFlag::IF_ImplicitReadSCC)) uses.push_back({d, kSccUnit});
+            for (const StinkyRegister& r : d->getSrcRegs()) {
+                switch (r.dataType) {
+                    case StinkyRegister::Type::Register:
+                        if (r.reg.type == RegType::SCC) {
+                            uses.push_back({d, kSccUnit});
+                            break;
+                        }
+                        if (r.reg.type != RegType::S || isPseudoReg(r))
+                            return no(d, "reads " + regTypeToString(r.reg.type));
+                        forEachUnit({r}, [&](const RegUnit& u) { uses.push_back({d, u}); });
+                        break;
+                    case StinkyRegister::Type::LiteralInt:
+                    case StinkyRegister::Type::LiteralDouble:
+                        break;
+                    case StinkyRegister::Type::LiteralString: {
+                        const std::string& text = r.getLiteralString();
+                        if (!parseIntLiteral(text) && text != "null" && text != "off")
+                            return no(d, "reads " + text);
+                        break;
+                    }
+                    default:
+                        return no(d, "reads a hardware register");
+                }
+            }
+        }
+        if (uses.empty()) return true;
+        const auto [at, u] = uses.back();
+        uses.pop_back();
+        if (!seenUse.insert({at, u}).second) continue;
+        if (u.first != RegType::S && u != kSccUnit) return no(nullptr, "reads a non-SGPR");
+        bool fromEntry = false;
+        const BasicBlock* orphan = nullptr;
+        for (StinkyInstruction* d : reachingDefs(at, u, fromEntry, &orphan)) defs.push_back(d);
+        const std::string reg = regTypeToString(u.first) + std::to_string(u.second);
+        if (orphan != nullptr)
+            return no(at, "reads " + reg + " that reaches " + orphan->getLabel() +
+                              ", which has no predecessor");
+        // Live into the kernel: the user SGPRs (kernarg pointer s[0:1], preloaded kernargs).
+        if (fromEntry && !(u.first == RegType::S && u.second < userSgprs_))
+            return no(at, "reads " + reg + " live into the kernel (" + std::to_string(userSgprs_) +
+                              " user SGPRs)");
+    }
+}
+
+bool Planner::launchUniformVar(int var, std::string& why) const {
+    const Var& v = vars_.at(static_cast<size_t>(var));
+    switch (v.kind) {
+        case VarKind::Exit:
+            return launchUniform(
+                {{loopExitCompare_, RegUnit{RegType::S, static_cast<uint32_t>(*tags_.exit)}}}, {},
+                why);
+        case VarKind::LastCopy:
+            return launchUniform({}, {lastCopyDef_}, why);
+        case VarKind::OneStep:
+            for (auto it = plan_.mainLoopHeader->begin(); it != plan_.mainLoopHeader->end(); ++it)
+                if (auto* i = dyn_cast<StinkyInstruction>(it.getNodePtr()); i && !isPseudoInst(i))
+                    return launchUniform({{i, RegUnit{RegType::S, *entryCounter_}}}, {}, why);
+            return false;
+        case VarKind::Compare:
+            return launchUniform({}, {const_cast<StinkyInstruction*>(v.compare)}, why);
+        case VarKind::Opaque:
+        case VarKind::PerWave:
+            return false;
+    }
+    return false;
+}
+
+/// Upper bound of the tree's bytes: every prefetch unmerged, every compare with its slice per
+/// value, a branch per sequence and per value.
+int64_t Planner::treeBytes() const {
+    constexpr int64_t kInst = 8;
+    constexpr int64_t kBranch = 4;
+    int64_t bytes = 2 * kBranch;  // s_wait_xcnt, the join's branch
+    for (const DagSeq& seq : seqs_) bytes += static_cast<int64_t>(seq.pfs.size()) * kInst + kBranch;
+    for (const DagSplit& split : splits_) {
+        const Var& v = vars_.at(static_cast<size_t>(split.var));
+        bytes += static_cast<int64_t>(split.seqByValue.size()) *
+                 ((static_cast<int64_t>(v.slice.size()) + 1) * kInst + kBranch);
+    }
+    return bytes;
+}
+
+/// I$ budget: the entry window and the heads stage one fetches fit kSwPrefetchICacheBytes in
+/// every launch. A launch takes each launch-uniform variable one way; the others stay open, as
+/// its waves (tiles, waves in a workgroup) may take them both ways. Over it, the largest head
+/// loses a line, and the tree is built again for the shorter heads.
+bool Planner::fitBudget() {
+    std::vector<Assignment> launches{Assignment(vars_.size(), -1)};
+    std::string uniform;
+    for (int v : splittable_) {
+        std::string why;
+        if (!launchUniformVar(v, why)) {
+            log("I$ budget: " + varName(v) + " may differ between waves: " + why);
+            continue;
+        }
+        const auto domain = static_cast<size_t>(vars_.at(v).domain);
+        if (launches.size() * domain > kMaxLaunchGroups) {
+            log("I$ budget: more than " + std::to_string(kMaxLaunchGroups) +
+                " launch kinds, every head counts");
+            launches = {Assignment(vars_.size(), -1)};
+            uniform.clear();
+            break;
+        }
+        std::vector<Assignment> more;
+        for (const Assignment& a : launches)
+            for (int c = 0; c < vars_.at(v).domain; ++c) {
+                more.push_back(a);
+                more.back()[v] = c;
+            }
+        launches = std::move(more);
+        uniform += " " + varName(v);
+    }
+    log("I$ budget: same for the whole launch:" + (uniform.empty() ? " none" : uniform));
+    constexpr int kMaxRounds = 8;
+    for (int round = 0;; ++round) {
+        window_ = swPrefetchTwoStageEntryWindow(
+            plan_.mainLoopEnd + treeBytes() + kTreeAlignSlackBytes, windowMax_);
+        const int64_t room = kSwPrefetchICacheBytes - window_;
+        std::vector<int64_t> cap;
+        cap.reserve(heads_.size());
+        for (const NodeHeads& h : heads_) cap.push_back(h.headEnd - h.lineStart);
+        int64_t most = 0;
+        bool cut = false;
+        for (const Assignment& a : launches) {
+            std::vector<int64_t> bytes(heads_.size(), 0);
+            for (const auto& [n, head] : content(a))
+                bytes[static_cast<size_t>(n)] = lines(n, head.end) * kLineBytes;
+            const auto fetched = [&](size_t n) { return std::min(bytes[n], cap[n]); };
+            int64_t total = 0;
+            for (size_t n = 0; n < heads_.size(); ++n) total += fetched(n);
+            while (total > room) {
+                size_t big = 0;
+                for (size_t n = 1; n < heads_.size(); ++n)
+                    if (fetched(n) > fetched(big)) big = n;
+                if (fetched(big) <= kLineBytes) break;  // one line per node left
+                cap[big] = std::min(bytes[big], cap[big]) - kLineBytes;
+                total -= kLineBytes;
+                cut = true;
+            }
+            most = std::max(most, total);
+        }
+        if (!cut || round == kMaxRounds) {
+            log("I$ budget: window " + std::to_string(window_) + " B + heads up to " +
+                std::to_string(most) + " B of " + std::to_string(kSwPrefetchICacheBytes) + " B" +
+                (most > room ? " (over: every head at one line)" : "") +
+                (cut ? " (not settled in " + std::to_string(kMaxRounds) + " rounds)" : ""));
+            return true;
+        }
+        for (size_t n = 0; n < heads_.size(); ++n) {
+            NodeHeads& h = heads_[n];
+            if (cap[n] >= h.headEnd - h.lineStart) continue;
+            h.headEnd = h.lineStart + cap[n];
+            log("I$ budget: node " + plan_.nodes[h.idx].entry->getLabel() + " head cut to " +
+                std::to_string(cap[n] / kLineBytes) + " lines");
+            auto& blocks = h.blocks;
+            blocks.erase(std::remove_if(blocks.begin(), blocks.end(),
+                                        [&](const auto& b) {
+                                            return layoutStart(b.second.until) >= h.headEnd;
+                                        }),
+                         blocks.end());
+            for (auto& b : blocks) b.second.end = std::min(b.second.end, h.headEnd);
+        }
+        if (!buildTree()) return false;
+    }
+}
+
+bool Planner::run() {
+    if (plan_.mainLoopHeader == nullptr || plan_.nodes.empty()) return false;
+    loops_ = detectLoops(func_);
+    dom_ = computeDominanceInfo(func_);
+    for (const BasicBlock* bb : plan_.mainLoopBlocks) mainLoop_.insert(bb);
+    if (mainLoop_.count(anchor_.bb) != 0) return false;
+    setUpVars();
+    if (!checkMoves()) {
+        // Without the moves neither plsinExit nor lastCopy is known if it had to move.
+        moves_.clear();
+        moveBlock_ = nullptr;
+        readyAtAnchor_.clear();
+        readyByRead_.clear();
+        vars_.clear();
+        domains_.clear();
+        varExit_ = varLastCopy_ = varOneStep_ = -1;
+        log("plsinExit / lastCopy stay where they are: not used");
+    }
+    // An anchor the moves take along: the tree goes behind them, at the first instruction staying.
+    while (moves_.count(anchor_.at) != 0) {
+        IRBase* n = anchor_.at->getNext();
+        while (n != nullptr && (!isa<StinkyInstruction>(n) || isPseudoInst(asInst(n))))
+            n = n->getNext();
+        if (n == nullptr) {
+            log("every instruction from the anchor on moves: no stage one");
+            return false;
+        }
+        anchor_.at = asInst(n);
+    }
+    // SCC: the tree writes it, behind the moved SALUs (which may read it; none leaves it to the
+    // code past them). Live at the anchor past them: its last writer in front moves past the tree.
+    const auto moved = [&](const StinkyInstruction& x) { return moves_.count(&x) != 0; };
+    if (isUnitLiveFrom(anchor_.bb, IRList::iterator(anchor_.at), kSccUnit, nullptr, nullptr,
+                       std::nullopt, moved)) {
+        StinkyInstruction* def = nullptr;
+        for (IRBase* n = anchor_.at->getPrev(); n != nullptr && def == nullptr; n = n->getPrev())
+            if (auto* inst = dyn_cast<StinkyInstruction>(n);
+                inst && !isPseudoInst(inst) && writesUnit(*inst, kSccUnit))
+                def = inst;
+        bool movable = def != nullptr && isScalarALU(*def);
+        for (IRBase* n = def ? def->getNext() : nullptr; movable && n != anchor_.at;
+             n = n->getNext()) {
+            auto* x = dyn_cast<StinkyInstruction>(n);
+            if (x == nullptr || isPseudoInst(x)) continue;
+            bool clash = readsUnit(*x, kSccUnit) || writesUnit(*x, kSccUnit);
+            forEachUnit(def->getDestRegs(), [&](const RegUnit& u) {
+                clash = clash || (u != kSccUnit && (readsUnit(*x, u) || writesUnit(*x, u)));
+            });
+            forEachUnit(def->getSrcRegs(),
+                        [&](const RegUnit& u) { clash = clash || writesUnit(*x, u); });
+            movable = !clash;
+        }
+        // The moved SALUs and the repeated compares go between: none may read what it writes.
+        for (const StinkyInstruction* g : moves_)
+            forEachUnit(def ? def->getDestRegs() : std::vector<StinkyRegister>{},
+                        [&](const RegUnit& u) { movable = movable && !readsUnit(*g, u); });
+        if (!movable) {
+            log("SCC is live at the anchor: no stage one");
+            return false;
+        }
+        sccLate_ = def;
+    }
+    computeReach();
+    collectHeads();
+    if (heads_.empty()) {
+        log("no node the anchor can tell: no stage one");
+        return false;
+    }
+    for (size_t i = 0; i < vars_.size(); ++i) {
+        const VarKind k = vars_[i].kind;
+        if (k == VarKind::Exit || k == VarKind::LastCopy || k == VarKind::OneStep ||
+            k == VarKind::Compare)
+            splittable_.push_back(static_cast<int>(i));
+    }
+    if (!buildTree() || !fitBudget() || !allocateScratch()) return false;
+    if (dbg_ != nullptr)
+        for (const NodeHeads& h : heads_) {
+            *dbg_ << "[SwPrefetchStageOne] node " << plan_.nodes[h.idx].entry->getLabel()
+                  << " head " << (h.headEnd - h.lineStart) / kLineBytes << " lines:";
+            for (const auto& [cond, head] : h.blocks)
+                *dbg_ << " [" << lines(static_cast<int>(&h - heads_.data()), head.end) << " if "
+                      << condString(cond) << "]";
+            *dbg_ << "\n";
+        }
+    return true;
+}
+
+std::set<const BasicBlock*> Planner::stageOneNodes() const {
+    std::set<const BasicBlock*> out;
+    for (const NodeHeads& h : heads_) out.insert(plan_.nodes[h.idx].entry);
+    return out;
+}
+
+// ------------------------------------------------------------------------------------------
+// Code
+
+class Emitter {
+   public:
+    Emitter(Planner& p, GfxArchID archId, bool emitXnackWait)
+        : p_(p), func_(p.func_), archId_(archId), emitXnackWait_(emitXnackWait) {}
+
+    SwPrefetchStageOne run();
+
+   private:
+    /// One emitted block: a sequence's prefetches, or a split's compares.
+    struct Item {
+        bool isSplit;
+        int id;
+        BasicBlock* bb = nullptr;
+        std::string label;
+    };
+
+    StinkyInstruction* add(BasicBlock* bb, GFX op) {
+        AsmIRBuilder builder(*bb, archId_);
+        return builder.create(getMCIDByUOp(op, archId_));
+    }
+    void branch(BasicBlock* bb, GFX op, const std::string& label, BasicBlock* target) {
+        StinkyInstruction* br = add(bb, op);
+        br->addSrcReg(StinkyRegister(label));
+        br->addModifier<LabelData>(LabelData{label});
+        func_.addEdge(bb, target);
+    }
+    StinkyInstruction* compareWith(BasicBlock* bb, GFX op, const StinkyRegister& reg, int value) {
+        StinkyInstruction* cmp = add(bb, op);
+        cmp->addSrcReg(reg);
+        cmp->addSrcReg(StinkyRegister(value));
+        cmp->addDestReg(StinkyRegister::getSCCRegister());
+        return cmp;
+    }
+    /// SCC = the variable holds value 1 (binary) after what this emits.
+    void emitTest(BasicBlock* bb, int var, int value);
+    void emitSeq(const Item& item, const Item* next);
+    void emitSplit(const Item& item, const Item* next);
+    const Item& itemOf(bool isSplit, int id) const {
+        return items_.at(index_.at({isSplit, id}));
+    }
+
+    Planner& p_;
+    Function& func_;
+    const GfxArchID archId_;
+    const bool emitXnackWait_;
+    std::vector<Item> items_;
+    std::map<std::pair<bool, int>, size_t> index_;
+    BasicBlock* join_ = nullptr;
+    std::string joinLabel_;
+    SwPrefetchStageOne out_;
+    /// Instructions a path runs in each item, by the value it leaves a split with (seqs: [0]).
+    std::map<std::pair<bool, int>, std::vector<int64_t>> cost_;
+    std::unordered_map<const BasicBlock*, int64_t> headBytes_;
+};
+
+void Emitter::emitTest(BasicBlock* bb, int var, int value) {
+    const Var& v = p_.vars_.at(static_cast<size_t>(var));
+    StinkyInstruction* cmp = nullptr;
+    const auto sgpr = [](uint32_t idx) { return StinkyRegister("s", idx, 1); };
+    switch (v.kind) {
+        case VarKind::Exit:
+            cmp = compareWith(bb, GFX::s_cmp_lg_u32, p_.loopExitCompare_->getSrcRegs()[1], 0);
+            break;
+        case VarKind::LastCopy: {
+            StinkyRegister reg = sgpr(0);
+            for (const StinkyRegister& d : p_.lastCopyDef_->getDestRegs())
+                if (d.isRegister() && d.reg.type == RegType::S) reg = d;
+            cmp = compareWith(bb, GFX::s_cmp_eq_u32, reg, value);
+            break;
+        }
+        case VarKind::OneStep:
+            cmp = compareWith(bb, GFX::s_cmp_eq_u32, sgpr(*p_.entryCounter_), 1);
+            break;
+        case VarKind::Compare: {
+            std::vector<const StinkyInstruction*> chain = v.slice;
+            chain.push_back(v.compare);
+            const ScratchMap map = *mapScratch(chain);
+            const auto scratchOf = [&](uint32_t idx) {
+                const unsigned slot = map.slot.at(idx);
+                if ((slot & kPairSlot) == 0) return p_.scratch_.at(static_cast<size_t>(slot));
+                return p_.scratchPair_.at(static_cast<size_t>((slot & ~kPairSlot) >> 1U)) +
+                       static_cast<uint32_t>(slot & 1U);
+            };
+            std::unordered_map<uint32_t, uint32_t> renamed;  // SGPR the chain wrote -> scratch
+            const auto src = [&](const StinkyRegister& r) {
+                if (isSgprOrPair(r))
+                    if (auto it = renamed.find(r.reg.idx); it != renamed.end())
+                        return StinkyRegister("s", it->second, r.reg.num);
+                return r;
+            };
+            for (const StinkyInstruction* s : v.slice) {
+                StinkyInstruction* c = add(bb, static_cast<GFX>(s->getUnifiedOpcode()));
+                for (const StinkyRegister& r : s->getSrcRegs()) c->addSrcReg(src(r));
+                for (const StinkyRegister& r : s->getDestRegs()) {
+                    if (!isSgprOrPair(r)) {
+                        c->addDestReg(r);
+                        continue;
+                    }
+                    const uint32_t sIdx = scratchOf(r.reg.idx);
+                    c->addDestReg(StinkyRegister("s", sIdx, r.reg.num));
+                    for (uint32_t k = 0; k < r.reg.num; ++k) renamed[r.reg.idx + k] = sIdx + k;
+                }
+                setComment(c, "stage-one prefetch tree: for " + p_.varName(var));
+            }
+            cmp = add(bb, v.op);
+            for (const StinkyRegister& r : v.cmpSrcs) cmp->addSrcReg(src(r));
+            cmp->addDestReg(StinkyRegister::getSCCRegister());
+            break;
+        }
+        case VarKind::Opaque:
+        case VarKind::PerWave:
+            return;  // never split on
+    }
+    setComment(cmp, "stage-one prefetch tree: " + p_.varName(var) +
+                        (v.kind == VarKind::LastCopy ? " == " + std::to_string(value) : ""));
+}
+
+void Emitter::emitSeq(const Item& item, const Item* next) {
+    const DagSeq& seq = p_.seqs_.at(static_cast<size_t>(item.id));
+    // Sorted by address; heads that run into each other in one prefetch when they fit.
+    struct Pf {
+        PfDesc from;
+        const BasicBlock* until;
+        const BasicBlock* endNode;
+        int64_t start;
+        int64_t end;
+        std::string what;
+    };
+    std::vector<Pf> pfs;
+    for (const PfDesc& d : seq.pfs) {
+        const auto& h = p_.heads_.at(static_cast<size_t>(d.node));
+        const int64_t start = h.lineStart + d.part * kSwPrefetchSpacingBytes;
+        const int64_t end = d.until == nullptr ? start + kSwPrefetchSpacingBytes
+                                               : std::min(p_.layoutEnd(d.until), h.headEnd);
+        const SwPrefetchNode& node = p_.plan_.nodes[h.idx];
+        const BasicBlock* entry = node.entry;
+        // The head stops inside the node: later inserts must not push the prefetch past it.
+        const BasicBlock* cap = h.headEnd < node.end ? entry : nullptr;
+        pfs.push_back({d, d.until, cap, start, end, entry->getLabel() + (d.part ? " +4 KiB" : "")});
+    }
+    std::sort(pfs.begin(), pfs.end(), [](const Pf& a, const Pf& b) { return a.start < b.start; });
+    std::vector<Pf> merged;
+    for (const Pf& pf : pfs) {
+        if (!merged.empty()) {
+            Pf& last = merged.back();
+            const int64_t lastLines = (last.end - last.start + kLineBytes - 1) / kLineBytes;
+            const int64_t both = (pf.end - last.start + kLineBytes - 1) / kLineBytes;
+            if (last.until != nullptr && pf.until != nullptr &&
+                pf.start <= last.start + lastLines * kLineBytes &&
+                both <= kLinesPerPrefetch - kMergeSlackLines) {
+                last.until = pf.until;
+                last.endNode = pf.endNode;
+                last.end = pf.end;
+                last.what += " + " + pf.what;
+                continue;
+            }
+        }
+        merged.push_back(pf);
+    }
+    for (const Pf& pf : merged) {
+        StinkyInstruction* inst = add(item.bb, GFX::s_prefetch_inst_pc_rel);
+        inst->addSrcReg(StinkyRegister(0));
+        inst->addSrcReg(StinkyRegister("null"));
+        inst->addSrcReg(StinkyRegister(static_cast<int>(kLinesPerPrefetch - 1)));
+        setComment(inst, "stage-one prefetch of " + pf.what);
+        out_.prefetches.push_back({inst, p_.plan_.nodes[p_.heads_.at(pf.from.node).idx].entry,
+                                   pf.from.part, pf.until, pf.endNode});
+    }
+    for (const PfDesc& d : seq.pfs) {
+        const auto& h = p_.heads_.at(static_cast<size_t>(d.node));
+        headBytes_[p_.plan_.nodes[h.idx].entry] = h.headEnd - h.lineStart;
+    }
+    int64_t cost = static_cast<int64_t>(merged.size());
+    const Item* succ = seq.split >= 0 ? &itemOf(true, seq.split) : nullptr;
+    if (succ == nullptr) {
+        if (next != nullptr) {
+            branch(item.bb, GFX::s_branch, joinLabel_, join_);
+            ++cost;
+        } else {
+            func_.addEdge(item.bb, join_);
+        }
+    } else if (succ != next) {
+        branch(item.bb, GFX::s_branch, succ->label, succ->bb);
+        ++cost;
+    } else {
+        func_.addEdge(item.bb, succ->bb);
+    }
+    cost_[{false, item.id}] = {cost};
+}
+
+void Emitter::emitSplit(const Item& item, const Item* next) {
+    const DagSplit& split = p_.splits_.at(static_cast<size_t>(item.id));
+    const Var& v = p_.vars_.at(static_cast<size_t>(split.var));
+    // Children by sequence; value 0's falls through.
+    const int ft = split.seqByValue.at(0);
+    std::vector<int64_t> cost(split.seqByValue.size(), 0);
+    int64_t run = 0;
+    if (v.kind == VarKind::LastCopy) {
+        for (size_t c = 0; c < split.seqByValue.size(); ++c) {
+            if (split.seqByValue[c] == ft) continue;
+            emitTest(item.bb, split.var, static_cast<int>(c));
+            const Item& to = itemOf(false, split.seqByValue[c]);
+            branch(item.bb, GFX::s_cbranch_scc1, to.label, to.bb);
+            run += 2;
+            cost[c] = run;
+        }
+    } else {
+        emitTest(item.bb, split.var, 1);
+        run = 1 + static_cast<int64_t>(v.slice.size());
+        if (split.seqByValue.at(1) != ft) {
+            const Item& to = itemOf(false, split.seqByValue[1]);
+            branch(item.bb, GFX::s_cbranch_scc1, to.label, to.bb);
+            ++run;
+            cost[1] = run;
+        }
+    }
+    const Item& fall = itemOf(false, ft);
+    if (&fall != next) {
+        branch(item.bb, GFX::s_branch, fall.label, fall.bb);
+        ++run;
+    } else {
+        func_.addEdge(item.bb, fall.bb);
+    }
+    for (size_t c = 0; c < cost.size(); ++c)
+        if (split.seqByValue[c] == ft) cost[c] = run;
+    cost_[{true, item.id}] = cost;
+}
+
+SwPrefetchStageOne Emitter::run() {
+    const Anchor a = p_.anchor_;
+    // Layout order: depth first, a sequence's split and a split's value-0 child right behind. A
+    // sequence with no prefetch is its split.
+    std::vector<std::pair<bool, int>> order;
+    std::vector<int> aliases;
+    std::set<std::pair<bool, int>> placed;
+    std::function<void(bool, int)> place = [&](bool isSplit, int id) {
+        if (!placed.insert({isSplit, id}).second) return;
+        if (!isSplit) {
+            const DagSeq& seq = p_.seqs_[id];
+            if (seq.pfs.empty() && seq.split >= 0)
+                aliases.push_back(id);
+            else
+                order.push_back({false, id});
+            if (seq.split >= 0) place(true, seq.split);
+            return;
+        }
+        order.push_back({true, id});
+        for (int c : p_.splits_[id].seqByValue) place(false, c);
+    };
+    place(false, p_.tree_->seq);
+
+    // An open SMEM replay group reaching the anchor closes before the tree's prefetches.
+    const bool xcnt =
+        emitXnackWait_ && gfx1250::smemReplayGroupOpenBefore(*a.bb, IRList::iterator(a.at));
+
+    // The moved SALUs, in their order, in front of the anchor.
+    std::vector<StinkyInstruction*> moved;
+    if (p_.moveBlock_ != nullptr)
+        for (auto it = p_.moveBlock_->begin(); it != p_.moveBlock_->end(); ++it)
+            if (auto* inst = dyn_cast<StinkyInstruction>(it.getNodePtr()); p_.moves_.count(inst))
+                moved.push_back(inst);
+    for (StinkyInstruction* inst : moved) {
+        inst->getParent()->removeIR(inst);
+        a.bb->insertIR(IRList::iterator(a.at), inst);
+    }
+    if (p_.sccLate_ != nullptr) a.bb->removeIR(p_.sccLate_);
+
+    // Split the anchor block: head | tree | join (from the anchor on, with the head's successors).
+    joinLabel_ = "label_PrefetchStageOne_End";
+    join_ = func_.createBasicBlockAfter(a.bb, joinLabel_);
+    for (IRList::iterator it(a.at); it != a.bb->end();) {
+        IRBase* node = it.getNodePtr();
+        ++it;
+        a.bb->removeIR(node);
+        join_->appendIR(node);
+    }
+    {
+        AsmIRBuilder builder(*join_, archId_);
+        StinkyInstruction* l = builder.createLabel(joinLabel_, 1);
+        join_->removeIR(l);
+        join_->insertIR(join_->begin(), l);
+        if (p_.sccLate_ != nullptr) join_->insertIR(std::next(IRList::iterator(l)), p_.sccLate_);
+    }
+    const std::vector<BasicBlock*> succs = a.bb->getSuccessors();
+    func_.removeSuccessorEdges(*a.bb);
+    for (BasicBlock* s : succs) func_.addEdge(join_, s);
+    if (xcnt) {
+        StinkyInstruction* w = add(a.bb, GFX::s_wait_xcnt);
+        w->addSrcReg(StinkyRegister(0));
+    }
+
+    BasicBlock* last = a.bb;
+    for (size_t i = 0; i < order.size(); ++i) {
+        Item item{order[i].first, order[i].second};
+        item.label = "label_PrefetchStageOne_" + std::to_string(i);
+        item.bb = func_.createBasicBlockAfter(last, item.label);
+        AsmIRBuilder builder(*item.bb, archId_);
+        builder.createLabel(item.label, 1);
+        last = item.bb;
+        index_[order[i]] = items_.size();
+        items_.push_back(item);
+    }
+    for (int id : aliases) {
+        index_[{false, id}] = index_.at({true, p_.seqs_[id].split});
+        cost_[{false, id}] = {0};
+    }
+    func_.addEdge(a.bb, items_.front().bb);
+    for (size_t i = 0; i < items_.size(); ++i) {
+        const Item* next = i + 1 < items_.size() ? &items_[i + 1] : nullptr;
+        if (items_[i].isSplit)
+            emitSplit(items_[i], next);
+        else
+            emitSeq(items_[i], next);
+    }
+    out_.headBytes.insert(headBytes_.begin(), headBytes_.end());
+    out_.windowBytes = p_.window_;
+
+    if (p_.dbg_ != nullptr) {
+        // Instructions each path runs (compares, branches, prefetches), root to leaf.
+        std::vector<std::pair<std::string, int64_t>> paths;
+        std::function<void(const TreeNode&, const std::string&, int64_t)> walk =
+            [&](const TreeNode& t, const std::string& name, int64_t cost) {
+                cost += cost_.at({false, t.seq}).front();
+                const int split = p_.seqs_.at(static_cast<size_t>(t.seq)).split;
+                if (t.var < 0) {
+                    paths.push_back({name.empty() ? "all" : name, cost});
+                    return;
+                }
+                const auto& sc = cost_.at({true, split});
+                for (size_t c = 0; c < t.kids.size(); ++c)
+                    walk(*t.kids[c],
+                         name + (name.empty() ? "" : " ") + p_.varName(t.var) + "=" +
+                             std::to_string(c),
+                         cost + sc.at(c));
+            };
+        walk(*p_.tree_, "", 0);
+        int64_t lo = std::numeric_limits<int64_t>::max();
+        int64_t hi = 0;
+        for (const auto& [name, cost] : paths) {
+            lo = std::min(lo, cost);
+            hi = std::max(hi, cost);
+            *p_.dbg_ << "[SwPrefetchStageOne] path " << name << ": " << cost << " instruction(s)\n";
+        }
+        *p_.dbg_ << "[SwPrefetchStageOne] tree at " << a.bb->getLabel() << " in front of "
+                 << mnemonic(*a.at) << ": " << paths.size() << " path(s), " << lo << ".." << hi
+                 << " instructions per path, " << out_.prefetches.size() << " prefetch(es), "
+                 << items_.size() << " block(s), " << moved.size() << " SALU(s) moved\n";
+    }
+    return out_;
+}
+
+std::optional<SwPrefetchStageOne> Planner::emit(GfxArchID archId, bool emitXnackWait) {
+    if (getMCIDByUOp(GFX::s_prefetch_inst_pc_rel, archId) == nullptr) return std::nullopt;
+    Emitter e(*this, archId, emitXnackWait);
+    SwPrefetchStageOne out = e.run();
+    if (out.prefetches.empty()) return std::nullopt;
+    return out;
+}
+
+bool dominates(const DominanceInfo& dom, const BasicBlock* a, const BasicBlock* b) {
+    auto ia = dom.rpoIndex.find(a);
+    auto ib = dom.rpoIndex.find(b);
+    if (ia == dom.rpoIndex.end() || ib == dom.rpoIndex.end()) return false;
+    for (unsigned i = ib->second;;) {
+        if (i == ia->second) return true;
+        if (i == 0 || dom.idom[i] == DominanceInfo::kUndef || dom.idom[i] == i) return false;
+        i = dom.idom[i];
+    }
+}
+
+/// The first data wait (s_wait_tensorcnt, else s_wait_loadcnt) in layout before the main loop
+/// that dominates its header and sits in every outer loop holding it.
+std::optional<Anchor> findWindow(Function& func, const SwPrefetchNodePlan& plan,
+                                 const std::vector<Loop>& loops, const DominanceInfo& dom) {
+    BasicBlock* header = plan.mainLoopHeader;
+    std::vector<const Loop*> outer;
+    for (const Loop& loop : loops)
+        if (loop.headerBB != header && loop.contains(header)) outer.push_back(&loop);
+    for (GFX op : {GFX::s_wait_tensorcnt, GFX::s_wait_loadcnt}) {
+        for (BasicBlock& bb : func) {
+            if (&bb == header) break;
+            if (!dominates(dom, &bb, header)) continue;
+            if (!std::all_of(outer.begin(), outer.end(),
+                             [&](const Loop* l) { return l->contains(&bb); }))
+                continue;
+            for (auto it = bb.begin(); it != bb.end(); ++it) {
+                auto* inst = dyn_cast<StinkyInstruction>(it.getNodePtr());
+                if (inst != nullptr && inst->getUnifiedOpcode() == op) return Anchor{&bb, inst};
+            }
+        }
+    }
+    return std::nullopt;
+}
+
+/// Early anchor candidates: the start of each block dominating the window's, inside the same
+/// outer loops, outermost first; the window's own block start last.
+std::vector<Anchor> earlyCandidates(Function& func, const Anchor& window,
+                                    const SwPrefetchNodePlan& plan, const std::vector<Loop>& loops,
+                                    const DominanceInfo& dom) {
+    std::vector<const Loop*> outer;
+    for (const Loop& loop : loops)
+        if (loop.headerBB != plan.mainLoopHeader && loop.contains(plan.mainLoopHeader))
+            outer.push_back(&loop);
+    std::vector<Anchor> out;
+    auto idx = dom.rpoIndex.find(window.bb);
+    if (idx == dom.rpoIndex.end()) return out;
+    for (unsigned i = idx->second;;) {
+        BasicBlock* bb = dom.rpo[i];
+        if (!std::all_of(outer.begin(), outer.end(),
+                         [&](const Loop* l) { return l->contains(bb); }))
+            break;
+        StinkyInstruction* first = nullptr;
+        for (auto it = bb->begin(); it != bb->end() && first == nullptr; ++it)
+            if (auto* inst = dyn_cast<StinkyInstruction>(it.getNodePtr());
+                inst && !isPseudoInst(inst))
+                first = inst;
+        if (first != nullptr && !(bb == window.bb && first == window.at))
+            out.push_back(Anchor{bb, first});
+        if (i == 0 || dom.idom[i] == DominanceInfo::kUndef || dom.idom[i] == i) break;
+        i = dom.idom[i];
+    }
+    std::reverse(out.begin(), out.end());
+    (void)func;
+    return out;
+}
+
+}  // namespace
+
+std::optional<SwPrefetchStageOne> insertSwPrefetchStageOne(
+    Function& func, const SwPrefetchNodePlan& plan, const SwPrefetchRelPhase1Accum& layout,
+    const SwPrefetchStageOneTags& tags, SwPrefetchStageOneAnchor anchor, GfxArchID archId,
+    bool emitXnackWait, int64_t entryWindowMaxBytes, std::ostream* dbgOut) {
+    if (anchor == SwPrefetchStageOneAnchor::Off || plan.mainLoopHeader == nullptr ||
+        plan.nodes.empty())
+        return std::nullopt;
+    const auto log = [&](const std::string& msg) {
+        if (dbgOut != nullptr) *dbgOut << "[SwPrefetchStageOne] " << msg << "\n";
+    };
+    const std::vector<Loop> loops = detectLoops(func);
+    const DominanceInfo dom = computeDominanceInfo(func);
+    const std::optional<Anchor> window = findWindow(func, plan, loops, dom);
+    if (!window) {
+        log("no data wait in front of the main loop: no stage one");
+        return std::nullopt;
+    }
+    log("anchor W: " + window->bb->getLabel() + ", " + mnemonic(*window->at));
+    auto chosen =
+        std::make_unique<Planner>(func, plan, layout, tags, *window, entryWindowMaxBytes, dbgOut);
+    const bool windowOk = chosen->run();
+    if (anchor == SwPrefetchStageOneAnchor::Early) {
+        // The earliest block start where the tree tests what it does at the window.
+        std::unique_ptr<Planner> early;
+        for (const Anchor& c : earlyCandidates(func, *window, plan, loops, dom)) {
+            std::ostringstream quiet;
+            auto p =
+                std::make_unique<Planner>(func, plan, layout, tags, c, entryWindowMaxBytes, &quiet);
+            const bool ok = p->run();
+            std::string why;
+            if (!ok)
+                why = "no tree";
+            else if (windowOk && p->hasTagVars() != chosen->hasTagVars())
+                why = "plsinExit / lastCopy not known";
+            else if (windowOk && p->hasOneStep() != chosen->hasOneStep())
+                why = "one k step not known";
+            else if (windowOk && p->stageOneNodes() != chosen->stageOneNodes()) {
+                why = "other nodes than the window's:";
+                const auto mine = p->stageOneNodes();
+                for (const BasicBlock* n : chosen->stageOneNodes())
+                    if (mine.count(n) == 0) why += " -" + n->getLabel();
+                for (const BasicBlock* n : mine)
+                    if (chosen->stageOneNodes().count(n) == 0) why += " +" + n->getLabel();
+            }
+            if (!why.empty()) {
+                log("early candidate " + c.bb->getLabel() + ": " + why);
+                // Its own reasons: what it could not use.
+                std::istringstream lines(quiet.str());
+                for (std::string line; std::getline(lines, line);)
+                    if (line.find("unusable") != std::string::npos ||
+                        line.find("moving") != std::string::npos ||
+                        line.find("cannot") != std::string::npos ||
+                        line.find("no stage one") != std::string::npos)
+                        log("  " + line.substr(line.find(']') + 2));
+                continue;
+            }
+            log("anchor early: " + c.bb->getLabel() + ", in front of " + mnemonic(*c.at));
+            early =
+                std::make_unique<Planner>(func, plan, layout, tags, c, entryWindowMaxBytes, dbgOut);
+            early->run();
+            break;
+        }
+        if (early) {
+            chosen = std::move(early);
+            return chosen->emit(archId, emitXnackWait);
+        }
+        log("no early anchor tests what the window does: tree at the window");
+    }
+    if (!windowOk) return std::nullopt;
+    return chosen->emit(archId, emitXnackWait);
+}
+
+int64_t swPrefetchTwoStageEntryWindow(int64_t mainLoopEnd, int64_t maxBytes) {
+    constexpr int64_t kHintBytes = 8;
+    constexpr int64_t kXcntBytes = 4;
+    int64_t hints = 1;
+    int64_t window = 0;
+    for (;;) {
+        window = (mainLoopEnd + kXcntBytes + hints * kHintBytes + kLineBytes - 1) / kLineBytes *
+                 kLineBytes;
+        const int64_t need = (window + kSwPrefetchSpacingBytes - 1) / kSwPrefetchSpacingBytes;
+        if (need <= hints) break;
+        hints = need;
+    }
+    return std::min(window, maxBytes);
+}
+
+void patchSwPrefetchStageOne(const SwPrefetchStageOne& stageOne,
+                             const SwPrefetchRelPhase1Accum& finalLayout) {
+    const auto start = [&](const BasicBlock* bb) {
+        return finalLayout.layoutStart.at(const_cast<BasicBlock*>(bb));
+    };
+    const auto lineStart = [&](const BasicBlock* bb) {
+        return start(bb) / kLineBytes * kLineBytes;
+    };
+    for (const SwPrefetchStageOne::Prefetch& pf : stageOne.prefetches) {
+        const int64_t from = lineStart(pf.node) + pf.part * kSwPrefetchSpacingBytes;
+        const int64_t nextPc =
+            finalLayout.layoutGlobal.at(pf.inst) + getEffectiveBaseSizeInBytes(*pf.inst);
+        setSwPrefetchInstPcRelOffset(*pf.inst, from - nextPc);
+        int64_t lines = kLinesPerPrefetch;
+        if (pf.until != nullptr) {
+            int64_t end =
+                start(pf.until) + finalLayout.blockLocalBytes.at(const_cast<BasicBlock*>(pf.until));
+            if (pf.endNode != nullptr)
+                end = std::min(end, lineStart(pf.endNode) + stageOne.headBytes.at(pf.endNode));
+            lines = std::clamp<int64_t>((end - from + kLineBytes - 1) / kLineBytes, 1,
+                                        kLinesPerPrefetch);
+        }
+        setSwPrefetchInstPcRelLines(*pf.inst, lines);
+    }
+}
+
+}  // namespace stinkytofu

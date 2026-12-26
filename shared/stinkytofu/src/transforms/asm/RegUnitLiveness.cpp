@@ -40,7 +40,8 @@ bool writesUnit(const StinkyInstruction& inst, const RegUnit& unit) {
 }
 
 bool isUnitLiveFrom(BasicBlock* bb, BasicBlock::iterator pos, const RegUnit& unit,
-                    const NeutralRead& neutral, std::string* why, std::optional<RegUnit> guard) {
+                    const NeutralRead& neutral, std::string* why, std::optional<RegUnit> guard,
+                    const IgnoredInst& ignore) {
     std::vector<std::pair<BasicBlock*, BasicBlock::iterator>> work{{bb, pos}};
     std::unordered_set<BasicBlock*> queued;
     while (!work.empty()) {
@@ -49,7 +50,7 @@ bool isUnitLiveFrom(BasicBlock* bb, BasicBlock::iterator pos, const RegUnit& uni
         bool pathEnds = false;
         for (; it != block->end(); ++it) {
             auto* inst = dyn_cast<StinkyInstruction>(it.getNodePtr());
-            if (inst == nullptr || isPseudoInst(inst)) continue;
+            if (inst == nullptr || isPseudoInst(inst) || (ignore && ignore(*inst))) continue;
             if (isCall(*inst)) {
                 if (why != nullptr) *why = "a call in " + block->getLabel();
                 return true;

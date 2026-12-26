@@ -275,6 +275,11 @@ inline constexpr const char* kSigTotalVgprsMetaKey = "SignatureKernelDescriptor.
 inline constexpr const char* kSigDispatchFilledSgprsMetaKey =
     "SignatureKernelDescriptor.dispatchFilledSgprs";
 
+/// Function-metadata key (uint64) carrying the user SGPRs (.amdhsa_user_sgpr_count: the kernarg
+/// segment pointer and the preloaded kernargs), the same for every wave of a launch. Absent or 0
+/// means unknown.
+inline constexpr const char* kSigUserSgprsMetaKey = "SignatureKernelDescriptor.userSgprs";
+
 struct SignatureKernelDescriptor {
     std::string kernelName;
     int totalVgprs;

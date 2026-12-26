@@ -2379,6 +2379,10 @@ void init_stinkytofu(nb::module_ m) {  // NOLINT(misc-use-internal-linkage)
                 stinkyModule->getFunction().setMetaData(kSigDispatchFilledSgprsMetaKey,
                                                         static_cast<uint64_t>(*dispatchFilled));
             }
+            if (stinkySig->kernelDescriptor.numSgprPreload > 0)
+                stinkyModule->getFunction().setMetaData(
+                    kSigUserSgprsMetaKey,
+                    static_cast<uint64_t>(stinkySig->kernelDescriptor.numSgprPreload + 2));
 
             // Set optimization config
             std::array<int, 2> tt = {moduleOptions.TileA0, moduleOptions.TileB0};

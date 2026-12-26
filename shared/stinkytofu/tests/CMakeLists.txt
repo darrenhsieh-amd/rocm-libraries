@@ -139,6 +139,7 @@ set(UNIT_ASM_TEST_FILES
     unit/asm/PostLoopPrefixClonePassTest.cpp
     unit/asm/PlsinGroupTagsTest.cpp
     unit/asm/RegionCloneSingleStepTest.cpp
+    unit/asm/SwPrefetchStageOneTest.cpp
 )
 
 # High-Level IR Tests

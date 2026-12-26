@@ -297,9 +297,11 @@ def _firstInstruction(source, label):
 @pytest.mark.parametrize("group", [9, 10])
 def test_plsin_gfx1250_two_stage_prefetch(group):
   """PLSIN with SwInstructionPrefetch 1: two-stage prefetch (SwPrefetchTwoStage). The kernel-entry window stops at
-  the main loop end (here under 32 KiB: fewer than 8 hints), and each path after the loop is a node fetched from
-  its entry: the ordinary path (PostLoopStore_End) and, with HalfPLR, the blocks the direct loop exits reach start
-  with s_prefetch_inst_pc_rel. Group 9 is HalfPLR 0, group 10 HalfPLR 1."""
+  the main loop end (here under 32 KiB: fewer than 8 hints), and each path after the loop is a node fetched on its
+  own: its head by stage one, a decision tree in the prologue that prefetches the heads of the nodes the tile's path
+  runs, the rest by a burst at its entry. The ordinary path (PostLoopStore_End) gets one or the other; with HalfPLR
+  the blocks the direct loop exits reach get a stage-one prefetch, behind a lastCopy test (the loop copy that runs
+  the last k step picks the exit). Group 9 is HalfPLR 0, group 10 HalfPLR 1."""
   kernels, results = _emit("plsin_gfx1250.yaml", group)
   checked = 0
   for (name, source, error), kernel in zip(results, kernels):
@@ -311,10 +313,12 @@ def test_plsin_gfx1250_two_stage_prefetch(group):
     first = next(i for i, l in enumerate(lines) if l.startswith("s_prefetch_inst_pc_rel"))
     hints = next(i for i, l in enumerate(lines[first:]) if not l.startswith("s_prefetch_inst_pc_rel"))
     assert 1 <= hints < 8, (name, lines[first:first + 10])
-    labels = ["label_PostLoopStore_End"]
+    stageOne = lambda label: re.search(r"// stage-one prefetch of [^\n]*\b%s\b" % label, source) is not None
+    label = "label_PostLoopStore_End"
+    assert stageOne(label) or _firstInstruction(source, label).startswith("s_prefetch_inst_pc_rel"), (name, label)
     if kernel["HalfPLR"]:
-      labels += ["label_PostLoopStore_Entry%u" % c for c in (1, 2)]
-    for label in labels:
-      assert _firstInstruction(source, label).startswith("s_prefetch_inst_pc_rel"), (name, label)
+      for label in ["label_PostLoopStore_Entry%u" % c for c in (1, 2)]:
+        assert stageOne(label), (name, label)
+      assert "// stage-one prefetch tree: lastCopy == 1\n" in source, name
     checked += 1
   assert checked, "no PLSIN kernel with SwInstructionPrefetch in the group"
