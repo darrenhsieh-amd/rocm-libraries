@@ -132,6 +132,10 @@
     X(RegisterAllocationDump, bool)               \
     X(RemoveInstructions, std::string)            \
     X(CloneList, std::vector<CloneSpec>)          \
+    X(PostLoopPrefixWmmas, int)                   \
+    X(PostLoopPrefixStartLabel, std::string)      \
+    X(PostLoopPrefixInsertLabel, std::string)     \
+    X(PostLoopPrefixExitLabel, std::string)       \
     X(DsReadQueueDepth, int)                      \
     X(DsReadDrainLatency, int)                    \
     X(WmmaRefillMode, int)                        \
@@ -178,6 +182,8 @@
     X(TensorLoadWmmaSpace, int, -1) /* <0 unset; 0 = off; >0 = WMMA windows of exclusive space */  \
     X(TensorLoadDsLoadGapCycles, int, -1) /* <0 unset; 0 = off; >0 = extra gap cycles */           \
     X(SwInstructionPrefetchEntryWindowBytes, int, 0)                                               \
+    X(SwPrefetchTwoStage, bool, false) /* two-stage prefetch past the main loop */                 \
+    X(SwPrefetchStageOne, int, 2)      /* stage-one tree: 0 off, 1 window, 2 early */              \
     X(VgprMsbUnusedSlotsDontCare, bool, true)                                                      \
     /* Enable SGPR dedup in logical lowering. Direct conversion uses rocISA's pass. */             \
     X(RemoveDupAssign, bool, true)

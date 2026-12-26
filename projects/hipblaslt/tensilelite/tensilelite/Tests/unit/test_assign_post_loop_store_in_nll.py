@@ -326,3 +326,26 @@ def test_idempotent(overrides):
     once = s["PostLoopStoreInNll"]
     Solution.assignPostLoopStoreInNll(s)
     assert s["PostLoopStoreInNll"] is once
+
+
+@pytest.mark.parametrize("value", [-1, True])
+def test_auto_resolves_like_true(value):
+    """-1, the default, means auto: on where eligible, like True, and resolved to a bool."""
+    assert resolve(PostLoopStoreInNll=value) is True
+    assert resolve(PostLoopStoreInNll=value, UseSubtileImpl=False) is False
+
+
+def test_false_stays_off():
+    assert resolve(PostLoopStoreInNll=False) is False
+
+
+@pytest.mark.parametrize("value, expected", [(None, False), (-1, False), (False, False), (True, True)],
+                         ids=["absent", "auto", "false", "true"])
+def test_gfx1250_is_on_only_when_asked_for(value, expected):
+    """gfx1250's PLSIN store is its own (Components/PostLoopStoreInNll.py): auto is off there, and True turns it
+    on for its gates, which run at the end of the derivation."""
+    s = {"ISA": (12, 5, 0), "ProblemType": {}}
+    if value is not None:
+        s["PostLoopStoreInNll"] = value
+    Solution.assignPostLoopStoreInNll(s)
+    assert s["PostLoopStoreInNll"] is expected
