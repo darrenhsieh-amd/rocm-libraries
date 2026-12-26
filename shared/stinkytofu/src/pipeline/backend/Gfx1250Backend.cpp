@@ -59,6 +59,8 @@
 #include "stinkytofu/transforms/asm/InsertWaitAluPass.hpp"
 #include "stinkytofu/transforms/asm/LoopRegionRemarkPass.hpp"
 #include "stinkytofu/transforms/asm/MemTokenConsistencyCheckPass.hpp"
+#include "stinkytofu/transforms/asm/PlsinGroupTags.hpp"
+#include "stinkytofu/transforms/asm/PostLoopPrefixClonePass.hpp"
 #include "stinkytofu/transforms/asm/PrefetchBridgeSubstitutionPass.hpp"
 #include "stinkytofu/transforms/asm/RegionClonePass.hpp"
 #include "stinkytofu/transforms/asm/RemoveDelayAluPass.hpp"
@@ -133,6 +135,24 @@ void addGfx1250RegionPasses(PassManager& pm, const StinkyAsmModule& module, OptL
     if (runScheduler) {
         pm.addPass(createStinkyDAGSchedulerPass());
         pm.addPass(createStinkyMergeBarrierPass());
+    }
+    // PostLoopStoreInNll + HalfPLR: the PLSIN block's copy of the loop's first sub-iterations,
+    // taken from the scheduled loop and placed before wait insertion, which then sees every path
+    // in.
+    const auto& options = module.getModuleOptions();
+    // PostLoopPrefixInsertLabel may list one PLSIN block per loop copy ("a,b,c"): block i gets loop
+    // copy i's sub-iterations (the copies end with a branch to PostLoopPrefixExitLabel).
+    if (options.PostLoopPrefixWmmas > 0) {
+        std::string labels = options.PostLoopPrefixInsertLabel;
+        int copyIdx = 0;
+        for (size_t pos = 0; pos <= labels.size(); ++copyIdx) {
+            size_t comma = labels.find(',', pos);
+            if (comma == std::string::npos) comma = labels.size();
+            pm.addPass(createPostLoopPrefixClonePass(
+                options.PostLoopPrefixStartLabel, labels.substr(pos, comma - pos),
+                options.PostLoopPrefixWmmas, options.PostLoopPrefixExitLabel, copyIdx));
+            pos = comma + 1;
+        }
     }
 }
 
@@ -271,6 +291,9 @@ bool buildGfx1250Pipeline(ModulePassManager& mpm, StinkyAsmModule& module, const
 
             pm.addPass(createKernelToRegionsPassAdaptor(
                 module, {"loopWithPrefetch", "noLoadLoopBody"}, std::move(innerPM)));
+        } else if (moduleOptions.PostLoopPrefixWmmas > 0) {
+            report_fatal_error(
+                "PostLoopPrefixWmmas needs the region pipeline (OptLevel > 0 or wait insertion)");
         }
 
         if (moduleOptions.EnableESM2) {
@@ -328,7 +351,20 @@ bool buildGfx1250Pipeline(ModulePassManager& mpm, StinkyAsmModule& module, const
             pm.addPass(createTDMLoadWaveSyncPass());
         }
 
-        pm.addPass(createRegionClonePass(moduleOptions.CloneList));
+        // PostLoopStoreInNll + HalfPLR: a single k step jumps from the InitC clone into loop copy
+        // 0's PLSIN block (the first of PostLoopPrefixInsertLabel). Its test compares the
+        // registers of the loop exit compare TensileLite tags.
+        PostLoopSingleStepSpec singleStep;
+        if (moduleOptions.PostLoopPrefixWmmas > 0) {
+            if (auto exitSgprs = findPlsinLoopExitSgprs(module)) {
+                const std::string& blocks = moduleOptions.PostLoopPrefixInsertLabel;
+                singleStep.loopLabel = moduleOptions.PostLoopPrefixStartLabel;
+                singleStep.blockLabel = blocks.substr(0, blocks.find(','));
+                singleStep.exitSgpr = exitSgprs->exit;
+                singleStep.counterSgpr = exitSgprs->counter;
+            }
+        }
+        pm.addPass(createRegionClonePass(moduleOptions.CloneList, singleStep));
 
         // Register allocation (lift to SSA, colour, report, rewrite if Apply mode).
         addRegisterAllocationPasses(pm, module);
@@ -479,8 +515,9 @@ bool buildGfx1250Pipeline(ModulePassManager& mpm, StinkyAsmModule& module, const
 struct Gfx1250Registrar {
     Gfx1250Registrar() {
         BackendRegistry::setArchPipeline(
-            GFX1250_ARCH,
-            {buildGfx1250Pipeline, {"loopWithPrefetch", "noLoadLoopBody", "globalWriteEpilogue"}});
+            GFX1250_ARCH, {buildGfx1250Pipeline,
+                           {"loopWithPrefetch", "noLoadLoopBody", "globalWriteEpilogue",
+                            std::string(kPlsinLoopExitGroup), std::string(kPlsinLastCopyGroup)}});
     }
 };
 static Gfx1250Registrar s_gfx1250Registrar;
@@ -488,8 +525,9 @@ static Gfx1250Registrar s_gfx1250Registrar;
 struct Gfx1251Registrar {
     Gfx1251Registrar() {
         BackendRegistry::setArchPipeline(
-            GFX1251_ARCH,
-            {buildGfx1250Pipeline, {"loopWithPrefetch", "noLoadLoopBody", "globalWriteEpilogue"}});
+            GFX1251_ARCH, {buildGfx1250Pipeline,
+                           {"loopWithPrefetch", "noLoadLoopBody", "globalWriteEpilogue",
+                            std::string(kPlsinLoopExitGroup), std::string(kPlsinLastCopyGroup)}});
     }
 };
 static Gfx1251Registrar s_gfx1251Registrar;
