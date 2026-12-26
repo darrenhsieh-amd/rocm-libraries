@@ -10,7 +10,7 @@ import pytest
 
 import config_harness
 from tensilelite.Common.ScaleAlphaVec import SCALE_ALPHA_DEVICE_SCALAR_BIT
-from tensilelite.Components.PostLoopStoreInNll import plsinOffReason, plsinRejectReason
+from tensilelite.Components.PostLoopStoreInNll.plan import plsinOffReason, plsinRejectReason
 
 pytestmark = pytest.mark.unit
 _DIR = Path(__file__).resolve().parents[1] / "common/gemm/gfx12"
@@ -64,6 +64,7 @@ OFF = [  # (id, config, group, ProblemType changes, fork changes): the kernel is
 REJECT = [  # (id, config, group, ProblemType changes, fork changes, diagnostic)
   ("halfplr_3", _MAIN, _HPLR, None, {"HalfPLR": 3}, "HalfPLR 3 is not implemented yet"),
   ("halfplr_sia0", _MAIN, _HPLR, None, {"ScheduleIterAlg": 0}, "HalfPLR needs ScheduleIterAlg 4"),
+  ("plr0", _MAIN, _NLL, None, {"PrefetchLocalRead": 0}, "PrefetchLocalRead 0"),
   ("dataparallel", _SK, _SK_NLL, None, {"TileProcessingStrategy": "DataParallel"},
    "persistent kernels other than StreamK (DataParallel) are not implemented yet"),
   ("streamk_dynamic_queue", _SK, _SK_NLL, None, {"WorkAssignment": "DynamicWorkQueue", "PrefetchGL2": 0},
@@ -102,7 +103,7 @@ def test_plsin_gfx1250_off_unless_asked_for(capsys, value):
 
 def test_plsin_gfx1250_gates_leave_other_archs():
   """On gfx950 the key belongs to the subtile store (Solution.assignPostLoopStoreInNll): these gates do not touch it."""
-  from tensilelite.Components.PostLoopStoreInNll import assignPlsinGfx1250
+  from tensilelite.Components.PostLoopStoreInNll.plan import assignPlsinGfx1250
   s = {"ISA": (9, 5, 0), "PostLoopStoreInNll": True}
   assignPlsinGfx1250(s, lambda *args: pytest.fail("rejected"), False)
   assert s["PostLoopStoreInNll"] is True
@@ -139,6 +140,7 @@ REASONS = [
    "device-scalar alpha (read through the ScaleAlphaVec pointer) is not supported"),
   ("use_e", {"UseE": True}, None, "reject", "AmaxD / E / Gradient / gate residual / peer D are not implemented yet"),
   ("tr_shuffle", None, {"LDSTrStoreShuffle": 1}, "reject", "LDSTrStoreShuffle"),
+  ("plr0", None, {"PrefetchLocalRead": 0}, "reject", "PrefetchLocalRead 0"),
   ("store_remap", None, {"StoreRemapVectorWidth": 4}, "reject", "StoreRemapVectorWidth is not supported"),
   ("dtv", None, {"DirectToVgprA": True}, "reject", "DirectToVgpr (two NLL copies) is not supported"),
   ("tail_in_nll", None, {"TailloopInNll": True}, "reject", "TailloopInNll and custom main-loop schedules"),

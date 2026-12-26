@@ -73,7 +73,7 @@ from .Components.CustomSchedule import customMainLoopSchedule
 from .Components.ClusterLoad import ClusterLoadTDM
 from .Components.TDMFuse import (tdmFusedGroups, tdmGroupWaveRanges, tdmGrouping,
                                  tdmLiveScales, tdmStashedMembers, TDM_GROUPING_DEFAULT)
-from .Components.PostLoopStoreInNll import plsinInThisNll, plsinSplit, plsinEpilogueLoad, plsinHalfPlr, plsinHplrInit, \
+from .Components.PostLoopStoreInNll import plsinInThisNll, plsinNllSplit, plsinNllEpilogueLoad, plsinHalfPlr, plsinHplrInit, \
   plsinHplrCapture, plsinHplrBlock, plsinEpilogueFlag, plsinCopyLabel, plsinEntryLabel, PLSIN_KEY
 from .Components.Subtile.Kernel import *
 from .Components.Subtile.SubtileLdsLayout import applyLdsLayout
@@ -4819,7 +4819,7 @@ class KernelWriter(PersistentKernelState, StreamKKernelState, metaclass=abc.ABCM
                         module, NLLlast=NLLlast, tailloopInNll=useTailloopInNll, isNLLorNGLL=True)
         if plsin and u == kernel["LoopIters"] - 1:
           # Full tiles with beta 0 branch off here into their own copy of this sub-iteration.
-          module.add(plsinSplit(self, kernel, tensorParametersA, tensorParametersB, subIterCode, plsin))
+          module.add(plsinNllSplit(self, kernel, tensorParametersA, tensorParametersB, subIterCode, plsin))
         if not (plsin == "opt" and self.states.plsinOptNllOnly and u == kernel["LoopIters"] - 1):
           module.add(subIterCode)
       self.states.SubTileIdx = (self.states.SubTileIdx + 1) % kernel["numSubTiles"]
@@ -4957,7 +4957,7 @@ class KernelWriter(PersistentKernelState, StreamKKernelState, metaclass=abc.ABCM
     # generate no Load Loop Body code
     plsin = plsinInThisNll(kernel, isOptNLL, isNGLL, NLLindex, NLLnum, useTailloopInNll)
     if plsin:
-      module.add(plsinEpilogueLoad(self, kernel, plsin))
+      module.add(plsinNllEpilogueLoad(self, kernel, plsin))
     body = self.noLoadLoopBody(kernel, tensorParametersA, tensorParametersB, pack, packPre, isOptNLL, isNGLL, NLLfirst, NLLlast, NLLindex=NLLindex, \
                                NLLnum=NLLnum, useTailloopInNll=useTailloopInNll, remainPgr=remainPgr, plsin=plsin)
     if _loopReadsFeedOwnTrip(kernel, self.states.numItersPLR):

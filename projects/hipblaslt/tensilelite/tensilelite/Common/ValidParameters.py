@@ -1351,7 +1351,7 @@ validParameters = { # we need to make sure this matches develop
     "TailloopInNll": [False, True],
     # Fuse the D-tile store into the No-Load-Loop (NLL) so early-completed
     # accumulator pairs are stored while the final-K-step MFMAs for later pairs run.
-    # gfx950: fp4 / fp8 input + UseSubtileImpl. gfx1250: Components/PostLoopStoreInNll.py.
+    # gfx950: fp4 / fp8 input + UseSubtileImpl. gfx1250: Components/PostLoopStoreInNll/.
     # -1 (default): auto, on where eligible on gfx950 and off on gfx1250. True: on where eligible
     # (gfx1250 rejects what it does not implement yet). Auto-disabled where it cannot exist.
     "PostLoopStoreInNll": [-1, False, True],

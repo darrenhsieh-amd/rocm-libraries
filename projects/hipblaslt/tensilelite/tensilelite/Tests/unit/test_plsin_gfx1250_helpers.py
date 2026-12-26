@@ -1,8 +1,8 @@
 # Copyright Advanced Micro Devices, Inc., or its affiliates.
 # SPDX-License-Identifier: MIT
-"""PostLoopStoreInNll placement helpers on their own (no kernel): stores per WMMA, the store window, where _interleaveStores puts
-the store units, the A / B rotate accumulator map, the alpha == 1 test in front of the two PLSIN stores, and which loop exits
-HalfPLR retargets to the PLSIN blocks."""
+"""PostLoopStoreInNll placement helpers on their own (no kernel): stores per WMMA, the store window, where the store units go
+(plan.planStoreWindows / storeReadiness / chooseWmmaOrder), the host mode and wave variants, the A / B rotate accumulator
+map, the alpha == 1 test in front of the two PLSIN stores, and which loop exits HalfPLR retargets to the PLSIN blocks."""
 import pytest
 
 from tensilelite.Common.DataType import DataType
@@ -11,8 +11,11 @@ from types import SimpleNamespace
 from rocisa.code import Label, Module
 from rocisa.instruction import SCBranchSCC0, SCBranchSCC1, SNop
 
-from tensilelite.Components.PostLoopStoreInNll import _alphaIsOne, _placeUnits, _plsinDirectExits, _plsinWindow, \
-  _rotateAcc, plsinStoresPerWmma
+from tensilelite.Components.PostLoopStoreInNll.emit import _alphaIsOne
+from tensilelite.Components.PostLoopStoreInNll.legacy import _plsinDirectExits
+from tensilelite.Components.PostLoopStoreInNll.plan import EARLY_EXIT, EVEN, NLL_SPLIT, ODD, OFF, PLAIN, _placeUnits, \
+  _plsinWindow, _rotateAcc, chooseWmmaOrder, planStoreWindows, plsinMode, plsinStoresPerWmma, plsinWaveVariants, \
+  storeReadiness
 from tensilelite.SolutionStructs.segment_interleave import rotate_acc_swaps, rotate_acc_tile_map
 
 pytestmark = pytest.mark.unit
@@ -159,3 +162,62 @@ def test_direct_exits_only_within_short_branch_reach():
   fits = 16384 - rest0 - 12
   assert _plsinDirectExits(_WRITER, _KERNEL, _loop(2, nops), 3, [fits, 0, 0]) is not None
   assert _plsinDirectExits(_WRITER, _KERNEL, _loop(2, nops), 3, [fits + 1, 0, 0]) is None
+
+
+# L1 store placement on abstract sequences (plan.py): no kernel, no instructions.
+
+
+def test_plan_store_windows():
+  # Window 1, 4 WMMAs: units ready after WMMA 0 and 1 follow WMMAs 1 and 2; the one ready after WMMA 2 meets the last
+  # WMMA and follows it.
+  assert planStoreWindows([0, 1, 2], 4, 1) == ([(1, [0]), (2, [1]), (3, [2])], 1)
+  # Window 2: four units ready after WMMA 0 go two behind WMMA 1, two behind WMMA 2.
+  assert planStoreWindows([0, 0, 0, 0], 4, 2) == ([(1, [0, 1]), (2, [2, 3])], 0)
+  # No WMMA in the region (unknown buffer layout): every unit follows, in windows.
+  assert planStoreWindows([-1, -1, -1], 0, 2) == ([(-1, [0, 1]), (-1, [2])], 3)
+
+
+def test_place_units_scores_plan_store_windows():
+  ready, wmmas, window = [0, 0, 1, 3, 5], 6, 1
+  windows, left = planStoreWindows(ready, wmmas, window)
+  assert _placeUnits(ready, wmmas, window) == (left, sum(n * len(w) for n, w in windows if n < wmmas - 1) + left * wmmas)
+
+
+def test_store_readiness_sorts_by_last_wmma():
+  # Element k reads tiles elementTiles[k]; tile t's last WMMA is at tilePos[t] (tile 9: not in the region).
+  order, ready = storeReadiness([{0, 1}, {2}, {1}, {9}], {0: 0, 1: 3, 2: 1})
+  assert order == [3, 1, 0, 2] and ready == [-1, 1, 3, 3]
+
+
+def test_choose_wmma_order_puts_needed_tiles_first():
+  # A outer: the region writes tiles 0..3, but every element needs a tile pair (0, 2) or (1, 3); the first-element
+  # order (or greedy) finishes a pair two WMMAs earlier than the region's order.
+  tileOf = [0, 1, 2, 3]
+  need = [{0, 2}, {0, 2}, {1, 3}, {1, 3}]
+  rank = chooseWmmaOrder(tileOf, need, 1)
+  assert sorted(rank, key=rank.get)[:2] == [0, 2]
+  # The region's order wins ties: one element per tile.
+  assert chooseWmmaOrder(tileOf, [{0}, {1}, {2}, {3}], 1) == {0: 0, 1: 1, 2: 2, 3: 3}
+
+
+def test_choose_wmma_order_keeps_multi_wmma_tiles_whole():
+  # Tile 1 takes two WMMAs (two K steps): its readiness is its second WMMA.
+  rank = chooseWmmaOrder([0, 1, 1, 2], [{1}, {0}, {2}], 1)
+  assert set(rank) == {0, 1, 2}
+
+
+@pytest.mark.parametrize("state, mode", [
+  ({"ISA": (12, 5, 0), "PostLoopStoreInNll": True, "HalfPLR": 0}, NLL_SPLIT),
+  ({"ISA": (12, 5, 0), "PostLoopStoreInNll": True, "HalfPLR": 2}, EARLY_EXIT),
+  ({"ISA": (12, 5, 0), "PostLoopStoreInNll": False, "HalfPLR": 0}, OFF),
+  ({"ISA": (9, 5, 0), "PostLoopStoreInNll": True, "HalfPLR": 0}, OFF),
+], ids=["nll_split", "early_exit", "off", "gfx950"])
+def test_plsin_mode(state, mode):
+  assert plsinMode(state) == mode
+
+
+@pytest.mark.parametrize("state, variants", [
+  ({}, [PLAIN]), ({"LDSSegmentBRotate": 1}, [EVEN, ODD]), ({"LDSSegmentARotate": 1}, [EVEN, ODD]),
+], ids=["plain", "b_rotate", "a_rotate"])
+def test_plsin_wave_variants(state, variants):
+  assert plsinWaveVariants(state) == variants

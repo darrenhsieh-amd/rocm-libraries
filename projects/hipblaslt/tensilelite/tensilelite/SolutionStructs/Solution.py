@@ -3360,7 +3360,7 @@ class Solution(collections.abc.Mapping):
     # -1 (the default) and an absent key (solutions tuned before PLSIN existed) mean auto.
     value = state.get("PostLoopStoreInNll", -1)
     if tuple(state.get("ISA", ())) == (12, 5, 0):
-      # gfx1250 has its own PLSIN store (Components/PostLoopStoreInNll.py): on only when asked for (True). Its
+      # gfx1250 has its own PLSIN store (Components/PostLoopStoreInNll/): on only when asked for (True). Its
       # gates read the final NLL and store shape, so they run at the end of the derivation (assignPlsinGfx1250).
       state["PostLoopStoreInNll"] = value == 1
       return

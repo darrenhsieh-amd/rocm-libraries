@@ -74,7 +74,7 @@ def _checkPlsinStores(kernel, name, source):
   """The PLSIN store has no alpha multiply: plsin_ok holds alpha == 1 (OptNLL's guard does for its own split), and each
   PLSIN copy is a single store. With OptNLL code, its split comes in front of the OptNLL store when a run-time epilogue
   is compiled in, instead of it otherwise."""
-  from tensilelite.Components.PostLoopStoreInNll import plsinEpilogueTerms
+  from tensilelite.Components.PostLoopStoreInNll.emit import plsinEpilogueTerms
   assert "label_PostLoopStore_AlphaN" not in source, name
   assert "alpha != 1: the PLSIN store" in source or "fail unless alpha == 1" in source, name
   if "label_Summation_End_PostLoopStore_Opt:" in source:
@@ -184,8 +184,8 @@ def _checkStreamK(kernel, name, source):
 def test_plsin_gfx1250_long_branches(monkeypatch, config, index):
   """A PLSIN path past the reach of s_cbranch: every plsin_ok branch to the ordinary path is a long branch (HalfPLR:
   the dispatch to the stubs)."""
-  from tensilelite.Components import PostLoopStoreInNll
-  monkeypatch.setattr(PostLoopStoreInNll, "_SHORT_BRANCH_MAX_INSTS", 0)
+  from tensilelite.Components.PostLoopStoreInNll import emit
+  monkeypatch.setattr(emit, "_SHORT_BRANCH_MAX_INSTS", 0)  # the hosts read emit._SHORT_BRANCH_MAX_INSTS too
   kernels, results = _emit(config, index)
   for (name, source, error), kernel in zip(results, kernels):
     assert error == 0 and "label_Summation_End_PostLoopStore" in source, (name, error)
@@ -279,11 +279,13 @@ def test_plsin_gfx1250_epilogue_flag_in_prologue(config, index):
 def test_plsin_gfx1250_unknown_buffer_layout(monkeypatch):
   """Without the layout of the A / B buffers the last sub-iteration copy goes in front of the store prep, and the
   store follows it."""
-  from tensilelite.Components import PostLoopStoreInNll
-  monkeypatch.setattr(PostLoopStoreInNll, "_deadVgprRanges", lambda writer, kernel, lastSubIter: None)
+  from tensilelite.Components.PostLoopStoreInNll import legacy
+  known = {name: source for name, source, _ in _emit("plsin_gfx1250.yaml", 0)[1]}
+  monkeypatch.setattr(legacy, "_deadVgprRanges", lambda writer, kernel, lastSubIter: None)
   kernels, results = _emit("plsin_gfx1250.yaml", 0)
   for (name, source, error), kernel in zip(results, kernels):
     assert error == 0 and "label_Summation_End_PostLoopStore" in source, (name, error)
+    assert source != known[name], name  # the patch reached the host
     _checkPlsinStores(kernel, name, source)
 
 

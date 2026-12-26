@@ -285,7 +285,7 @@ def isPlsinSubtilePath(kernel) -> bool:
 
 
 def isPlsinGfx1250Path(kernel) -> bool:
-    """The gfx1250 PostLoopStoreInNll store (Components/PostLoopStoreInNll.py) is on: gfx1250, not a subtile kernel,
+    """The gfx1250 PostLoopStoreInNll store (Components/PostLoopStoreInNll/) is on: gfx1250, not a subtile kernel,
     and the key resolved True (-1, the default, resolves False there). Read during derivation too, so it tolerates
     a partial state like isPlsinSubtilePath."""
     try:

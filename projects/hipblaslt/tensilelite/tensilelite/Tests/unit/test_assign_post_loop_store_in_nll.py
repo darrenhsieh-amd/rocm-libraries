@@ -342,7 +342,7 @@ def test_false_stays_off():
 @pytest.mark.parametrize("value, expected", [(None, False), (-1, False), (False, False), (True, True)],
                          ids=["absent", "auto", "false", "true"])
 def test_gfx1250_is_on_only_when_asked_for(value, expected):
-    """gfx1250's PLSIN store is its own (Components/PostLoopStoreInNll.py): auto is off there, and True turns it
+    """gfx1250's PLSIN store is its own (Components/PostLoopStoreInNll/): auto is off there, and True turns it
     on for its gates, which run at the end of the derivation."""
     s = {"ISA": (12, 5, 0), "ProblemType": {}}
     if value is not None:
