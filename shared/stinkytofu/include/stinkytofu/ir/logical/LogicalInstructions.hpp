@@ -104,6 +104,7 @@ class LogicalInstruction : public IRBase {
     std::optional<VOP3PModifiers> vop3;             ///< VOP3P (op_sel) modifier
     std::optional<True16Modifiers> true16;          ///< True16 (.l/.h half-select) modifier
     std::optional<std::vector<int>> memtoken;  ///< Memory token IDs for LDS dependency tracking
+    bool keepOrder = false;  ///< Inside kKeepOrderGroupName: lowered with KeepOrderData
     std::optional<std::array<int, 7>>
         swaitcnt;                   ///< {vlcnt,vscnt,dlcnt,dscnt,kmcnt,maxLgkmcnt,maxVmcnt}
     bool splitCounterWait = false;  ///< Separate counter wait at rocISA dedup time
@@ -413,6 +414,7 @@ class LogicalInstruction : public IRBase {
         copy->callTargets = callTargets;
         copy->giraction = giraction;
         copy->noDsSpread = noDsSpread;
+        copy->keepOrder = keepOrder;
         copy->noSgprDedup = noSgprDedup;
         copy->setSpecialData(cloneSpecialData());
         return copy;

@@ -582,6 +582,9 @@ std::shared_ptr<StinkyAsmModule> lowerLogicalModuleToAsm(
             // NoDsSpreadData); the group is a nested rocisa Module, not a stored range.
             instruction->noDsSpread = std::find(activeGroups.begin(), activeGroups.end(),
                                                 kNoDsSpreadGroupName) != activeGroups.end();
+            // The same for the keepOrder group (KeepOrderData).
+            instruction->keepOrder = std::find(activeGroups.begin(), activeGroups.end(),
+                                               kKeepOrderGroupName) != activeGroups.end();
             const auto instsCountBefore = currentBB->size();
             currentBB->appendIR(instruction);
             if (currentBB == entryBB) {
