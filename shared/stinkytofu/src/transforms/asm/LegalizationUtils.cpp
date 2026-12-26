@@ -36,11 +36,14 @@
 
 namespace stinkytofu {
 namespace {
-// A split replacement belongs to the same region as the original: keep its NoDsSpreadData,
-// otherwise one unmarked replacement re-enables DsSpread for the whole region.
-void inheritNoDsSpread(const StinkyInstruction* from, StinkyInstruction* to) {
+// A split replacement belongs to the same region as the original: keep its NoDsSpreadData
+// (otherwise one unmarked replacement re-enables DsSpread for the whole region) and its
+// KeepOrderData (otherwise the replacement leaves the keepOrder group).
+void inheritRegionMarks(const StinkyInstruction* from, StinkyInstruction* to) {
     if (from->getModifier<NoDsSpreadData>() && !to->getModifier<NoDsSpreadData>())
         to->addModifier<NoDsSpreadData>(NoDsSpreadData{});
+    if (from->getModifier<KeepOrderData>() && !to->getModifier<KeepOrderData>())
+        to->addModifier<KeepOrderData>(KeepOrderData{});
 }
 }  // namespace
 
@@ -68,7 +71,7 @@ Legalized legalizeVNop(StinkyInstruction* inst, AsmIRBuilder& irBuilder, GfxArch
         if (comment) {
             newInst->addModifier<CommentData>(*comment);
         }
-        inheritNoDsSpread(inst, newInst);
+        inheritRegionMarks(inst, newInst);
 
         if (!firstInst) firstInst = newInst;
         lastInst = newInst;
@@ -283,7 +286,7 @@ Legalized legalizeBarrier(StinkyInstruction* inst, AsmIRBuilder& irBuilder, GfxA
         StinkyInstruction* barrier = irBuilder.create(desc, inst);
         barrier->addSrcReg(StinkyRegister(barrierId));
         if (memTokenMod) barrier->addModifier<MemTokenData>(MemTokenData{memTokenMod->tokens});
-        inheritNoDsSpread(inst, barrier);
+        inheritRegionMarks(inst, barrier);
         return barrier;
     };
 
@@ -413,8 +416,8 @@ Legalized legalizeDSLoadB192(StinkyInstruction* inst, AsmIRBuilder& irBuilder, G
         load2->addModifier<MemTokenData>(MemTokenData{memTokenMod->tokens});
     }
 
-    inheritNoDsSpread(inst, load1);
-    inheritNoDsSpread(inst, load2);
+    inheritRegionMarks(inst, load1);
+    inheritRegionMarks(inst, load2);
 
     // Remove the original ds_load_b192 instruction
     inst->erase();
@@ -505,8 +508,8 @@ Legalized legalizeDSStoreB192(StinkyInstruction* inst, AsmIRBuilder& irBuilder, 
         store2->addModifier<MemTokenData>(MemTokenData{memTokenMod->tokens});
     }
 
-    inheritNoDsSpread(inst, store1);
-    inheritNoDsSpread(inst, store2);
+    inheritRegionMarks(inst, store1);
+    inheritRegionMarks(inst, store2);
 
     // Remove the original ds_store_b192 instruction
     inst->erase();
@@ -597,8 +600,8 @@ Legalized legalizeDSStoreB256(StinkyInstruction* inst, AsmIRBuilder& irBuilder, 
         store2->addModifier<MemTokenData>(MemTokenData{memTokenMod->tokens});
     }
 
-    inheritNoDsSpread(inst, store1);
-    inheritNoDsSpread(inst, store2);
+    inheritRegionMarks(inst, store1);
+    inheritRegionMarks(inst, store2);
 
     // Remove the original ds_store_b256 instruction
     inst->erase();
