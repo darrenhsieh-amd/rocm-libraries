@@ -311,6 +311,7 @@ struct Modifier {
         COMMENT,
         MATRIX_FMT,
         MEM_TOKEN,
+        KEEP_ORDER,
         WMMA_POOL_INDEX,
         CALL_TARGETS,
         EXEC_GROUP,
@@ -1126,6 +1127,14 @@ struct MemTokenData : public TypedModifier<MemTokenData> {
 
     MemTokenData(const std::vector<int>& tokens = {})
         : TypedModifier<MemTokenData>(), tokens(tokens) {}
+};
+
+/// The producer's order is final: the DAG scheduler leaves a basic block holding an instruction
+/// with this modifier in program order. Wait insertion and the hazard passes still run on it.
+struct KeepOrderData : public TypedModifier<KeepOrderData> {
+    static constexpr Modifier::Type Type = Modifier::Type::KEEP_ORDER;
+
+    KeepOrderData() : TypedModifier<KeepOrderData>() {}
 };
 
 /// Stable identity of one physical realization of a finalized GIR action.

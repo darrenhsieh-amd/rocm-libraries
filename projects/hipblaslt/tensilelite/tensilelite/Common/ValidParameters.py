@@ -1336,10 +1336,12 @@ validParameters = { # we need to make sure this matches develop
     # Need certain conditions to use TailloopInNll optimization
     # - NT transpose or AssertSummationElementMultiple * bpeGR is multiple of 4 (with BufferLoad + ShiftPtr)
     "TailloopInNll": [False, True],
-    # Fuse the D-tile buffer_store into the No-Load-Loop (NLL) so early-completed
+    # Fuse the D-tile store into the No-Load-Loop (NLL) so early-completed
     # accumulator pairs are stored while the final-K-step MFMAs for later pairs run.
-    # Scoped to fp4-input (MXFP4) + UseSubtileImpl on gfx950; auto-disabled otherwise.
-    "PostLoopStoreInNll": [False, True],
+    # gfx950: fp4 / fp8 input + UseSubtileImpl. gfx1250: Components/PostLoopStoreInNll.py.
+    # -1 (default): auto, on where eligible on gfx950 and off on gfx1250. True: on where eligible
+    # (gfx1250 rejects what it does not implement yet). Auto-disabled where it cannot exist.
+    "PostLoopStoreInNll": [-1, False, True],
     # Schedule global read instructions over barrier sync.
     # Only for DirectToLdsA+B + PGR>=2.
     # -1: auto (enable this for PGR>=3)

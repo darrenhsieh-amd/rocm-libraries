@@ -136,6 +136,10 @@ set(UNIT_ASM_TEST_FILES
     unit/asm/StinkySignatureTest.cpp
     unit/asm/HWModelTest.cpp
     unit/asm/SchedulingKnobHeuristicsTest.cpp
+    unit/asm/PostLoopPrefixClonePassTest.cpp
+    unit/asm/PlsinGroupTagsTest.cpp
+    unit/asm/RegionCloneSingleStepTest.cpp
+    unit/asm/SwPrefetchStageOneTest.cpp
 )
 
 # High-Level IR Tests

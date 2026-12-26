@@ -107,10 +107,12 @@ from .Components.TDMFuse import TDM_SCALE_TENSORS, tdmFusePaired, tdmFusedGroups
                                 tdmRidesEveryWave, \
                                 tdmStashedMembers, tdmWaveComponents, tdmWaveGuard, \
                                 tdmWavePartition, tdmWaveRangeText, tdmWaveResident
+from .Components.PostLoopStoreInNll import PLSIN_LOOP_EXIT_GROUP, PLSIN_SUMMATION_END_LABEL, plsinPrologueEpilogueLoad, \
+  plsinOptNllEnd
 from .Components.TDMStoreInst import storeRemapVectorWidth, tdmStoreBlocks, tdmStoreSinglePath
 from .SolutionStructs import isPackedIndex
 from .SolutionStructs.segment_interleave import b_rotate_mid_group as segBRotateMidGroup, \
-  b_rotate_col_bytes as segBRotateColBytes
+  b_rotate_col_bytes as segBRotateColBytes, b_rotate_tile_swaps as segBRotateTileSwaps
 from .AsmStoreState import StoreState, VectorDataTypes
 from .Activation import ActivationType
 from .CustomKernels import isCustomKernelConfig, getCustomKernelSource
@@ -5064,6 +5066,7 @@ class KernelWriterAssembly(KernelWriter):
 
     # define the rest of sgprs
     module.addModuleAsFlatItems(self.defineVariableSgprs(kernel))
+    module.add(plsinPrologueEpilogueLoad(self, kernel))
 
     needPackK16  = False
     needPackK8Lw = False
@@ -12465,6 +12468,16 @@ class KernelWriterAssembly(KernelWriter):
   ##############################################################################
   # Open Loop
   ##############################################################################
+  def _plsinLoopEnd(self, loopIdx, tailLoop, endCounter):
+    """PostLoopStoreInNll + HalfPLR: the SGPR the unroll loop's exit tests compare LoopCounterL with (<=), 0 or 1 in a
+    workgroup that takes the PLSIN path, which leaves the loop with one k step left and runs it in the PLSIN block. None otherwise.
+    The loop entry test keeps 0: initC zeroes the accumulators only when that test skips the loop (InitCIterWmma),
+    so a workgroup on the PLSIN path with a single k step runs it in the loop and takes the ordinary path."""
+    if self.states.plsinIterSgpr is not None and not tailLoop and loopIdx == self.states.unrollIdx:
+      assert endCounter == 0, "PostLoopStoreInNll: HalfPLR loop end count %d" % endCounter
+      return sgpr(self.states.plsinIterSgpr)
+    return None
+
   def openLoop(self, kernel, tPA, tPB, loopIdx, noLabelGen=False, beginLabelOnly=False, nta=0, ntb=0):
     strNta = "" if kernel["AdaptiveGemmNTAB"] == 0 else "_NTA%s"%nta
     strNtb = "" if kernel["AdaptiveGemmNTAB"] == 0 else "_NTB%s"%ntb
@@ -12830,10 +12843,26 @@ class KernelWriterAssembly(KernelWriter):
           module.add(self.a2aSwitchInLoop(kernel, tPA, tPB))
 
         if not rapNoBackEdge:
-          module.add(SCmpEQI32(
-              src0=loopCounter, \
-              src1=hex(endCounter), \
-              comment="counter%s==%d"%(loopChar,endCounter) ))
+          plsinExit = self._plsinLoopEnd(loopIdx, tailLoop, endCounter)
+          if plsinExit is None:
+            module.add(SCmpEQI32(
+                src0=loopCounter, \
+                src1=hex(endCounter), \
+                comment="counter%s==%d"%(loopChar,endCounter) ))
+          else:
+            # counter <= plsinExit: == 0 for every other workgroup; a one on the PLSIN path leaves with one k step left (or,
+            # with a single k step, after it, and takes the ordinary path).
+            cmp = SCmpLeU32(
+                src0=loopCounter, \
+                src1=plsinExit, \
+                comment="counter%s<=plsinExit (PostLoopStoreInNll: 1 when this workgroup takes the PLSIN path the last k step)"%loopChar )
+            if not self.states.plsinLoopExitTagged:
+              # StinkyTofu reads LoopCounterL and plsinExit from one of them (a group spans first to last use).
+              self.states.plsinLoopExitTagged = True
+              tagged = Module(PLSIN_LOOP_EXIT_GROUP)
+              tagged.add(cmp)
+              cmp = tagged
+            module.add(cmp)
 
     jumpLabel = loopLabelEnd
     if not tailLoop and not kernel["SuppressNoLoadLoop"] and kernel["ExpandPointerSwap"]:
@@ -13270,16 +13299,13 @@ class KernelWriterAssembly(KernelWriter):
     skip = Label(self.labels.getUniqueNamePrefix("BRotate_Unswap_End"), "")
     self._emitTdmWaveParitySCCAuto(module, kernel, "B-rotate: SIMD pair 1 (odd wave)?")
     module.add(SCBranchSCC0(labelName=skip.getLabelName(), comment="pair 0: accumulators already in order"))
-    vwb = kernel["VectorWidthB"]
-    numSwap = midGroup * vwb if midGroup else wt1 // 2
-    half = (midGroup + 1) * vwb if midGroup else wt1 // 2
-    for j in range(numSwap):
+    for j, k in segBRotateTileSwaps(kernel):
       for i in range(wt0):
         a = (j * wt0 + i) * accsPerTile
-        b = ((j + half) * wt0 + i) * accsPerTile
+        b = (k * wt0 + i) * accsPerTile
         for r in range(accsPerTile):
           module.add(VSwapB32(dst=vgpr("ValuC+%u" % (a + r)), src=vgpr("ValuC+%u" % (b + r)), \
-                              comment="B-rotate: acc(%u,%u) <-> acc(%u,%u)" % (i, j, i, j + half) if r == 0 else ""))
+                              comment="B-rotate: acc(%u,%u) <-> acc(%u,%u)" % (i, j, i, k) if r == 0 else ""))
     module.add(skip)
     return module
 
@@ -13298,67 +13324,20 @@ class KernelWriterAssembly(KernelWriter):
                         (vbegin, vbegin+vsize))
     return module
 
-  def endSummation(self, kernel, tPA, tPB, noSkipLoad = True, label = None, isOptNLL = False):
-    module = Module("endSummation")
-
-    module.add(Label((self.labels.getUniqueNamePrefix("Summation_End") if label is None else label), ""))
-
-    if kernel["StorePriorityOpt"]:
-      module.add(SSetPrior(prior=0, comment="optimization store"))
-
-    if kernel.get("LDSSegmentBRotate"):
-      module.add(self._bRotateUnswapAcc(kernel))
-
-    if isOptNLL:
-      vbegin = self.states.startVgprMisc
-      vsize = self.states.lastVgprForReads - vbegin
-      if self.states.a.startVgprLocalReadAddr > self.states.lastVgprForReads:
-        vsize = self.states.a.startVgprLocalReadAddr + self.states.a.numVgprLocalReadAddr - vbegin
-      if self.states.b.startVgprLocalReadAddr > self.states.lastVgprForReads:
-        vsize = self.states.b.startVgprLocalReadAddr + self.states.b.numVgprLocalReadAddr - vbegin
-      if self.states.m.startVgprLocalReadAddr > self.states.lastVgprForReads:
-        vsize = self.states.m.startVgprLocalReadAddr + self.states.m.numVgprLocalReadAddr - vbegin        
-      self.vgprPool.add(vbegin, vsize, "endSummation")
-      module.addComment0("endSummation: add vgpr [%u...%u) to pool" % \
-                        (vbegin, vbegin+vsize))
-
-    # Defer the LDS writes if the LocalSplitU reduction needs the same space.
-    if not kernel.get("_BiasSumAfterLSU", False):
-      module.add(self.storeBiasSum(kernel, tPA, tPB))
-
-    # Bridge the LDSTr local read's VW=1 M order to the store's VW-interleaved M order.
-    # Must run before any consumer of ValuC -- ShiftVectorComponents, computeStoreVgprs and
-    # the global write all follow this call -- and while the sgpr pool is still intact.
-    module.add(self.storeShuffleForLDSTrVW(kernel))
-
+  def postLoopKeptSgprs(self, kernel):
+    """Tags endSummation keeps when it releases the main-loop SGPRs."""
     keptSgprs = []
     # FP32 to FP8 SR without v_prng_b32 needs RNDSeed sgpr preserved
     if kernel["ProblemType"]["DestDataType"].is8bitFloat() and kernel["ProblemType"]["StochasticRounding"] and not self.states.asmCaps["v_prng_b32"]:
       keptSgprs.append("RNDSeed")
-    module.add(self.releasePostLoopSgprs(keptSgprs, emit=(label != "Summation_End_OptNLL")))
+    if self.states.plsinNoEpilogueSgpr is not None:
+      keptSgprs.append("plsinNoEpilogue")  # PostLoopStoreInNll + HalfPLR + StreamK: every tile's plsin_ok reads it
+    return keptSgprs
 
-    if self.db["InitVgpr"] & 0x2:
-      module.add(self.vgprPool.initTmps(self.consts.initVgprValue,start=0, stop=100))
-    if 0: # FIXME: Can remove?
-      for i in range(0,16+1):
-         module.add(VMovB32(dst=vgpr(21), src=vgpr(21), comment="hack tmp in pool"))
-
-    # this doesn't seem to do anything
-    if self.db["InitSgpr"] & 0x2:
-      module.add(self.sgprPool.initTmps(self.consts.initSgprValue))
-
-    if self.db["ConservativeWaitCnt"] & 0x10:
-      module.add(SBarrier(comment="debug"))
-      module.add(SWaitCnt(dscnt=0, vlcnt=0, vscnt=0, comment=""))
-
-    if kernel["SuppressNoLoadLoop"]:
-      module.add(SWaitCnt(dscnt=0, vlcnt=0, vscnt=0, comment="wait for all summation activity"))
-
-    # Load bias data from LDS and write to global
-
-    ########################################
-    # Load kernel args needed by global write batch
-    module.addComment0("load store sgprs")
+  def loadStoreSgprs(self, kernel, noSkipLoad=True):
+    """Define the store kernarg SGPRs and load them: in endSummation, or at the start of the NLL that holds
+    the PostLoopStoreInNll split (then endSummation skips it)."""
+    module = Module("loadStoreSgprs")
     # Define sgprs for kernel args
     runActivation = True if ((kernel["ProblemType"]["ActivationType"] != 'none') \
         and kernel["ActivationFused"]) else False
@@ -13533,6 +13512,77 @@ class KernelWriterAssembly(KernelWriter):
         self.argLoader.setOffset(argOffset) # Restore offset
       if skipStoreLoadLabel is not None:
         module.add(skipStoreLoadLabel)
+    return module
+
+  def endSummation(self, kernel, tPA, tPB, noSkipLoad = True, label = None, isOptNLL = False):
+    module = Module("endSummation")
+
+    module.add(Label((self.labels.getUniqueNamePrefix("Summation_End") if label is None else label), ""))
+
+    if kernel["StorePriorityOpt"]:
+      module.add(SSetPrior(prior=0, comment="optimization store"))
+
+    # The PLSIN path stores the rotated accumulators as they are (PostLoopStoreInNll).
+    plsinCopy = label is not None and label.startswith(PLSIN_SUMMATION_END_LABEL)
+    if kernel.get("LDSSegmentBRotate") and not plsinCopy:
+      module.add(self._bRotateUnswapAcc(kernel))
+
+    if isOptNLL:
+      vbegin = self.states.startVgprMisc
+      vsize = self.states.lastVgprForReads - vbegin
+      if self.states.a.startVgprLocalReadAddr > self.states.lastVgprForReads:
+        vsize = self.states.a.startVgprLocalReadAddr + self.states.a.numVgprLocalReadAddr - vbegin
+      if self.states.b.startVgprLocalReadAddr > self.states.lastVgprForReads:
+        vsize = self.states.b.startVgprLocalReadAddr + self.states.b.numVgprLocalReadAddr - vbegin
+      if self.states.m.startVgprLocalReadAddr > self.states.lastVgprForReads:
+        vsize = self.states.m.startVgprLocalReadAddr + self.states.m.numVgprLocalReadAddr - vbegin        
+      self.vgprPool.add(vbegin, vsize, "endSummation")
+      module.addComment0("endSummation: add vgpr [%u...%u) to pool" % \
+                        (vbegin, vbegin+vsize))
+
+    # Defer the LDS writes if the LocalSplitU reduction needs the same space.
+    if not kernel.get("_BiasSumAfterLSU", False):
+      module.add(self.storeBiasSum(kernel, tPA, tPB))
+
+    # Bridge the LDSTr local read's VW=1 M order to the store's VW-interleaved M order.
+    # Must run before any consumer of ValuC -- ShiftVectorComponents, computeStoreVgprs and
+    # the global write all follow this call -- and while the sgpr pool is still intact.
+    module.add(self.storeShuffleForLDSTrVW(kernel))
+
+    keptSgprs = self.postLoopKeptSgprs(kernel)
+    if self.states.plsinStoreSgprsLoaded:
+      keptSgprs += self.states.numStoreSgprNames
+    # The OptNLL and PLSIN copies are not the last: the post-loop copy emits the UNDEFs.
+    module.add(self.releasePostLoopSgprs(keptSgprs, emit=(label != "Summation_End_OptNLL" and not plsinCopy)))
+
+    if self.db["InitVgpr"] & 0x2:
+      module.add(self.vgprPool.initTmps(self.consts.initVgprValue,start=0, stop=100))
+    if 0: # FIXME: Can remove?
+      for i in range(0,16+1):
+         module.add(VMovB32(dst=vgpr(21), src=vgpr(21), comment="hack tmp in pool"))
+
+    # this doesn't seem to do anything
+    if self.db["InitSgpr"] & 0x2:
+      module.add(self.sgprPool.initTmps(self.consts.initSgprValue))
+
+    if self.db["ConservativeWaitCnt"] & 0x10:
+      module.add(SBarrier(comment="debug"))
+      module.add(SWaitCnt(dscnt=0, vlcnt=0, vscnt=0, comment=""))
+
+    if kernel["SuppressNoLoadLoop"]:
+      module.add(SWaitCnt(dscnt=0, vlcnt=0, vscnt=0, comment="wait for all summation activity"))
+
+    # Load bias data from LDS and write to global
+
+    ########################################
+    # Load kernel args needed by global write batch
+    module.addComment0("load store sgprs")
+    if self.states.plsinStoreSgprsLoaded:
+      module.addComment0("loaded at the NLL start (PostLoopStoreInNll)")
+    else:
+      module.addModuleAsFlatItems(self.loadStoreSgprs(kernel, noSkipLoad))
+    if not plsinCopy:
+      self.states.plsinStoreSgprsLoaded = False
 
     ########################################
     # Load kernel args needed by global write batch
@@ -15544,7 +15594,10 @@ class KernelWriterAssembly(KernelWriter):
           if not tailloopInNll:
             # generate toPGR1end label except for tailloopInNll case
             module.add(toPGR1end)
-          if isOptNLL:
+          if isOptNLL and self.states.plsinOptNllOnly:
+              module.addComment0("PostLoopStoreInNll: every OptNLL tile took its PLSIN path (no OptNLL store)")
+              module.add(Label("OptNLL_End", ""))
+          elif isOptNLL:
               endSumLabel = "Summation_End_OptNLL"
 
               module.addComment0("Stores for OptNLL")
@@ -15587,6 +15640,8 @@ class KernelWriterAssembly(KernelWriter):
 
     self.vgprPool, self.savedVgprPool = swapBackGprPool(self.vgprPool, self.savedVgprPool, isNotLast)
     self.sgprPool, self.savedSgprPool = swapBackGprPool(self.sgprPool, self.savedSgprPool, isNotLast)
+    if not prefetch and isOptNLL and not isNGLL and not isNotLast:
+      plsinOptNllEnd(self)
     return module
 
   ##############################################################################
@@ -21619,7 +21674,9 @@ class KernelWriterAssembly(KernelWriter):
                 edgeModule.add(SLongBranch(endLabel, tmpPair, tmpOff, posLabel, comment="jump to end"))
           else:
             tdmStoreBlock = vectorWidth in tdmVectorWidths
-            tdmStoreLdsBase = self.vgprPool.checkOut(1, "tdmStoreLdsBase") if tdmStoreBlock else None
+            plsinTdmPrep = self.states.plsinTdmPrep if tdmStoreBlock else None
+            tdmStoreLdsBase = plsinTdmPrep["base"] if plsinTdmPrep else \
+              (self.vgprPool.checkOut(1, "tdmStoreLdsBase") if tdmStoreBlock else None)
             currentInstLength, activationTypeStr = \
             self.globalWriteElementBatch(kernel, tPA, tPB, activation,
                                           applyAlpha, beta, edge, atomic,
@@ -21631,7 +21688,7 @@ class KernelWriterAssembly(KernelWriter):
                                           emitGateResidual=emitGateResidual,
                                           hasMultipleGlobalWriteModes=hasMultipleGlobalWriteModes,
                                           tdmStoreLdsBase=tdmStoreLdsBase)
-            if tdmStoreBlock:
+            if tdmStoreBlock and not plsinTdmPrep:
               self.vgprPool.checkIn(tdmStoreLdsBase)
           # Edge conditions and branches
           if edge == True:
@@ -23632,7 +23689,8 @@ class KernelWriterAssembly(KernelWriter):
       # partials, no fixup/reduction. Suppress the SK store-branches + writePartials
       # (their deferred Fixup/Partials blocks are emitted only by the post-loop store,
       # so referencing them from the NLL would leave undefined symbols).
-      fusedFullTileStore = self.states.subtileFusedFullTileStore
+      # The gfx1250 PLSIN store is a StreamK owner's full-tile store too (plsin_ok checked it).
+      fusedFullTileStore = self.states.subtileFusedFullTileStore or self.states.plsinFullTileStore
       # Under the arrival fixup these registers are live across writePartials
       # (see usesArrivalFixup); snapshot them to assert that.
       arrivalFixup = processingComponent is not None and not fusedFullTileStore \
