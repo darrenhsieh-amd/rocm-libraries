@@ -1,0 +1,54 @@
+# Copyright Advanced Micro Devices, Inc., or its affiliates.
+# SPDX-License-Identifier: MIT
+# RUN: %stinkytofu-opt --arch gfx1250 %s --StinkyBuildImplicitDependencyPass --StinkyDAGSchedulerPass --print-output
+#
+# mod.keep_order (KeepOrderData) on any instruction leaves its whole block in program order.
+# Same AABB ds_loads in both functions: @free is regrouped ABAB, @kept is not.
+
+# CHECK-LABEL: @free
+# CHECK: v[8:11] = "st.ds_load_b128"
+# CHECK-NEXT: v[12:15] = "st.ds_load_b128"
+# CHECK-NEXT: v[60:63] = "st.ds_load_b128"
+# CHECK-NEXT: v[64:67] = "st.ds_load_b128"
+# CHECK-NEXT: v[16:19] = "st.ds_load_b128"
+
+st.func @free() {
+^entry:
+  v[8:11] = "st.ds_load_b128"(v100) { issueCycles = 1, latencyCycles = 56, mod.ds = { na = 1, offset = 0, gds = false }, mod.memtoken = { tokens = [0] } }
+  v[12:15] = "st.ds_load_b128"(v100) { issueCycles = 1, latencyCycles = 56, mod.ds = { na = 1, offset = 32, gds = false }, mod.memtoken = { tokens = [0] } }
+  v[16:19] = "st.ds_load_b128"(v100) { issueCycles = 1, latencyCycles = 56, mod.ds = { na = 1, offset = 8192, gds = false }, mod.memtoken = { tokens = [0] } }
+  v[20:23] = "st.ds_load_b128"(v100) { issueCycles = 1, latencyCycles = 56, mod.ds = { na = 1, offset = 8224, gds = false }, mod.memtoken = { tokens = [0] } }
+  v[60:63] = "st.ds_load_b128"(v101) { issueCycles = 1, latencyCycles = 56, mod.ds = { na = 1, offset = 0, gds = false }, mod.memtoken = { tokens = [0] } }
+  v[64:67] = "st.ds_load_b128"(v101) { issueCycles = 1, latencyCycles = 56, mod.ds = { na = 1, offset = 32, gds = false }, mod.memtoken = { tokens = [0] } }
+  v[68:71] = "st.ds_load_b128"(v101) { issueCycles = 1, latencyCycles = 56, mod.ds = { na = 1, offset = 256, gds = false }, mod.memtoken = { tokens = [0] } }
+  v[72:75] = "st.ds_load_b128"(v101) { issueCycles = 1, latencyCycles = 56, mod.ds = { na = 1, offset = 288, gds = false }, mod.memtoken = { tokens = [0] } }
+  v[0:7] = "st.v_wmma_f32_16x16x16_bf16"(v[8:15], v[60:67], v[0:7]) { mod.mfma = { reuseA = false, reuseB = false } }
+  v[0:7] = "st.v_wmma_f32_16x16x16_bf16"(v[16:23], v[68:75], v[0:7]) { mod.mfma = { reuseA = false, reuseB = false } }
+}
+
+# The modifier sits on the last WMMA, not on the instructions that would move.
+# CHECK-LABEL: @kept
+# CHECK: v[8:11] = "st.ds_load_b128"
+# CHECK-NEXT: v[12:15] = "st.ds_load_b128"
+# CHECK-NEXT: v[16:19] = "st.ds_load_b128"
+# CHECK-NEXT: v[20:23] = "st.ds_load_b128"
+# CHECK-NEXT: v[60:63] = "st.ds_load_b128"
+# CHECK-NEXT: v[64:67] = "st.ds_load_b128"
+# CHECK-NEXT: v[68:71] = "st.ds_load_b128"
+# CHECK-NEXT: v[72:75] = "st.ds_load_b128"
+# CHECK-NEXT: v[0:7] = "st.v_wmma_f32_16x16x16_bf16"(v[8:15], v[60:67], v[0:7])
+# CHECK-NEXT: v[0:7] = "st.v_wmma_f32_16x16x16_bf16"(v[16:23], v[68:75], v[0:7]){{.*}}mod.keep_order = { }
+
+st.func @kept() {
+^entry:
+  v[8:11] = "st.ds_load_b128"(v100) { issueCycles = 1, latencyCycles = 56, mod.ds = { na = 1, offset = 0, gds = false }, mod.memtoken = { tokens = [0] } }
+  v[12:15] = "st.ds_load_b128"(v100) { issueCycles = 1, latencyCycles = 56, mod.ds = { na = 1, offset = 32, gds = false }, mod.memtoken = { tokens = [0] } }
+  v[16:19] = "st.ds_load_b128"(v100) { issueCycles = 1, latencyCycles = 56, mod.ds = { na = 1, offset = 8192, gds = false }, mod.memtoken = { tokens = [0] } }
+  v[20:23] = "st.ds_load_b128"(v100) { issueCycles = 1, latencyCycles = 56, mod.ds = { na = 1, offset = 8224, gds = false }, mod.memtoken = { tokens = [0] } }
+  v[60:63] = "st.ds_load_b128"(v101) { issueCycles = 1, latencyCycles = 56, mod.ds = { na = 1, offset = 0, gds = false }, mod.memtoken = { tokens = [0] } }
+  v[64:67] = "st.ds_load_b128"(v101) { issueCycles = 1, latencyCycles = 56, mod.ds = { na = 1, offset = 32, gds = false }, mod.memtoken = { tokens = [0] } }
+  v[68:71] = "st.ds_load_b128"(v101) { issueCycles = 1, latencyCycles = 56, mod.ds = { na = 1, offset = 256, gds = false }, mod.memtoken = { tokens = [0] } }
+  v[72:75] = "st.ds_load_b128"(v101) { issueCycles = 1, latencyCycles = 56, mod.ds = { na = 1, offset = 288, gds = false }, mod.memtoken = { tokens = [0] } }
+  v[0:7] = "st.v_wmma_f32_16x16x16_bf16"(v[8:15], v[60:67], v[0:7]) { mod.mfma = { reuseA = false, reuseB = false } }
+  v[0:7] = "st.v_wmma_f32_16x16x16_bf16"(v[16:23], v[68:75], v[0:7]) { mod.mfma = { reuseA = false, reuseB = false }, mod.keep_order = { } }
+}
