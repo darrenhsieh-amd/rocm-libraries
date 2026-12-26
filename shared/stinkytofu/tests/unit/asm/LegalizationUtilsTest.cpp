@@ -358,10 +358,10 @@ TEST_F(LegalizationUtilsTest, DSStoreB256SplitsIntoTwoB128) {
 }
 
 // ---------------------------------------------------------------------------
-// NoDsSpreadData survives every split
+// NoDsSpreadData and KeepOrderData survive every split
 // ---------------------------------------------------------------------------
 
-TEST_F(LegalizationUtilsTest, DSSplitsKeepNoDsSpreadOnBothHalves) {
+TEST_F(LegalizationUtilsTest, DSSplitsKeepRegionMarksOnBothHalves) {
     using Legalizer = Legalized (*)(StinkyInstruction*, AsmIRBuilder&, GfxArchID);
     struct Case {
         GFX opcode;
@@ -374,7 +374,8 @@ TEST_F(LegalizationUtilsTest, DSSplitsKeepNoDsSpreadOnBothHalves) {
                           {GFX::ds_store_b192, false, 6, legalizeDSStoreB192},
                           {GFX::ds_store_b128, false, 8, legalizeDSStoreB256}};
     for (const Case& c : cases) {
-        for (bool marked : {false, true}) {
+        // 0: unmarked, 1: NoDsSpreadData, 2: KeepOrderData; each mark is carried on its own.
+        for (int mark : {0, 1, 2}) {
             SetUp();
             StinkyInstruction* inst = createInst(c.opcode);
             if (c.isLoad) {
@@ -385,15 +386,18 @@ TEST_F(LegalizationUtilsTest, DSSplitsKeepNoDsSpreadOnBothHalves) {
                 inst->addSrcReg(StinkyRegister("v", 0, c.width));
             }
             inst->addModifier<DSModifiers>(DSModifiers(1, /*offset=*/0));
-            if (marked) inst->addModifier<NoDsSpreadData>(NoDsSpreadData{});
+            if (mark == 1) inst->addModifier<NoDsSpreadData>(NoDsSpreadData{});
+            if (mark == 2) inst->addModifier<KeepOrderData>(KeepOrderData{});
 
             AsmIRBuilder builder(*bb, arch);
             auto result = c.legalize(inst, builder, arch);
             ASSERT_NE(result.first, nullptr);
             ASSERT_NE(result.last, nullptr);
             ASSERT_NE(result.first, result.last);
-            EXPECT_EQ(result.first->getModifier<NoDsSpreadData>() != nullptr, marked);
-            EXPECT_EQ(result.last->getModifier<NoDsSpreadData>() != nullptr, marked);
+            for (StinkyInstruction* half : {result.first, result.last}) {
+                EXPECT_EQ(half->getModifier<NoDsSpreadData>() != nullptr, mark == 1);
+                EXPECT_EQ(half->getModifier<KeepOrderData>() != nullptr, mark == 2);
+            }
         }
     }
 }
