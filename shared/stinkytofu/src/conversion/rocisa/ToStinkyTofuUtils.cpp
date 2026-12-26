@@ -2253,6 +2253,14 @@ static std::shared_ptr<StinkyAsmModule> toStinkyTofuModule(
             for (StinkyInstruction* realized : stinkyInsts)
                 realized->addModifier<NoDsSpreadData>(NoDsSpreadData{});
         }
+        // ... and an instruction inside the keepOrder group carries KeepOrderData.
+        const bool keepOrder = std::any_of(
+            moduleNames.begin(), moduleNames.end(),
+            [](const std::string* name) { return name && *name == kKeepOrderGroupName; });
+        if (keepOrder) {
+            for (StinkyInstruction* realized : stinkyInsts)
+                realized->addModifier<KeepOrderData>(KeepOrderData{});
+        }
 
         Legalized legalizedInsts =
             legalizeInstruction(stinkyInst, inst, irBuilder, archId, asmCaps, archCaps, hasVgprMsb);
@@ -2262,6 +2270,9 @@ static std::shared_ptr<StinkyAsmModule> toStinkyTofuModule(
             while (currentStinkyInst != legalizedInsts.last->getNext()) {
                 if (noDsSpread && currentStinkyInst->getModifier<NoDsSpreadData>() == nullptr) {
                     currentStinkyInst->addModifier<NoDsSpreadData>(NoDsSpreadData{});
+                }
+                if (keepOrder && currentStinkyInst->getModifier<KeepOrderData>() == nullptr) {
+                    currentStinkyInst->addModifier<KeepOrderData>(KeepOrderData{});
                 }
                 if (girAction) {
                     if (auto* existing = currentStinkyInst->getModifier<GirActionData>()) {
