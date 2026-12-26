@@ -24,6 +24,7 @@
 #include <gtest/gtest.h>
 
 #include <string>
+#include <vector>
 
 #include "TestHelpers.hpp"
 #include "stinkytofu/bindings/python/LogicalModule.hpp"
@@ -197,4 +198,33 @@ TEST(IRModuleTest, LeavesUnknownHwregLiteralUnchanged) {
     auto asmModule = lowerLogicalModuleToAsm(module, {12, 5, 0});
     const std::string assembly = asmModule->emitAssembly();
     EXPECT_NE(assembly.find("hwreg(HW_REG_DOES_NOT_EXIST,6,4)"), std::string::npos) << assembly;
+}
+
+// The keepOrder group: every instruction inside it (and only those) reaches the asm IR with
+// KeepOrderData, also when the module is lowered again (each lowering clones the instructions).
+TEST(IRModuleTest, KeepOrderGroupMarksItsInstructions) {
+    PyLogicalModule module("test_kernel");
+    module.add(makeLogicalInstructionShared(VMovB32(vgpr(0), vgpr(1))));
+    module.beginGroup(kKeepOrderGroupName);
+    module.add(makeLogicalInstructionShared(VMovB32(vgpr(2), vgpr(3))));
+    module.add(makeLogicalInstructionShared(VMovB32(vgpr(4), vgpr(5))));
+    module.endGroup(kKeepOrderGroupName);
+    module.add(makeLogicalInstructionShared(VMovB32(vgpr(6), vgpr(7))));
+    module.add(makeLogicalInstructionShared(SEndpgm()));
+
+    for (int lowering = 0; lowering < 2; ++lowering) {
+        auto asmModule = lowerLogicalModuleToAsm(module, {12, 5, 0});
+        std::vector<bool> marked;
+        for (Function* fn : asmModule->getFunctions()) {
+            for (BasicBlock& bb : *fn) {
+                for (IRBase& ir : bb) {
+                    if (ir.getType() != IRBase::IRType::StinkyTofu) continue;
+                    auto* inst = static_cast<StinkyInstruction*>(&ir);
+                    if (inst->getUnifiedOpcode() != GFX::v_mov_b32) continue;
+                    marked.push_back(inst->getModifier<KeepOrderData>() != nullptr);
+                }
+            }
+        }
+        EXPECT_EQ(marked, (std::vector<bool>{false, true, true, false})) << "lowering " << lowering;
+    }
 }

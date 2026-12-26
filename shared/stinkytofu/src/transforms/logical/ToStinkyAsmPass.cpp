@@ -472,6 +472,7 @@ StinkyInstruction* createAsmFromIR(LogicalInstruction* irInst, GfxArchID arch,
     }
     if (irInst->noDsSpread) asmInst->addModifier<NoDsSpreadData>(NoDsSpreadData{});
     if (irInst->noSgprDedup) asmInst->addModifier<NoSgprDedupData>(NoSgprDedupData{});
+    if (irInst->keeporder) asmInst->addModifier<KeepOrderData>(KeepOrderData{});
     if (irInst->longBranchLabel.has_value()) {
         // s_setpc_b64 long-branches jump to a compile-time-known label via a
         // computed address (register operand only, no label operand). Attach the
