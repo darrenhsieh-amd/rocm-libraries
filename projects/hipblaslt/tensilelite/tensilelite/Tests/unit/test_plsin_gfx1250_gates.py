@@ -145,9 +145,24 @@ REASONS = [
   ("fused_a2a", {"FusedA2A": "Enabled"}, None, "reject", "FusedA2A is not supported"),
   ("loop_model", None, {"UseLoopModel": True}, "reject", "UseLoopModel (its own NLL) is not implemented yet"),
   ("buffer_store", None, {"TDMStoreInst": False}, "reject", "buffer_store is not implemented yet: needs TDMStoreInst"),
-  ("brotate_4x1", None, {"MIWaveGroup": [4, 1]}, "reject", "LDSSegmentBRotate with MIWaveGroup [4, 1]"),
-  ("brotate_odd_nv", None, {"MIWaveTile": [4, 3], "VectorWidthB": 1}, "reject", "LDSSegmentBRotate with MIWaveGroup [2, 2], nV 3"),
 ]
+
+
+ROTATES = [  # (id, fork changes): every A / B rotate layout takes the PLSIN path (one accumulator permutation, rotate_acc_swaps)
+  ("a_rotate", {"LDSSegmentARotate": 1, "LDSSegmentBRotate": 0, "MIWaveGroup": [1, 4]}),
+  ("a_b_rotate", {"LDSSegmentARotate": 1, "LDSSegmentBRotate": 1, "MIWaveGroup": [1, 4]}),
+  ("b_rotate_4x1", {"LDSSegmentBRotate": 1, "MIWaveGroup": [4, 1]}),
+  ("b_rotate_odd_nv", {"LDSSegmentBRotate": 1, "MIWaveTile": [4, 3], "VectorWidthB": 1}),
+]
+
+
+@pytest.mark.parametrize("state", [c[1] for c in ROTATES], ids=[c[0] for c in ROTATES])
+def test_plsin_gfx1250_rotate_not_rejected(capsys, state):
+  solutions, out = _solve(capsys, _MAIN, _NLL)
+  assert len(solutions) == 1, out
+  s = copy.deepcopy(solutions[0]._state)
+  s.update(state)
+  assert plsinRejectReason(s) is None
 
 
 @pytest.mark.parametrize("problemType, state, check, why", [c[1:] for c in REASONS], ids=[c[0] for c in REASONS])

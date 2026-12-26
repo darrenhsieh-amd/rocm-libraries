@@ -70,7 +70,7 @@ from ..Common import DataDirection, persistentSpatialCluster
 from ..Common.Utilities import isPlsinGfx1250Path
 from ..Common.ScaleAlphaVec import scaleAlphaSupportsDeviceScalar
 from ..ExecutionPolicy import hasStaticAssignment, isPersistent, isStreamK
-from ..SolutionStructs.segment_interleave import b_rotate_tile as bRotateTile
+from ..SolutionStructs.segment_interleave import rotate_acc_tile_map as rotateAccTileMap
 from ..KernelWriterModules import accToArchMapper, mapAcctoArchRegs
 
 PLSIN_KEY = "PostLoopStoreInNll"
@@ -250,12 +250,6 @@ def plsinRejectReason(state):
   why = backend.rejectReason(state)
   if why is not None:
     return why
-  if state.get("LDSSegmentARotate"):
-    return "LDSSegmentARotate (A and A+B rotate) is not implemented yet"
-  if state.get("LDSSegmentBRotate"):
-    why = _bRotateRejectReason(state)
-    if why is not None:
-      return why
   if state["StoreRemapVectorWidth"]:
     return "StoreRemapVectorWidth is not supported"
   if state["DirectToVgprA"] or state["DirectToVgprB"]:
@@ -287,18 +281,6 @@ def _persistentRejectReason(state):
     return "PersistentXCCMapping / StreamKXCCMapping is not implemented yet"
   if state.get("DebugStreamK", 0) or state.get("DebugPersistentKernelLoopForever", False):
     return "DebugStreamK / DebugPersistentKernelLoopForever are not supported"
-  return None
-
-
-def _bRotateRejectReason(state):
-  """B-rotate layouts the PLSIN store is validated on: MIWaveGroup [2,2] with an even nV = MIWaveTile[1] /
-  VectorWidthB (MX: nV == 2). The other LDSSegmentBRotate layouts (odd nV, [4,1] / [1,4], MX with nV > 2) are not."""
-  vwb, wt1 = state["VectorWidthB"], state["MIWaveTile"][1]
-  nV = wt1 // vwb if vwb > 0 else 0
-  mx = bool(state["ProblemType"].get("MXBlockA") or state["ProblemType"].get("MXBlockB"))
-  if list(state["MIWaveGroup"]) != [2, 2] or nV % 2 or (mx and nV != 2):
-    return "LDSSegmentBRotate with MIWaveGroup %s, nV %u%s is not implemented yet (validated: [2,2], even nV, MX nV 2)" \
-      % (list(state["MIWaveGroup"]), nV, " (MX)" if mx else "")
   return None
 
 
@@ -660,23 +642,29 @@ def _accTileLayout(kernel):
   return accsPerTile, kernel["MIWaveTile"][0], kernel["MIWaveTile"][1]
 
 
-def _bRotateAcc(kernel, acc):
-  """Accumulator that holds what acc holds after the B-rotate un-swap: SIMD pair 1 holds C column tile j in tile
-  b_rotate_tile(j), the permutation the epilogue un-swap (_bRotateUnswapAcc) undoes."""
+def _rotates(kernel) -> bool:
+  """LDSSegmentARotate / LDSSegmentBRotate: SIMD pair 1 (odd waves) holds some accumulator tiles swapped."""
+  return bool(kernel.get("LDSSegmentARotate") or kernel.get("LDSSegmentBRotate"))
+
+
+def _rotateAcc(kernel, acc):
+  """Accumulator of SIMD pair 1 that holds what acc holds after the epilogue un-swap (_bRotateUnswapAcc): A / B rotate
+  leaves C tile (i, j) in tile rotate_acc_tile_map[(i, j)], the permutation the un-swap undoes."""
   accsPerTile, wt0, _ = _accTileLayout(kernel)
   t, r = divmod(acc, accsPerTile)
   j, i = divmod(t, wt0)
-  return (bRotateTile(kernel, j) * wt0 + i) * accsPerTile + r
+  i1, j1 = rotateAccTileMap(kernel).get((i, j), (i, j))
+  return (j1 * wt0 + i1) * accsPerTile + r
 
 
 def _remapAccReads(kernel, queue):
-  """Point every ValuC source of the alpha / acc-read queue at its B-rotated accumulator."""
+  """Point every ValuC source of the alpha / acc-read queue at its rotated accumulator (SIMD pair 1)."""
   for item in queue.items():
     for it in (item.flatitems() if isinstance(item, Module) else [item]):
       for k, src in enumerate(getattr(it, "srcs", []) or []):
         name = getattr(src, "regName", None)
         if name is not None and name.name == "ValuC":
-          it.setSrc(k, vgpr("ValuC+%u" % _bRotateAcc(kernel, name.getTotalOffsets()), src.regNum))
+          it.setSrc(k, vgpr("ValuC+%u" % _rotateAcc(kernel, name.getTotalOffsets()), src.regNum))
 
 
 def _wmmaAccTilePos(kernel, items):
@@ -724,7 +712,7 @@ def _wmmaStoreOrder(kernel, copy, numElements, gwvw, window, oddWave=False):
     return copy
   acc2arch, arch2acc = accToArchMapper(kernel)
   accsPerTile = _accTileLayout(kernel)[0]
-  accOf = (lambda a: _bRotateAcc(kernel, a)) if oddWave else (lambda a: a)
+  accOf = (lambda a: _rotateAcc(kernel, a)) if oddWave else (lambda a: a)
   wmmas = [it for it in items[idx[0]:idx[-1] + 1] if isinstance(it, _WMMA)]
   tileOf = [it.acc.regName.getTotalOffsets() // accsPerTile for it in wmmas]
   tiles = list(dict.fromkeys(tileOf))  # the loop's order (first appearance)
@@ -778,7 +766,7 @@ def _storeReadyOrder(writer, kernel, elements, gwvw, wmmaPos, oddWave=False):
 
   Nothing assumes a WMMA walk order, SourceSwap or vector width: an element's accumulators come from the
   acc <-> arch map, and wmmaPos says when the copy of the last sub-iteration writes each accumulator tile.
-  oddWave (B-rotate, SIMD pair 1): the stores read the rotated accumulators directly (no un-swap)."""
+  oddWave (A / B rotate, SIMD pair 1): the stores read the rotated accumulators directly (no un-swap)."""
   acc2arch, arch2acc = accToArchMapper(kernel)
   accsPerTile = _accTileLayout(kernel)[0]
   queues = [q for q in (getattr(writer.codes, n, None) for n in ("mulAlphaOther", "mulAlphaMultipleBuffer",
@@ -786,7 +774,7 @@ def _storeReadyOrder(writer, kernel, elements, gwvw, wmmaPos, oddWave=False):
   if oddWave:
     for q in queues:
       _remapAccReads(kernel, q)
-  accOf = (lambda a: _bRotateAcc(kernel, a)) if oddWave else (lambda a: a)
+  accOf = (lambda a: _rotateAcc(kernel, a)) if oddWave else (lambda a: a)
   ready = [max(wmmaPos.get(accOf(arch2acc[k * gwvw + vi]) // accsPerTile, -1) for vi in range(gwvw))
            for k in range(len(elements))]
   # Ties keep the generated order (rows ascending inside a tile).
@@ -956,7 +944,7 @@ _ACC_QUEUES = ("accVgprRead", "accVgprWrite", "mulAlphaMultipleBuffer", "mulAlph
 
 def _plsinPaths(writer, kernel, tPA, tPB, lastSubIter, tag=""):
   """The PLSIN path: store prep, then its own copy of the last sub-iteration with the full-tile beta-0 store; with
-  B-rotate one copy + store per SIMD pair after the one prep (it does not depend on the pair).
+  A / B rotate one copy + store per SIMD pair after the one prep (it does not depend on the pair).
 
   Generated like the OptNLL store, in the GSU == 1 view of the kernel, on copies of the register pools so
   the ordinary path allocates as if this code did not exist. The prep (store sgprs, the SrdD start when the
@@ -1003,10 +991,10 @@ def _plsinPaths(writer, kernel, tPA, tPB, lastSubIter, tag=""):
         return _plsinStore(writer, kernel, tPA, tPB, lastSubIter, None if dead is None else deepcopy(lastSubIter),
                            oddWave)
 
-      if not kernel.get("LDSSegmentBRotate"):
+      if not _rotates(kernel):
         module.add(store(False))
       else:
-        # B-rotate: SIMD pair 1 keeps its accumulators rotated and stores them in another order, so each pair
+        # A / B rotate: SIMD pair 1 keeps its accumulators rotated and stores them in another order, so each pair
         # has its own copy + store (the WMMAs are the same). Pair 1 starts from the state after the prep (the
         # store reorders the prep's acc-read queues in place).
         prepVgprPool = deepcopy(writer.vgprPool)
@@ -1015,7 +1003,8 @@ def _plsinPaths(writer, kernel, tPA, tPB, lastSubIter, tag=""):
         prepVgprs = deepcopy(writer.vgprs)
         prepCodes = {n: deepcopy(getattr(writer.codes, n)) for n in _ACC_QUEUES if hasattr(writer.codes, n)}
         oddLabel = Label(PLSIN_SKIP_LABEL + "_Odd" + tag, "")
-        writer._emitTdmWaveParitySCCAuto(module, kernel, "%s: B-rotate SIMD pair 1 (odd wave)?" % PLSIN_KEY)
+        writer._emitTdmWaveParitySCCAuto(module, kernel, "%s: %s-rotate SIMD pair 1 (odd wave)?"
+                                         % (PLSIN_KEY, "B" if kernel.get("LDSSegmentBRotate") else "A"))
         module.add(SCBranchSCC1(labelName=oddLabel.getLabelName(), comment="odd wave: rotated accumulators"))
         evenStore = store(False)
         module.add(evenStore)

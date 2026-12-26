@@ -399,7 +399,7 @@ def emitTDMStoreSetup(gwb, keepFence=False) -> Module:
   tile is written; in-flight tensor_load_to_lds are drained first when A or B is loaded with them. On ISA 12.5
   (isLdsNoopAtomicIsa) a block that loads C runs the LDS no-op atomic (_cLoadNoopAtomic) before the fence.
   keepFence: the barrier planner cannot see the LDS reads in front of it (the HalfPLR PLSIN path, whose copy of
-  the loop StinkyTofu adds later), or would place it once in front of the B-rotate even / odd split and then again in
+  the loop StinkyTofu adds later), or would place it once in front of the A / B rotate even / odd split and then again in
   the odd arm, so the barrier is marked for it to keep (one in each arm). It has no memory token: StinkyTofu then
   drains every DS and tensor op in flight in front of it, the copy's local reads included.
   """
@@ -439,7 +439,7 @@ def _tdmStoreLdsBaseAddress(kw, kernel, base, tmpSgpr) -> Module:
 
 def emitTDMStorePlsinPrep(kw, kernel):
   """PostLoopStoreInNll: the parts of the D store that read no accumulator, computed once in the PLSIN path's store prep
-  (in front of the B-rotate split) instead of in each store: this thread's address in the staged tile and the
+  (in front of the A / B rotate split) instead of in each store: this thread's address in the staged tile and the
   descriptor, which the store's flush otherwise builds after the last WMMA. Needs SrdD and the store coordinates.
   The registers come from the pools and stay checked out until the PLSIN path ends. Returns (code, registers)."""
   from .TensorDataMover import TensorDataMoverStore
@@ -786,10 +786,10 @@ def emitTDMStoreFlush(gwb) -> Module:
         _tdmStoreDescriptor(kw, gwb.kernel, module, tdm, group0.idx, group1.idx, tmp, "D")
       module.add(SWaitCnt(dscnt=0, comment="staging stores and the no-op atomic done" if noopAtomic
                           else "staging stores done"))
-      # The PLSIN store of a B-rotate kernel stages and stores inside the even / odd wave split, where the planner
+      # The PLSIN store of an A / B rotate kernel stages and stores inside the even / odd wave split, where the planner
       # cannot rebuild this barrier: it is kept, and both arms hold one.
       comment = "every wave has staged its part of the tile"
-      keep = kw.states.plsinTdmSetup is not None and gwb.kernel["LDSSegmentBRotate"]
+      keep = kw.states.plsinTdmSetup is not None and bool(gwb.kernel.get("LDSSegmentARotate") or gwb.kernel.get("LDSSegmentBRotate"))
       module.add(kw._syncThreads(gwb.kernel, "%s: %s" % (PLSIN_KEPT_BARRIER, comment) if keep else comment))
       module.add(_skipTest(gwb, sizeJ, tmp))
       module.add(SCBranchSCC1(labelName=skipStore.getLabelName(), comment="skip the store"))

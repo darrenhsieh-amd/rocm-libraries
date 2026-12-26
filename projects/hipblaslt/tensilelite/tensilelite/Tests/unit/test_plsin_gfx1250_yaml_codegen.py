@@ -58,11 +58,11 @@ def _storeEnd(source, start):
 
 def _plsinStores(kernel, source):
   """(split, pair, store code) of every PLSIN store. Each split (ordinary NLL / HalfPLR "", OptNLL "_Opt") has one store
-  prep; with B-rotate it is followed by the SIMD pair branch, and pair 1's store starts at its own label."""
+  prep; with A / B rotate it is followed by the SIMD pair branch, and pair 1's store starts at its own label."""
   stores = []
   for opt in ("", "_Opt") if "label_Summation_End_PostLoopStore_Opt:" in source else ("",):
     starts = [("", "label_Summation_End_PostLoopStore%s:" % opt)]
-    if kernel["LDSSegmentBRotate"]:
+    if kernel["LDSSegmentARotate"] or kernel["LDSSegmentBRotate"]:
       starts.append(("_Odd", "label_PostLoopStore_End_Odd%s:" % opt))
     for pair, label in starts:
       start = source.index(label) + len(label)
@@ -90,7 +90,7 @@ def _checkPlsinStores(kernel, name, source):
 def test_every_plsin_gfx1250_configuration_generates(config, index):
   """A benchmark run drops a configuration the solution checks reject or whose PLSIN key is turned off without failing,
   so here every configuration of the group gives a PostLoopStoreInNll solution no other configuration gives, and every
-  kernel generates without an error code and contains the PLSIN path. With B-rotate one store prep is followed by one
+  kernel generates without an error code and contains the PLSIN path. With A / B rotate one store prep is followed by one
   copy + store per SIMD pair. The PLSIN store has no alpha multiply (_checkPlsinStores)."""
   kernels, results = _emit(config, index)
   for (name, source, error), kernel in zip(results, kernels):
@@ -102,7 +102,7 @@ def test_every_plsin_gfx1250_configuration_generates(config, index):
       _checkSingleStep(kernel, (config, index, name), source, required=config == "plsin_gfx1250.yaml")
     # the TDM store bounds the D store to D per tile, so edge tiles take the PLSIN path too
     assert kernel["TDMStoreInst"] and not _EDGE_TERM.findall(source), (config, index, name)
-    if kernel["LDSSegmentBRotate"]:
+    if kernel["LDSSegmentARotate"] or kernel["LDSSegmentBRotate"]:
       # one store prep per split, in front of the SIMD pair branch
       assert "label_Summation_End_PostLoopStore_Odd" not in source, (config, index, name)
       for opt in ("", "_Opt") if "label_Summation_End_PostLoopStore_Opt:" in source else ("",):
@@ -165,7 +165,7 @@ def _checkStreamK(kernel, name, source):
       assert "fail unless the last part of the tile" in okCode and "counterL<=plsinExit" in okCode, (name, label)
     # HalfPLR: no phantom term (the cluster leaves the loop together); the flush skips the phantom peer's store instead
     assert ("phantom tile?" in source[okStart - 400:okStart]) == (cluster and not halfPlr), (name, label)
-    # the split up to its end label (HalfPLR: up to the next loop copy's block): one store, or with B-rotate one per
+    # the split up to its end label (HalfPLR: up to the next loop copy's block): one store, or with A / B rotate one per
     # SIMD pair, each with its own long branch
     ends = [source.find("label_PostLoopStore_End%s:" % tag, start)]
     if halfPlr:  # the copies' blocks share the end label; a block ends where the next one starts
@@ -189,7 +189,7 @@ def test_plsin_gfx1250_long_branches(monkeypatch, config, index):
   kernels, results = _emit(config, index)
   for (name, source, error), kernel in zip(results, kernels):
     assert error == 0 and "label_Summation_End_PostLoopStore" in source, (name, error)
-    # (B-rotate's branch to the odd-wave copy spans one PLSIN path only and stays short)
+    # (the A / B rotate branch to the odd-wave copy spans one PLSIN path only and stays short)
     assert not re.search(r"s_cbranch_scc[01] label_PostLoopStore_End(_Opt)?\s", source), name
     if kernel["HalfPLR"]:
       # the loop exits cannot reach the blocks either: the dispatch at LoopEndL picks the block

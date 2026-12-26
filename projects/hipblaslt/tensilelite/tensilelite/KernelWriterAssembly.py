@@ -115,7 +115,7 @@ from .Components.TDMStoreInst import storeRemapVectorWidth, tdmStoreBlocks, tdmS
 from .SolutionStructs import isPackedIndex
 from .SolutionStructs.segment_interleave import a_rotate_mid_group as segARotateMidGroup, \
     b_rotate_mid_group as segBRotateMidGroup, \
-  b_rotate_col_bytes as segBRotateColBytes, b_rotate_tile_swaps as segBRotateTileSwaps
+  b_rotate_col_bytes as segBRotateColBytes, rotate_acc_swaps as segRotateAccSwaps
 from .AsmStoreState import StoreState, VectorDataTypes
 from .Activation import ActivationType
 from .CustomKernels import isCustomKernelConfig, getCustomKernelSource
@@ -13774,102 +13774,24 @@ class KernelWriterAssembly(KernelWriter):
   # End Summation
   ##############################################################################
   def _bRotateUnswapAcc(self, kernel):
-    """LDSSegmentBRotate: SIMD pair 1 read B tile j from tile (j + WT1/2) mod WT1, so its
-    accumulator tile (i, j) holds C(i, rot(j)). Swap the two B halves back before the epilogue."""
+    """LDSSegmentARotate / LDSSegmentBRotate: SIMD pair 1 read its A / B tiles rotated, so some of its accumulator tiles
+    hold another tile's C (segRotateAccSwaps). Swap them back before the epilogue."""
     module = Module("bRotateUnswapAcc")
     wt0, wt1 = kernel["MIWaveTile"][0], kernel["MIWaveTile"][1]
     accsPerTile = kernel["MatrixInstM"] * kernel["MatrixInstN"] * kernel["MatrixInstB"] \
                   // kernel["WavefrontSize"] * kernel["MIRegPerOut"]
-    midGroup = segBRotateMidGroup(kernel)
-    if not kernel.get("LDSSegmentBRotate"):
-      assert accsPerTile * wt0 * wt1 == self.states.c.numVgprValu, "LDSSegmentARotate: unexpected accumulator layout"
-      midA = segARotateMidGroup(kernel)
-      vwa = kernel["VectorWidthA"]
-      assert midA or wt0 % 2 == 0, "LDSSegmentARotate: unexpected accumulator layout"
-      shift = (midA + 1) * vwa if midA else wt0 // 2
-      numSwap = midA * vwa if midA else wt0 // 2
-      skip = Label(self.labels.getUniqueNamePrefix("ARotate_Unswap_End"), "")
-      self._emitTdmWaveParitySCCAuto(module, kernel, "A-rotate: SIMD pair 1 (odd wave)?")
-      module.add(SCBranchSCC0(labelName=skip.getLabelName(), comment="pair 0: accumulators already in order"))
-      for j in range(wt1):
-        for i in range(numSwap):
-          a = (j * wt0 + i) * accsPerTile
-          b = (j * wt0 + i + shift) * accsPerTile
-          for r in range(accsPerTile):
-            module.add(VSwapB32(dst=vgpr("ValuC+%u" % (a + r)), src=vgpr("ValuC+%u" % (b + r)), \
-                                comment="A-rotate: acc(%u,%u) <-> acc(%u,%u)" % (i, j, i + shift, j) if r == 0 else ""))
-      module.add(skip)
-      return module
-    assert (wt1 % 2 == 0 or midGroup) and accsPerTile * wt0 * wt1 == self.states.c.numVgprValu, \
-      "LDSSegmentBRotate: unexpected accumulator layout"
-    skip = Label(self.labels.getUniqueNamePrefix("BRotate_Unswap_End"), "")
-    self._emitTdmWaveParitySCCAuto(module, kernel, "B-rotate: SIMD pair 1 (odd wave)?")
+    rotate = "B" if kernel.get("LDSSegmentBRotate") else "A"
+    assert accsPerTile * wt0 * wt1 == self.states.c.numVgprValu, "LDSSegment%sRotate: unexpected accumulator layout" % rotate
+    swaps = segRotateAccSwaps(kernel)
+    skip = Label(self.labels.getUniqueNamePrefix("%sRotate_Unswap_End" % rotate), "")
+    self._emitTdmWaveParitySCCAuto(module, kernel, "%s-rotate: SIMD pair 1 (odd wave)?" % rotate)
     module.add(SCBranchSCC0(labelName=skip.getLabelName(), comment="pair 0: accumulators already in order"))
-    if kernel.get("LDSSegmentARotate"):
-      midA = segARotateMidGroup(kernel)
-      if midA:
-        assert not midGroup and wt1 % 2 == 0, "LDSSegmentARotate: unexpected accumulator layout"
-        vwa = kernel["VectorWidthA"]
-        shift = (midA + 1) * vwa
-
-        def permA(i):
-          v = i // vwa
-          return i + shift if v < midA else i - shift if v > midA else i
-
-        h1 = wt1 // 2
-        for j in range(wt1):
-          for i in range(wt0):
-            i1, j1 = permA(i), (j + h1) % wt1
-            a = (j * wt0 + i) * accsPerTile
-            b = (j1 * wt0 + i1) * accsPerTile
-            if a >= b:
-              continue
-            for r in range(accsPerTile):
-              module.add(VSwapB32(dst=vgpr("ValuC+%u" % (a + r)), src=vgpr("ValuC+%u" % (b + r)), \
-                                  comment="A+B-rotate: acc(%u,%u) <-> acc(%u,%u)" % (i, j, i1, j1) if r == 0 else ""))
-        module.add(skip)
-        return module
-      if midGroup:
-        assert wt0 % 2 == 0, "LDSSegmentARotate: unexpected accumulator layout"
-        vwb = kernel["VectorWidthB"]
-        shiftB = (midGroup + 1) * vwb
-        h0 = wt0 // 2
-
-        def permBMid(j):
-          v = j // vwb
-          return j + shiftB if v < midGroup else j - shiftB if v > midGroup else j
-
-        for j in range(wt1):
-          for i in range(wt0):
-            i1, j1 = (i + h0) % wt0, permBMid(j)
-            a = (j * wt0 + i) * accsPerTile
-            b = (j1 * wt0 + i1) * accsPerTile
-            if a >= b:
-              continue
-            for r in range(accsPerTile):
-              module.add(VSwapB32(dst=vgpr("ValuC+%u" % (a + r)), src=vgpr("ValuC+%u" % (b + r)), \
-                                  comment="A+B-rotate: acc(%u,%u) <-> acc(%u,%u)" % (i, j, i1, j1) if r == 0 else ""))
-        module.add(skip)
-        return module
-      assert wt0 % 2 == 0 and wt1 % 2 == 0, "LDSSegmentARotate: unexpected accumulator layout"
-      h0, h1 = wt0 // 2, wt1 // 2
-      for j in range(h1):
-        for i in range(h0):
-          for (i0, j0, i1, j1) in ((i, j, i + h0, j + h1), (i, j + h1, i + h0, j)):
-            a = (j0 * wt0 + i0) * accsPerTile
-            b = (j1 * wt0 + i1) * accsPerTile
-            for r in range(accsPerTile):
-              module.add(VSwapB32(dst=vgpr("ValuC+%u" % (a + r)), src=vgpr("ValuC+%u" % (b + r)), \
-                                  comment="A+B-rotate: acc(%u,%u) <-> acc(%u,%u)" % (i0, j0, i1, j1) if r == 0 else ""))
-      module.add(skip)
-      return module
-    for j, k in segBRotateTileSwaps(kernel):
-      for i in range(wt0):
-        a = (j * wt0 + i) * accsPerTile
-        b = (k * wt0 + i) * accsPerTile
-        for r in range(accsPerTile):
-          module.add(VSwapB32(dst=vgpr("ValuC+%u" % (a + r)), src=vgpr("ValuC+%u" % (b + r)), \
-                              comment="B-rotate: acc(%u,%u) <-> acc(%u,%u)" % (i, j, i, k) if r == 0 else ""))
+    for kind, (i0, j0), (i1, j1) in swaps:
+      a = (j0 * wt0 + i0) * accsPerTile
+      b = (j1 * wt0 + i1) * accsPerTile
+      for r in range(accsPerTile):
+        module.add(VSwapB32(dst=vgpr("ValuC+%u" % (a + r)), src=vgpr("ValuC+%u" % (b + r)), \
+                            comment="%s: acc(%u,%u) <-> acc(%u,%u)" % (kind, i0, j0, i1, j1) if r == 0 else ""))
     module.add(skip)
     return module
 

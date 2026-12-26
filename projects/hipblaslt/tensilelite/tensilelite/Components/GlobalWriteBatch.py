@@ -1373,7 +1373,8 @@ class GlobalWriteBatchWriter:
     if self.tdmStoreLdsBase is not None and self.batchIdx == 0:
       # PostLoopStoreInNll places the setup itself, in front of the interleaved sub-iteration.
       plsinSetup = getattr(self.parentWriter.states, "plsinTdmSetup", None)
-      keepFence = plsinSetup is not None and bool(self.kernel["HalfPLR"] or self.kernel["LDSSegmentBRotate"])
+      keepFence = plsinSetup is not None and bool(self.kernel["HalfPLR"] or self.kernel.get("LDSSegmentARotate")
+                                                     or self.kernel.get("LDSSegmentBRotate"))
       (plsinSetup if plsinSetup is not None else module).add(emitTDMStoreSetup(self, keepFence=keepFence))
       if self.tdmStoreLoadC:
         module.add(emitTDMStoreLoadC(self))

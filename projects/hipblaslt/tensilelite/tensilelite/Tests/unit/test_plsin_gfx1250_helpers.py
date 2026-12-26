@@ -1,7 +1,7 @@
 # Copyright Advanced Micro Devices, Inc., or its affiliates.
 # SPDX-License-Identifier: MIT
 """PostLoopStoreInNll placement helpers on their own (no kernel): stores per WMMA, the store window, where _interleaveStores puts
-the store units, the B-rotate accumulator map, the alpha == 1 test in front of the two PLSIN stores, and which loop exits
+the store units, the A / B rotate accumulator map, the alpha == 1 test in front of the two PLSIN stores, and which loop exits
 HalfPLR retargets to the PLSIN blocks."""
 import pytest
 
@@ -11,9 +11,9 @@ from types import SimpleNamespace
 from rocisa.code import Label, Module
 from rocisa.instruction import SCBranchSCC0, SCBranchSCC1, SNop
 
-from tensilelite.Components.PostLoopStoreInNll import _alphaIsOne, _bRotateAcc, _placeUnits, _plsinDirectExits, _plsinWindow, \
-  plsinStoresPerWmma
-from tensilelite.SolutionStructs.segment_interleave import b_rotate_tile_swaps
+from tensilelite.Components.PostLoopStoreInNll import _alphaIsOne, _placeUnits, _plsinDirectExits, _plsinWindow, \
+  _rotateAcc, plsinStoresPerWmma
+from tensilelite.SolutionStructs.segment_interleave import rotate_acc_swaps, rotate_acc_tile_map
 
 pytestmark = pytest.mark.unit
 
@@ -57,22 +57,53 @@ def test_b_rotate_acc_maps_half_a_wave_tile():
             "MIWaveGroup": [2, 2], "VectorWidthB": 1, "LDSSegmentBRotate": 1}
   accsPerTile = 8
   # Tile (i, j) -> (i, (j + 2) % 4); the offset inside the tile is kept.
-  assert _bRotateAcc(kernel, 0) == (2 * 8 + 0) * accsPerTile
-  assert _bRotateAcc(kernel, (3 * 8 + 5) * accsPerTile + 7) == (1 * 8 + 5) * accsPerTile + 7
+  assert _rotateAcc(kernel, 0) == (2 * 8 + 0) * accsPerTile
+  assert _rotateAcc(kernel, (3 * 8 + 5) * accsPerTile + 7) == (1 * 8 + 5) * accsPerTile + 7
   # Rotating twice by half the wave tile is the identity.
   for acc in range(0, 8 * 4 * accsPerTile, 5):
-    assert _bRotateAcc(kernel, _bRotateAcc(kernel, acc)) == acc
+    assert _rotateAcc(kernel, _rotateAcc(kernel, acc)) == acc
 
 
 def test_b_rotate_acc_follows_the_epilogue_unswap():
-  # One permutation for the PLSIN store and the epilogue un-swap (b_rotate_tile_swaps): odd nV = 3 swaps tile
+  # One permutation for the PLSIN store and the epilogue un-swap (rotate_acc_swaps): odd nV = 3 swaps tile
   # columns 0 and 2 and keeps the middle one.
   kernel = {"MatrixInstM": 16, "MatrixInstN": 16, "MatrixInstB": 1, "WavefrontSize": 32, "MIWaveTile": [4, 3],
             "MIWaveGroup": [2, 2], "VectorWidthB": 1, "LDSSegmentBRotate": 1}
-  assert b_rotate_tile_swaps(kernel) == [(0, 2)]
+  assert rotate_acc_swaps(kernel) == [("B-rotate", (i, 0), (i, 2)) for i in range(4)]
   accsPerTile = 8
   for j, k in ((0, 2), (1, 1), (2, 0)):
-    assert _bRotateAcc(kernel, (j * 4 + 3) * accsPerTile + 5) == (k * 4 + 3) * accsPerTile + 5
+    assert _rotateAcc(kernel, (j * 4 + 3) * accsPerTile + 5) == (k * 4 + 3) * accsPerTile + 5
+
+
+_ROTATE_BASE = {"MatrixInstM": 16, "MatrixInstN": 16, "MatrixInstB": 1, "WavefrontSize": 32, "MIWaveGroup": [1, 4],
+                "VectorWidthA": 1, "VectorWidthB": 1, "LDSSegmentARotate": 1, "LDSSegmentBRotate": 0}
+
+
+@pytest.mark.parametrize("state, pairs", [
+  # A only: pair 1 holds A row tile i in i + WT0/2.
+  ({"MIWaveTile": [4, 2]}, {((0, 0), (2, 0)), ((1, 0), (3, 0)), ((0, 1), (2, 1)), ((1, 1), (3, 1))}),
+  # A only, odd nA = 3: the middle A group stays.
+  ({"MIWaveTile": [3, 1]}, {((0, 0), (2, 0))}),
+  # A + B: both halves, along both diagonals.
+  ({"MIWaveTile": [2, 2], "LDSSegmentBRotate": 1}, {((0, 0), (1, 1)), ((0, 1), (1, 0))}),
+  # A + B, odd nA = 3: A groups 0 and 2 swap, the middle one stays; B by half.
+  ({"MIWaveTile": [3, 2], "LDSSegmentBRotate": 1}, {((0, 0), (2, 1)), ((1, 0), (1, 1)), ((2, 0), (0, 1))}),
+  # A + B, odd nB = 3: A by half; B groups 0 and 2 swap, the middle one stays.
+  ({"MIWaveTile": [2, 3], "LDSSegmentBRotate": 1}, {((0, 0), (1, 2)), ((1, 0), (0, 2)), ((0, 1), (1, 1))}),
+], ids=["a_even", "a_odd", "ab_even", "ab_odd_a", "ab_odd_b"])
+def test_rotate_acc_swaps_a_and_a_plus_b(state, pairs):
+  """A-only and A+B rotate: the tile pairs the epilogue un-swap swaps back, each tile at most once, and the PLSIN store of
+  SIMD pair 1 reads C tile (i, j) from its partner."""
+  kernel = dict(_ROTATE_BASE, **state)
+  swaps = rotate_acc_swaps(kernel)
+  assert {(a, b) for _, a, b in swaps} == pairs
+  assert {kind for kind, _, _ in swaps} == {"A+B-rotate" if kernel["LDSSegmentBRotate"] else "A-rotate"}
+  tileMap = rotate_acc_tile_map(kernel)
+  accsPerTile, wt0 = 8, kernel["MIWaveTile"][0]
+  for (i, j), (i1, j1) in tileMap.items():
+    assert _rotateAcc(kernel, (j * wt0 + i) * accsPerTile + 3) == (j1 * wt0 + i1) * accsPerTile + 3
+  for acc in range(0, wt0 * kernel["MIWaveTile"][1] * accsPerTile):
+    assert _rotateAcc(kernel, _rotateAcc(kernel, acc)) == acc
 
 
 @pytest.mark.parametrize("compute, hpa, streamK, code", [

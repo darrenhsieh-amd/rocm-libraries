@@ -318,22 +318,6 @@ def b_rotate_mid_group(state):
 def b_rotate_mid_half_cols(state):
     return state["MatrixInstN"] * state.get("MatrixInstBN", 1) * state["VectorWidthB"] * state["MIWaveGroup"][1] // 2
 
-def b_rotate_tile_swaps(state):
-    """LDSSegmentBRotate: the accumulator tile columns SIMD pair 1 holds swapped, [(j, j')]: its tile (i, j) holds
-    C(i, j') and its tile (i, j') holds C(i, j). The middle group of an odd nV is not rotated."""
-    wt1, vwb = state["MIWaveTile"][1], state["VectorWidthB"]
-    mid = b_rotate_mid_group(state)
-    numSwap = mid * vwb if mid else wt1 // 2
-    half = (mid + 1) * vwb if mid else wt1 // 2
-    return [(j, j + half) for j in range(numSwap)]
-
-def b_rotate_tile(state, j):
-    """The accumulator tile column of SIMD pair 1 that holds C column tile j (b_rotate_tile_swaps)."""
-    for a, b in b_rotate_tile_swaps(state):
-        if j in (a, b):
-            return b if j == a else a
-    return j
-
 def b_rotate_col_bytes(state, cols):
     bpe = _bpe(state, "B")
     blk, pad = state["LdsBlockSizePerPadB"], state["LdsPadB"]
@@ -571,6 +555,69 @@ def a_rotate_mid_group(state):
         return 0
     nA = wt // vw
     return nA // 2 if nA % 2 == 1 and nA >= 3 else 0
+
+
+def rotate_acc_swaps(state):
+    """LDSSegmentARotate / LDSSegmentBRotate: the accumulator tiles SIMD pair 1 holds swapped, [(kind, (i, j), (i', j'))]:
+    its tile (i, j) holds C(i', j') and its tile (i', j') holds C(i, j); every other tile holds its own. The one source of
+    the permutation: the epilogue un-swap (KernelWriterAssembly._bRotateUnswapAcc) swaps the pairs back in this order,
+    and the PostLoopStoreInNll store of pair 1 reads its accumulators where they are (rotate_acc_tile_map)."""
+    wt0, wt1 = state["MIWaveTile"][0], state["MIWaveTile"][1]
+    midB = b_rotate_mid_group(state)
+    if not state.get("LDSSegmentBRotate"):
+        if not state.get("LDSSegmentARotate"):
+            return []
+        midA = a_rotate_mid_group(state)
+        assert midA or wt0 % 2 == 0, "LDSSegmentARotate: unexpected accumulator layout"
+        vwa = state["VectorWidthA"]
+        shift = (midA + 1) * vwa if midA else wt0 // 2
+        numSwap = midA * vwa if midA else wt0 // 2
+        return [("A-rotate", (i, j), (i + shift, j)) for j in range(wt1) for i in range(numSwap)]
+    assert wt1 % 2 == 0 or midB, "LDSSegmentBRotate: unexpected accumulator layout"
+    if state.get("LDSSegmentARotate"):
+        midA = a_rotate_mid_group(state)
+        if midA:
+            assert not midB and wt1 % 2 == 0, "LDSSegmentARotate: unexpected accumulator layout"
+            vwa = state["VectorWidthA"]
+            shift = (midA + 1) * vwa
+
+            def permA(i):
+                v = i // vwa
+                return i + shift if v < midA else i - shift if v > midA else i
+
+            h1 = wt1 // 2
+            pairs = [((i, j), (permA(i), (j + h1) % wt1)) for j in range(wt1) for i in range(wt0)]
+        elif midB:
+            assert wt0 % 2 == 0, "LDSSegmentARotate: unexpected accumulator layout"
+            vwb = state["VectorWidthB"]
+            shiftB = (midB + 1) * vwb
+            h0 = wt0 // 2
+
+            def permBMid(j):
+                v = j // vwb
+                return j + shiftB if v < midB else j - shiftB if v > midB else j
+
+            pairs = [((i, j), ((i + h0) % wt0, permBMid(j))) for j in range(wt1) for i in range(wt0)]
+        else:
+            assert wt0 % 2 == 0 and wt1 % 2 == 0, "LDSSegmentARotate: unexpected accumulator layout"
+            h0, h1 = wt0 // 2, wt1 // 2
+            return [("A+B-rotate", (i0, j0), (i1, j1)) for j in range(h1) for i in range(h0)
+                    for (i0, j0, i1, j1) in ((i, j, i + h0, j + h1), (i, j + h1, i + h0, j))]
+        # each pair once, from its lower accumulator
+        return [("A+B-rotate", a, b) for a, b in pairs if a[1] * wt0 + a[0] < b[1] * wt0 + b[0]]
+    vwb = state["VectorWidthB"]
+    numSwap = midB * vwb if midB else wt1 // 2
+    half = (midB + 1) * vwb if midB else wt1 // 2
+    return [("B-rotate", (i, j), (i, j + half)) for j in range(numSwap) for i in range(wt0)]
+
+
+def rotate_acc_tile_map(state):
+    """{(i, j): (i', j')} for every tile rotate_acc_swaps swaps: SIMD pair 1 holds C tile (i, j) in its tile (i', j')."""
+    m = {}
+    for _, a, b in rotate_acc_swaps(state):
+        assert a not in m and b not in m, "rotate: tile swapped twice"
+        m[a], m[b] = b, a
+    return m
 
 
 def _rotate_tag(state):
