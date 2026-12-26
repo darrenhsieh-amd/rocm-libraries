@@ -8902,6 +8902,10 @@ class KernelWriter(PersistentKernelState, StreamKKernelState, metaclass=abc.ABCM
       # kernels; the rest follow SwPrefetchTwoStageNonPlsin.
       stinky_module_options["SwPrefetchTwoStage"] = bool(kernel.get(PLSIN_KEY)) \
         or bool(globalParameters.get("SwPrefetchTwoStageNonPlsin", False))
+      # Its stage one: a decision tree in the prologue fetching the head of each node the tile will run
+      # ("window": at the first data wait before the main loop, "early": as early as it can decide the same).
+      stinky_module_options["SwPrefetchStageOne"] = \
+        {"off": 0, "window": 1, "early": 2}[globalParameters.get("SwPrefetchStageOne", "early")]
       # Prefetch lead before its tensor_load, in WMMA windows. With HalfPLR the loop body holds
       # three TDM stages: measured best ~25 when A is sub-byte and ~30 otherwise on gfx1250
       # MAF (it was 40 while the hazard model delayed each prefetch by about 5 windows).
