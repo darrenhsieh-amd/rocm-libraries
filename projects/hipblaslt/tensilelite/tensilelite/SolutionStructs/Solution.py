@@ -106,6 +106,7 @@ from ..Toolchain.Component import Assembler
 from ..Components.CustomSchedule import hasCustomSchedule
 
 from ..Component import TensorDataMover
+from ..Components.PostLoopStoreInNll import assignPlsin
 from ..Components.TDMStoreInst import tdmStoreLdsBytes, tdmStoreLdsPads, tdmStoreRejectReason, tdmStoreVectorRejectReason
 from ..Components.TensorDataMover import TensorDataMoverLoad
 from ..GirContract import girFrameSupports
@@ -116,7 +117,7 @@ from .Validators.TDMSplit import duSplitQuantumRejection, fusedRegionRejection, 
 from .Validators.MXScaleFormat import validateHostPreSwizzle128x4, validateMXScaleFormatCombination
 from .Validators.Subtile import (subtileStackForTLU1, subtileTLU1StackReason,
                                  validateSubtileGRKPartition)
-from ..Common.Utilities import complexWmmaSplitSupported, isMxf4SubtilePath, isSubtileSwizzledTensor, plsinFp8Operand, plsinStoreDataTypes, swizzleTensorMaxDepthU, SWIZZLE_BLOCK_ROWS
+from ..Common.Utilities import complexWmmaSplitSupported, isMxf4SubtilePath, isPlsinOn, isSubtileSwizzledTensor, supportsPlsin, plsinFp8Operand, plsinStoreDataTypes, swizzleTensorMaxDepthU, SWIZZLE_BLOCK_ROWS
 
 
 def _splitVectorWidthCap(state, tc):
@@ -783,7 +784,10 @@ def _supportPureGemmArgBit(state):
     return False
   if not state["InternalSupportParams"].get("UseUniversalArgs", True):
     return False
-  if state.get("UseSubtileImpl") or state.get("PostLoopStoreInNll") or state["StoreRemapVectorWidth"]:
+  # PostLoopStoreInNll is read before it resolves (-1 / True are both true here); gfx1250's PLSIN store keeps the
+  # ordinary path, which can take the bit.
+  plsinStore = state.get("PostLoopStoreInNll") and not isPlsinOn(state)
+  if state.get("UseSubtileImpl") or plsinStore or state["StoreRemapVectorWidth"]:
     return False
   if state["AdaptiveGemmGSUA"] or state.get("_GlobalAccumulation") == "MultipleBufferSingleKernel":
     return False
@@ -3353,11 +3357,16 @@ class Solution(collections.abc.Mapping):
   # function of the solution alone rather than of how it was loaded.
   @staticmethod
   def assignPostLoopStoreInNll(state):
-    # Absent on solutions tuned before PLSIN existed. Defaulting True is safe
-    # because the gate only ever auto-disables: anything ineligible is turned
-    # back off below.
-    if "PostLoopStoreInNll" not in state:
-      state["PostLoopStoreInNll"] = True
+    # -1 (the default) and an absent key (solutions tuned before PLSIN existed) mean auto.
+    value = state.get("PostLoopStoreInNll", -1)
+    if supportsPlsin(tuple(state.get("ISA", ()))):
+      # gfx1250 has its own PLSIN store (Components/PostLoopStoreInNll/): on only when asked for (True). Its
+      # gates read the final NLL and store shape, so they run at the end of the derivation (assignPlsin).
+      state["PostLoopStoreInNll"] = value == 1
+      return
+    # Elsewhere auto means on where eligible. That is safe because the gate only
+    # ever auto-disables: anything ineligible is turned back off below.
+    state["PostLoopStoreInNll"] = True if value == -1 else bool(value)
 
     # The fused post-loop store has no peer D store (OutputPeerD adds it to the regular epilogue).
     if state["ProblemType"].get("OutputPeerD", False):
@@ -3661,6 +3670,9 @@ class Solution(collections.abc.Mapping):
           state, splitGSU, True, printIndexAssignmentInfo, isaInfoMap,
           rocmVersion, dcpAutoSkip=attempt)
         state.pop(Solution.DCP_LDS_CAPACITY_REFUSED, None)
+      # After every early return of the derivation: the gate reads the final NLL and store shape.
+      if state.get("Valid", True):
+        assignPlsin(state, reject, printRejectionReason)
       return
 
     if deriveLoopModelParameters(state, printRejectionReason, isaInfoMap, dcpAutoSkip):

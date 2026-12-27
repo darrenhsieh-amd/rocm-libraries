@@ -744,6 +744,10 @@ inline std::map<std::string, int> initArchCaps(const IsaVersion& isaVersion)
     // assignPostLoopStoreInNll.
     rv["SupportsSubtilePairedStore"]  = isaVersion[0] == 9 && isaVersion[1] == 5;
 
+    // The PostLoopStoreInNll store of the non-subtile kernels (Components/PostLoopStoreInNll/: D
+    // stored by the last k step's WMMAs) is built and validated on gfx1250 only. Exact (12,5,0).
+    rv["SupportsPostLoopStoreInNll"]  = isaVersion[0] == 12 && isaVersion[1] == 5 && isaVersion[2] == 0;
+
     // Bucket-A (reject-guard) problem-shape capabilities. gfx1250 (12,5) is the lone exception for
     // each -- its TDM kernel / kernarg-loader / conversion helpers cannot express these shapes --
     // so the caps are True everywhere else (negative-polarity, like MTypeNC below). Solution.py's

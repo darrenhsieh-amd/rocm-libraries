@@ -39,6 +39,7 @@ from typing import Sequence, Tuple, Optional
 
 from .. import __version__
 
+import rocisa
 from rocisa import rocIsa
 
 import pickle
@@ -282,6 +283,30 @@ def isPlsinSubtilePath(kernel) -> bool:
             and plsinStoreDataTypes(kernel)
     except (KeyError, TypeError, AttributeError):
         return False
+
+
+@functools.lru_cache(maxsize=None)
+def supportsPlsin(isa) -> bool:
+    """The ISA has the PostLoopStoreInNll store of Components/PostLoopStoreInNll/ (archCap SupportsPostLoopStoreInNll)."""
+    return len(isa) == 3 and bool(rocisa.archCapsForIsa(tuple(isa)).get("SupportsPostLoopStoreInNll"))
+
+
+def isPlsinOn(kernel) -> bool:
+    """The PostLoopStoreInNll store of Components/PostLoopStoreInNll/ is on: the ISA has it (supportsPlsin), the
+    kernel is not a subtile kernel (those have their own store: isPlsinSubtileOn), and the key resolved True (-1, the
+    default, resolves False there). Read during derivation too, so it tolerates a partial state like
+    isPlsinSubtilePath."""
+    try:
+        return supportsPlsin(tuple(kernel["ISA"])) and not kernel.get("UseSubtileImpl") \
+            and kernel.get("PostLoopStoreInNll", -1) == 1
+    except (KeyError, TypeError, AttributeError):
+        return False
+
+
+def isPlsinSubtileOn(kernel) -> bool:
+    """The subtile kernels' fused PostLoopStoreInNll store is on (Components/Subtile; isPlsinSubtilePath is its scope).
+    Reads the resolved key: emit time only."""
+    return bool(kernel["PostLoopStoreInNll"]) and bool(kernel["UseSubtileImpl"])
 
 
 def isSubtileSwizzledTensor(kernel) -> bool:

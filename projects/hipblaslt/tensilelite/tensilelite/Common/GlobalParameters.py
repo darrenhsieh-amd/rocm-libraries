@@ -21,7 +21,6 @@
 # SOFTWARE.
 #
 ################################################################################
-
 import itertools
 import os.path
 import subprocess
@@ -30,7 +29,6 @@ from collections import OrderedDict
 from contextlib import contextmanager
 from copy import deepcopy
 from typing import Dict
-
 from .. import __version__
 from ..Toolchain.Component import get_rocm_version
 
@@ -461,6 +459,8 @@ globalParameters["StinkyTofuPrintAfterPass"] = ""
 # Unmatched pass names are silently ignored
 globalParameters["StinkyTofuDebugPass"] = ""
 
+
+
 # Before/after instruction-order JSON for tools/stinkytofu-analysis (empty = disabled).
 # When set, PassManager records snapshots for passes listed in StinkyTofuDebugPass
 # (defaults to StinkyDAGSchedulerPass only when StinkyTofuDebugPass is empty).
@@ -767,7 +767,7 @@ defaultBenchmarkCommonParameters = [
     {"ExtraMiLatencyLeft": [-1]},
     {"ExtraLatencyForLR": [0]},
     {"TailloopInNll": [False]},
-    {"PostLoopStoreInNll": [True]},
+    {"PostLoopStoreInNll": [-1]},
     {"SwapGlobalReadOrder": [0]},
     {"ScheduleGROverBarrier": [-1]},
     {"DtlPlusLdsBuf": [-1]},
