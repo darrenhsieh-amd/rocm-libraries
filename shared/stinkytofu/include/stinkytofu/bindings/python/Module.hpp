@@ -188,6 +188,7 @@
     X(TensorLoadDsLoadGapCycles, int, -1) /* <0 unset; 0 = off; >0 = extra gap cycles */           \
     X(SwInstructionPrefetchEntryWindowBytes, int, 0)                                               \
     X(SwPrefetchPostLoop, bool, false) /* post-loop prefetch past the main loop */                 \
+    X(SwPrefetchPathHead, int, 2)      /* path head prefetch: 0 off, 1 window, 2 early */          \
     X(VgprMsbUnusedSlotsDontCare, bool, true)                                                      \
     /* Enable SGPR dedup in logical lowering. Direct conversion uses rocISA's pass. */             \
     X(RemoveDupAssign, bool, true)

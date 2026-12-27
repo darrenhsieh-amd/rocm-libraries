@@ -6,6 +6,7 @@ target_sources(stinkytofu_objs PRIVATE
     AccumulateInstructionSizePass.cpp
     SwPrefetchRelCommon.cpp
     SwPrefetchPostLoop.cpp
+    SwPrefetchPathHead.cpp
     RegUnitLiveness.cpp
     SwInstructionPrefetchRelStaticPass.cpp
     SwInstructionPrefetchRelDynamicPass.cpp
