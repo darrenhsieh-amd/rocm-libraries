@@ -142,6 +142,9 @@ set(UNIT_ASM_TEST_FILES
     unit/asm/VRegStrategyTest.cpp
     unit/asm/VRegVerifierTest.cpp
     unit/asm/VRegPlacementPassTest.cpp
+    unit/asm/PostLoopPrefixClonePassTest.cpp
+    unit/asm/PlsinGroupTagsTest.cpp
+    unit/asm/RegionCloneSingleStepTest.cpp
 )
 
 # High-Level IR Tests
