@@ -129,6 +129,23 @@ def test_resolve_mapping_f64_excluded(value, isGfx1250, isStreamK, expected):
 
 
 # --------------------------------------------------------------------------- #
+# PostLoopStoreInNll kernels: Auto resolves to Relative (the Relative pass carries
+# their post-loop prefetch); explicit Absolute and Off stay as asked.
+# --------------------------------------------------------------------------- #
+@pytest.mark.parametrize(
+    "value,expected",
+    [
+        (SW_INSTRUCTION_PREFETCH_AUTO, (True, False)),
+        (SW_INSTRUCTION_PREFETCH_ABSOLUTE, (False, True)),
+        (SW_INSTRUCTION_PREFETCH_RELATIVE, (True, False)),
+        (SW_INSTRUCTION_PREFETCH_OFF, (False, False)),
+    ],
+)
+def test_resolve_mapping_plsin_relative(value, expected):
+    assert resolveSwInstructionPrefetch(value, True, False, isPlsin=True) == expected
+
+
+# --------------------------------------------------------------------------- #
 # Behavior preservation: legacy inputs reproduce the legacy module options.
 # --------------------------------------------------------------------------- #
 def test_behavior_preservation_legacy_relative_default():
