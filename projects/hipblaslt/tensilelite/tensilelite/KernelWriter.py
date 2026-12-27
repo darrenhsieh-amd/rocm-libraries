@@ -74,7 +74,7 @@ from .Components.ClusterLoad import ClusterLoadTDM
 from .Components.TDMFuse import (tdmFusedGroups, tdmGroupWaveRanges, tdmGrouping,
                                  tdmLiveScales, tdmStashedMembers, TDM_GROUPING_DEFAULT)
 from .Components.PostLoopStoreInNll import plsinInThisNll, plsinNllSplit, plsinNllEpilogueLoad, plsinHalfPlr, plsinHplrInit, \
-  plsinHplrCapture, plsinHplrBlock, plsinEpilogueFlag, plsinCopyLabel, plsinEntryLabel
+  plsinHplrCapture, plsinHplrBlock, plsinEpilogueFlag, plsinCopyLabel, plsinEntryLabel, PLSIN_KEY
 from .Components.Subtile.Kernel import *
 from .Components.Subtile.SubtileLdsLayout import applyLdsLayout
 from .Components.Subtile.SubtileLsu import emitLsuTileReduction, releaseLsuTileReduction
@@ -9042,6 +9042,15 @@ class KernelWriter(PersistentKernelState, StreamKKernelState, metaclass=abc.ABCM
         if self.states.plsinHplrDirectExits:
           exitLabels += [plsinEntryLabel(c).getLabelName() for c in range(1, self.states.unrollLoopCopies)]
         stinky_module_options["PostLoopPrefixExitLabel"] = ",".join(exitLabels)
+      # Post-loop instruction prefetch past the main loop (StinkyTofu SwInstructionPrefetchRelDynamicPass): the
+      # kernel-entry window stops at the main loop end and each path after it is fetched on its own. On for PLSIN
+      # kernels; the rest follow SwPrefetchPostLoopNonPlsin.
+      stinky_module_options["SwPrefetchPostLoop"] = bool(kernel.get(PLSIN_KEY)) \
+        or bool(globalParameters.get("SwPrefetchPostLoopNonPlsin", False))
+      # Its path head prefetch: a decision tree in the prologue fetching the head of each node the tile will run
+      # ("window": at the first data wait before the main loop, "early": as early as it can decide the same).
+      stinky_module_options["SwPrefetchPathHead"] = \
+        {"off": 0, "window": 1, "early": 2}[globalParameters.get("SwPrefetchPathHead", "early")]
       # Prefetch lead before its tensor_load, in WMMA windows. With HalfPLR the loop body holds
       # three TDM stages: measured best ~25 when A is sub-byte and ~30 otherwise on gfx1250
       # MAF (it was 40 while the hazard model delayed each prefetch by about 5 windows).
