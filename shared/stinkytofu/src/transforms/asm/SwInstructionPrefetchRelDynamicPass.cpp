@@ -8,6 +8,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <optional>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -22,6 +23,7 @@
 #include "stinkytofu/support/LoopDetection.hpp"
 #include "stinkytofu/transforms/asm/AccumulateInstructionSizePass.hpp"
 #include "stinkytofu/transforms/asm/InstructionSizeCosting.hpp"
+#include "stinkytofu/transforms/asm/PlsinGroupTags.hpp"
 #include "stinkytofu/transforms/asm/SwPrefetchPostLoop.hpp"
 #include "stinkytofu/transforms/asm/SwPrefetchRelCommon.hpp"
 
@@ -126,6 +128,7 @@ class SwInstructionPrefetchRelDynamicPass : public StinkyInstPass {
             getGfxArchID(static_cast<uint32_t>(archArr[0]), static_cast<uint32_t>(archArr[1]),
                          static_cast<uint32_t>(archArr[2]));
         m_entryBursts.clear();
+        m_pathHead.reset();
         m_fetchedEnd = kSwPrefetchFirstGlobalByte;
         int64_t entryWindow = m_entryWindowBytes;
         SwPrefetchNodePlan nodePlan;
@@ -137,8 +140,13 @@ class SwInstructionPrefetchRelDynamicPass : public StinkyInstPass {
             if (before.totalLayoutBytes > kSwPrefetchFirstGlobalByte)
                 nodePlan = findSwPrefetchNodes(func, before);
             if (!nodePlan.nodes.empty()) {
+                insertPathHead(func, passCtx, nodePlan, before, archId);
                 entryWindow =
                     swPrefetchPostLoopEntryWindow(nodePlan.mainLoopEnd, m_entryWindowBytes);
+                if (m_debug && m_pathHead && entryWindow > m_pathHead->windowBytes)
+                    *m_debugStream << "[" << getName() << "] post-loop prefetch: entry window "
+                                   << entryWindow << " B past the " << m_pathHead->windowBytes
+                                   << " B the I$ budget assumed\n";
                 m_fetchedEnd = entryWindow / kICacheLineBytes * kICacheLineBytes;
             }
             if (m_debug) {
@@ -205,6 +213,13 @@ class SwInstructionPrefetchRelDynamicPass : public StinkyInstPass {
                         [](const EntryBurst& b) { return b.lead; }))
             leadGridAhead(func, before);
 
+        if (m_pathHead) {
+            SwPrefetchRelPhase1Accum finalLayout;
+            computeSwPrefetchRelPhase1Accum(func, &m_asmSetSymbols, finalLayout, nullptr, getName(),
+                                            m_usePerBbAnchorPrefetchGrid);
+            patchSwPrefetchPathHead(*m_pathHead, finalLayout);
+        }
+
         if (m_debug) {
             *m_debugStream << "[" << getName() << "] Phase 2 complete: totalPrefetchInserted="
                            << m_totalPrefetchInserted << "\n";
@@ -244,6 +259,16 @@ class SwInstructionPrefetchRelDynamicPass : public StinkyInstPass {
         m_postLoop = enable;
     }
 
+    /// Post-loop prefetch only: where the path-head decision tree goes (SwPrefetchPostLoop.hpp).
+    void setPathHead(SwPrefetchPathHeadAnchor anchor) {
+        m_pathHeadAnchor = anchor;
+    }
+
+    /// The module whose PLSIN group tags the path head prefetch reads (may be null).
+    void setModule(const StinkyAsmModule* module) {
+        m_module = module;
+    }
+
    private:
     /// 32 KiB: what the CP window preloads, so a burst plus that window fit the 64 KiB I$.
     static constexpr int kEntryBurstMaxPrefetches = 8;
@@ -263,6 +288,7 @@ class SwInstructionPrefetchRelDynamicPass : public StinkyInstPass {
         BasicBlock* next = nullptr;  // the next node's entry, nullptr = kernel end
         bool trim = false;           // the last prefetch stops at the node end
         int64_t windowEnd = -1;  // one past the fetched bytes; set when Phase 2 lays out the entry
+        int64_t headBytes = 0;   // path head prefetch fetches [entry line, + headBytes)
         /// From the entry, the blocks every path through runs on to the last of (leadRun); lead:
         /// they reach past the burst (leadGridAhead). The grid goes only into those of them no
         /// branch skips (always).
@@ -270,6 +296,48 @@ class SwInstructionPrefetchRelDynamicPass : public StinkyInstPass {
         std::unordered_set<const BasicBlock*> always;
         bool lead = false;
     };
+
+    /// Path head prefetch goes in before the entry window is sized: its code sits in the prologue,
+    /// so the main loop end moves.
+    void insertPathHead(Function& func, PassContext& passCtx, SwPrefetchNodePlan& plan,
+                        SwPrefetchRelPhase1Accum& layout, GfxArchID archId) {
+        if (m_pathHeadAnchor == SwPrefetchPathHeadAnchor::Off) return;
+        SwPrefetchPathHeadTags tags;
+        if (m_module != nullptr) {
+            if (auto exit = findPlsinLoopExitSgprs(*m_module)) {
+                tags.counter = exit->counter;
+                tags.exit = exit->exit;
+            }
+            if (auto range = m_module->findGroupRange(std::string(kPlsinLastCopyGroup)))
+                for (auto it = range->first; it != range->second; ++it)
+                    if (auto* inst = dyn_cast<StinkyInstruction>(it.getNodePtr()))
+                        tags.lastCopyRange.push_back(inst);
+        }
+        m_pathHead =
+            insertSwPrefetchPathHead(func, plan, layout, tags, m_pathHeadAnchor, archId,
+                                     passCtx.getAsmCapsConfig().enableXnackReplay,
+                                     m_entryWindowBytes, m_debug ? m_debugStream : nullptr);
+        if (!m_pathHead) return;
+        computeSwPrefetchRelPhase1Accum(func, &m_asmSetSymbols, layout, nullptr, getName(),
+                                        m_usePerBbAnchorPrefetchGrid);
+        int64_t loopEnd = 0;
+        for (const BasicBlock* bb : plan.mainLoopBlocks) {
+            BasicBlock* b = const_cast<BasicBlock*>(bb);
+            loopEnd = std::max(loopEnd, layout.layoutStart.at(b) + layout.blockLocalBytes.at(b));
+        }
+        plan.mainLoopEnd = loopEnd;
+        for (SwPrefetchNode& node : plan.nodes) {
+            const int64_t shift = layout.layoutStart.at(node.entry) - node.start;
+            node.start += shift;
+            node.end += shift;
+        }
+    }
+
+    int64_t pathHeadBytes(const BasicBlock* entry) const {
+        if (!m_pathHead) return 0;
+        auto it = m_pathHead->headBytes.find(entry);
+        return it == m_pathHead->headBytes.end() ? 0 : it->second;
+    }
 
     /// The hints push the loop back, and an alignment ahead of it can move it further: once they
     /// are in, lengthen the last hint so the window still reaches the main loop end.
@@ -320,16 +388,22 @@ class SwInstructionPrefetchRelDynamicPass : public StinkyInstPass {
             const SwPrefetchNode& node = plan.nodes[i];
             BasicBlock* entry = node.entry;
             const int64_t start = layout.layoutStart.at(entry);
-            const int64_t first = std::max<int64_t>(m_fetchedEnd, start);
+            const int64_t headEnd =
+                start / kICacheLineBytes * kICacheLineBytes + pathHeadBytes(entry);
+            const int64_t first = std::max<int64_t>({m_fetchedEnd, start, headEnd});
             const int64_t last = i + 1 < plan.nodes.size()
                                      ? layout.layoutStart.at(plan.nodes[i + 1].entry)
                                      : layout.totalLayoutBytes;
-            // Nothing past the line the entry sits in (or all fetched): no burst, and no grid
-            // prefetch either.
-            if (last <= std::max(m_fetchedEnd, (start / kICacheLineBytes + 1) * kICacheLineBytes)) {
+            // Nothing past the line the entry sits in (or all fetched, or the path head prefetch
+            // fetches the whole node): no burst, and no grid prefetch either.
+            const bool wholeByHead = m_pathHead && m_pathHead->wholeNode.count(entry) != 0;
+            if (wholeByHead ||
+                last <= std::max({m_fetchedEnd, (start / kICacheLineBytes + 1) * kICacheLineBytes,
+                                  headEnd})) {
                 EntryBurst none;
                 none.entry = entry;
                 none.covered = node.covered;
+                none.headBytes = pathHeadBytes(entry);
                 m_entryBursts.push_back(std::move(none));
                 continue;
             }
@@ -346,6 +420,7 @@ class SwInstructionPrefetchRelDynamicPass : public StinkyInstPass {
             burst.covered = node.covered;
             burst.next = node.next;
             burst.trim = node.wholeCovered;
+            burst.headBytes = pathHeadBytes(entry);
             burst.prefetches =
                 insertSwPrefetchInstPcRelAtBlockStart(*entry, n, archId, emitXnackWait);
             if (m_debug)
@@ -367,9 +442,10 @@ class SwInstructionPrefetchRelDynamicPass : public StinkyInstPass {
             if (burst.entry != &bb) continue;
             if (burst.prefetches.empty()) {
                 // A node inside its entry line: what runs after the entry is in that line.
-                burst.windowEnd =
-                    std::max<int64_t>(m_fetchedEnd, (m_byteOffsetBase + kICacheLineBytes) /
-                                                        kICacheLineBytes * kICacheLineBytes);
+                burst.windowEnd = std::max<int64_t>(
+                    {m_fetchedEnd,
+                     (m_byteOffsetBase + kICacheLineBytes) / kICacheLineBytes * kICacheLineBytes,
+                     m_byteOffsetBase / kICacheLineBytes * kICacheLineBytes + burst.headBytes});
                 continue;
             }
             const auto nextPc = [&](StinkyInstruction* prefetch) {
@@ -378,7 +454,9 @@ class SwInstructionPrefetchRelDynamicPass : public StinkyInstPass {
             };
             // Both terms are non-negative: rounding up to a line is a divide.
             const int64_t windowStart =
-                (std::max<int64_t>(m_fetchedEnd, nextPc(burst.prefetches.back())) +
+                (std::max<int64_t>(
+                     {m_fetchedEnd, nextPc(burst.prefetches.back()),
+                      m_byteOffsetBase / kICacheLineBytes * kICacheLineBytes + burst.headBytes}) +
                  kICacheLineBytes - 1) /
                 kICacheLineBytes * kICacheLineBytes;
             // A node with nothing inserted past its entry keeps its Phase 1 length: stop there.
@@ -527,6 +605,9 @@ class SwInstructionPrefetchRelDynamicPass : public StinkyInstPass {
     }
 
     bool m_postLoop = false;
+    SwPrefetchPathHeadAnchor m_pathHeadAnchor = SwPrefetchPathHeadAnchor::Off;
+    const StinkyAsmModule* m_module = nullptr;
+    std::optional<SwPrefetchPathHead> m_pathHead;
     /// One past the bytes fetched before the grid starts: P(0), or the post-loop prefetch entry
     /// window.
     int64_t m_fetchedEnd = kSwPrefetchFirstGlobalByte;
@@ -572,6 +653,9 @@ std::unique_ptr<Pass> createSwInstructionPrefetchRelDynamicPass(StinkyAsmModule&
     p->setUsePerBbAnchorPrefetchGrid(usePerBbAnchorPrefetchGrid);
     p->setEntryWindowBytes(module.getModuleOptions().SwInstructionPrefetchEntryWindowBytes);
     p->setPostLoop(module.getModuleOptions().SwPrefetchPostLoop);
+    p->setPathHead(static_cast<SwPrefetchPathHeadAnchor>(
+        std::clamp(module.getModuleOptions().SwPrefetchPathHead, 0, 2)));
+    p->setModule(&module);
     if (!module.getOutputDir().empty()) {
         const std::string costBasename =
             module.getOutputName().empty() ? module.getName() : module.getOutputName();
