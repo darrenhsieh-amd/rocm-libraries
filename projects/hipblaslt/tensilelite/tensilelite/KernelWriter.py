@@ -104,7 +104,7 @@ from .Common import printWarning, roundUp, print2, DebugConfig, DataDirection, \
   INDEX_CHARS, IsaVersion, log2, clusterEnabled, persistentSpatialCluster, \
   swizzleGeometry, isMxf4SubtilePath
 from .Common.GlobalParameters import globalParameters
-from .Common.Utilities import isPlsinSubtileOn
+from .Common.Utilities import isPlsinOn, isPlsinSubtileOn
 from .Common.ScaleAlphaVec import scaleAlphaSupportsDeviceScalar, scaleAlphaVectorMode
 from .Common.Capabilities import archCapOverrides
 from .Common.MxScaleLayout import mxFreePhase, mxFreeTile, mxsaRotateMidGroup, mxsaRotateSplit, mxsbRotateMidGroup, mxsbRotateSplit, splatFirst
@@ -5916,7 +5916,8 @@ class KernelWriter(PersistentKernelState, StreamKKernelState, metaclass=abc.ABCM
           kernel.get("SwInstructionPrefetch", SW_INSTRUCTION_PREFETCH_AUTO),
           True,
           bool(isPersistent(kernel)),
-          kernel["ProblemType"]["DataType"].isDouble())
+          kernel["ProblemType"]["DataType"].isDouble(),
+          isPlsinOn(kernel))
       if swpRelEn or swpAbsEn:
         module.add(SSetRegIMM32B32(dst=HWRegContainer(reg="1", value=[24, 1]), src=1,
                                    comment="enable SCALAR_PREFETCH_EN for s_prefetch_inst"))
@@ -8894,13 +8895,14 @@ class KernelWriter(PersistentKernelState, StreamKKernelState, metaclass=abc.ABCM
       # Resolve the SwInstructionPrefetch bitmask (int; legacy bool accepted as a
       # deprecated alias) to the (relative, absolute) enable pair the StinkyTofu
       # passes read. Auto resolves to Absolute on gfx1250 non-Stream-K, Relative
-      # otherwise. Absolute gating (Stream-K / non-gfx1250 / GSU) is enforced
+      # otherwise; on PostLoopStoreInNll kernels Auto is Relative (their post-loop prefetch). Absolute gating (Stream-K / non-gfx1250 / GSU) is enforced
       # downstream by the baseSgpr=-1 reservation gate and the C++ passes.
       swpRelEnable, swpAbsEnable = resolveSwInstructionPrefetch(
           kernel.get("SwInstructionPrefetch", SW_INSTRUCTION_PREFETCH_AUTO),
           self.states.archCaps["HasScalarInstPrefetch"],
           bool(isPersistent(kernel)),
-          kernel["ProblemType"]["DataType"].isDouble())
+          kernel["ProblemType"]["DataType"].isDouble(),
+          isPlsinOn(kernel))
 
       # Token-based DCP requires wait-count insertion at every optimization level.
       # ULM needs it too: it keeps the scaffold/tail waits and inserts the tagged tensor/ds
@@ -9042,6 +9044,15 @@ class KernelWriter(PersistentKernelState, StreamKKernelState, metaclass=abc.ABCM
         if self.states.plsinHplrDirectExits:
           exitLabels += [plsinEntryLabel(c).getLabelName() for c in range(1, self.states.unrollLoopCopies)]
         stinky_module_options["PostLoopPrefixExitLabel"] = ",".join(exitLabels)
+      # Post-loop instruction prefetch past the main loop (StinkyTofu SwInstructionPrefetchRelDynamicPass): the
+      # kernel-entry window stops at the main loop end and each path after it is fetched on its own. On for PLSIN
+      # kernels; the rest follow SwPrefetchPostLoopNonPlsin.
+      stinky_module_options["SwPrefetchPostLoop"] = isPlsinOn(kernel) \
+        or bool(globalParameters.get("SwPrefetchPostLoopNonPlsin", False))
+      # Its path head prefetch: a decision tree in the prologue fetching the head of each node the tile will run
+      # ("window": at the first data wait before the main loop, "early": as early as it can decide the same).
+      stinky_module_options["SwPrefetchPathHead"] = \
+        {"off": 0, "window": 1, "early": 2}[globalParameters.get("SwPrefetchPathHead", "early")]
       # Prefetch lead before its tensor_load, in WMMA windows. With HalfPLR the loop body holds
       # three TDM stages: measured best ~25 when A is sub-byte and ~30 otherwise on gfx1250
       # MAF (it was 40 while the hazard model delayed each prefetch by about 5 windows).
@@ -12470,7 +12481,8 @@ class KernelWriter(PersistentKernelState, StreamKKernelState, metaclass=abc.ABCM
         kernel.get("SwInstructionPrefetch", SW_INSTRUCTION_PREFETCH_AUTO),
         self.states.archCaps["HasScalarInstPrefetch"],
         bool(isPersistent(kernel)),
-        kernel["ProblemType"]["DataType"].isDouble())[1]
+        kernel["ProblemType"]["DataType"].isDouble(),
+        isPlsinOn(kernel))[1]
     if swpAbsRequested and not isPersistent(kernel) \
        and self.states.archCaps["HasScalarInstPrefetch"]:
       # Force the base past the live-in kernarg preload region when preloading is enabled.
