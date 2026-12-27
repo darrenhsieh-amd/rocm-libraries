@@ -88,9 +88,9 @@ def test_derived_fp8_records_the_fused_store(raw):
 
 @pytest.mark.parametrize("raw", [False, True], ids=["DataType objects", "raw values"])
 def test_underived_default_stays_out_of_the_name(raw):
-    """``Solution.__init__`` pre-fills the key True from defaultSolution.
+    """``Solution.__init__`` pre-fills the key -1 (auto) from defaultSolution.
 
-    A solution rejected ahead of ``assignPostLoopStoreInNll`` keeps that True
+    A solution rejected ahead of ``assignPostLoopStoreInNll`` keeps that -1, true
     without having earned it, and naming it PLSIN1 would hash it alongside
     kernels that really do carry the store.
     """
