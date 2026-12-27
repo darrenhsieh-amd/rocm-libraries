@@ -5,6 +5,7 @@ target_sources(stinkytofu_objs PRIVATE
     InstructionSizeCosting.cpp
     AccumulateInstructionSizePass.cpp
     SwPrefetchRelCommon.cpp
+    RegUnitLiveness.cpp
     SwInstructionPrefetchRelStaticPass.cpp
     SwInstructionPrefetchRelDynamicPass.cpp
     SwInstructionPrefetchAbsStaticPass.cpp
@@ -41,6 +42,8 @@ target_sources(stinkytofu_objs PRIVATE
     StinkyRemoveNopPass.cpp
     StinkyBuildImplicitDependencyPass.cpp
     RegionClonePass.cpp
+    PlsinPrefixClonePass.cpp
+    PlsinGroupTags.cpp
     MemTokenConsistencyCheckPass.cpp
     InsertVgprMsbPass.cpp
     InsertInitialUnclausedVmemPass.cpp

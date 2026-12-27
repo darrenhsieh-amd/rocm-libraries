@@ -59,6 +59,8 @@
 #include "stinkytofu/transforms/asm/InsertWaitAluPass.hpp"
 #include "stinkytofu/transforms/asm/LoopRegionRemarkPass.hpp"
 #include "stinkytofu/transforms/asm/MemTokenConsistencyCheckPass.hpp"
+#include "stinkytofu/transforms/asm/PlsinGroupTags.hpp"
+#include "stinkytofu/transforms/asm/PlsinPrefixClonePass.hpp"
 #include "stinkytofu/transforms/asm/PrefetchBridgeSubstitutionPass.hpp"
 #include "stinkytofu/transforms/asm/RegionClonePass.hpp"
 #include "stinkytofu/transforms/asm/RemoveDelayAluPass.hpp"
@@ -143,6 +145,12 @@ void addGfx1250RegionPasses(PassManager& pm, const StinkyAsmModule& module, OptL
         pm.addPass(createStinkyDAGSchedulerPass());
         pm.addPass(createStinkyMergeBarrierPass());
     }
+    // PostLoopStoreInNll + HalfPLR: copy each loop copy's sub-iterations 0..L-2, in the order the
+    // scheduler just gave them, into its PLSIN block. Wait insertion runs after, so the copies get
+    // their waits like any other code (the single k step jump RegionClonePass adds later checks
+    // its own).
+    if (module.getModuleOptions().PlsinPrefixWmmas > 0)
+        pm.addPass(createPlsinPrefixClonePass(module.getModuleOptions().PlsinPrefixWmmas));
 }
 
 /// A fresh entry-scoped PassManager with analyses + standard instrumentation.
@@ -320,6 +328,11 @@ bool buildGfx1250Pipeline(ModulePassManager& mpm, StinkyAsmModule& module, const
 
             pm.addPass(createKernelToRegionsPassAdaptor(
                 module, {"loopWithPrefetch", "noLoadLoopBody"}, std::move(innerPM)));
+        } else if (moduleOptions.PlsinPrefixWmmas > 0) {
+            // TensileLite rejects HalfPLR PLSIN below OptLevel 3, but its StinkyTofuModuleOptions
+            // overrides reach here after that check: without the copy the PLSIN blocks lack WMMAs.
+            report_fatal_error(
+                "PlsinPrefixWmmas needs the region pipeline (OptLevel > 0 or wait insertion)");
         }
 
         if (moduleOptions.EnableESM2) {
@@ -377,7 +390,20 @@ bool buildGfx1250Pipeline(ModulePassManager& mpm, StinkyAsmModule& module, const
             pm.addPass(createTDMLoadWaveSyncPass());
         }
 
-        pm.addPass(createRegionClonePass(std::move(lateClones)));
+        // PostLoopStoreInNll + HalfPLR: a single k step jumps from the InitC clone into loop copy
+        // 0's PLSIN block. Its test compares the registers of the loop exit compare TensileLite
+        // tags.
+        PostLoopSingleStepSpec singleStep;
+        if (moduleOptions.PlsinPrefixWmmas > 0) {
+            if (auto exitSgprs = findPlsinLoopExitSgprs(module)) {
+                singleStep.loopLabel = kPlsinLoopLabel;
+                singleStep.blockLabel = plsinBlockLabel(0);
+                singleStep.exitSgpr = exitSgprs->exit;
+                singleStep.counterSgpr = exitSgprs->counter;
+            }
+        }
+        pm.addPass(createRegionClonePass(std::move(lateClones), /*hiPrecParitySgpr=*/-1,
+                                         /*hiPrecHoistXors=*/0, singleStep));
 
         // Register allocation (lift to SSA, colour, report, rewrite if Apply mode).
         addRegisterAllocationPasses(pm, module);
@@ -531,7 +557,8 @@ struct Gfx1250Registrar {
     Gfx1250Registrar() {
         BackendRegistry::setArchPipeline(
             GFX1250_ARCH,
-            {buildGfx1250Pipeline, {"loopWithPrefetch", "noLoadLoopBody", "globalWriteEpilogue"}});
+            {buildGfx1250Pipeline,
+             {"loopWithPrefetch", "noLoadLoopBody", "globalWriteEpilogue", kPlsinLoopExitGroup}});
     }
 };
 static Gfx1250Registrar s_gfx1250Registrar;
@@ -540,7 +567,8 @@ struct Gfx1251Registrar {
     Gfx1251Registrar() {
         BackendRegistry::setArchPipeline(
             GFX1251_ARCH,
-            {buildGfx1250Pipeline, {"loopWithPrefetch", "noLoadLoopBody", "globalWriteEpilogue"}});
+            {buildGfx1250Pipeline,
+             {"loopWithPrefetch", "noLoadLoopBody", "globalWriteEpilogue", kPlsinLoopExitGroup}});
     }
 };
 static Gfx1251Registrar s_gfx1251Registrar;
