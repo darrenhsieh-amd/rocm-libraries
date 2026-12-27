@@ -59,7 +59,7 @@ def normalizeSwInstructionPrefetch(value):
     return int(value)
 
 
-def resolveSwInstructionPrefetch(value, isGfx1250, isStreamK, isF64=False):
+def resolveSwInstructionPrefetch(value, isGfx1250, isStreamK, isF64=False, isPlsin=False):
     """Resolve the SwInstructionPrefetch mode to the two module-option enables
     the StinkyTofu passes read: ``(enableRelative, enableAbsolute)``.
 
@@ -73,6 +73,11 @@ def resolveSwInstructionPrefetch(value, isGfx1250, isStreamK, isF64=False):
     the 64 KiB I-cache (bucket-c fleet-wide) so the abs cover/ladder yields no
     reliable benefit, and its sgprAlpha is a 2-dword pair (the OptNLL-aware
     Case-B fp32 predicate does not apply). See design doc §16.8/§16.13.
+
+    Auto on PostLoopStoreInNll kernels (isPlsin) resolves to Relative: the Relative
+    pass carries their post-loop prefetch (node entry bursts, path head prefetch),
+    and Absolute leaves the NLL copy and the post-loop path unfetched. An explicit
+    Absolute stays Absolute (to benchmark one against the other).
     """
     mode = normalizeSwInstructionPrefetch(value)
     if mode == SW_INSTRUCTION_PREFETCH_OFF:
@@ -84,7 +89,7 @@ def resolveSwInstructionPrefetch(value, isGfx1250, isStreamK, isF64=False):
         # if it ever reaches this point.
         return (True, False) if isF64 else (False, True)
     # Auto
-    if isGfx1250 and not isStreamK and not isF64:
+    if isGfx1250 and not isStreamK and not isF64 and not isPlsin:
         return (False, True)
     return (True, False)
 
@@ -513,7 +518,7 @@ validParameters = { # we need to make sure this matches develop
     #   (SwInstructionPrefetchAbsDynamicPass). The 3-SGPR base (even-aligned pair s[base:base+1] +
     #   scratch s[base+2]) is auto-allocated in KernelWriter (reserved past the kernel-argument
     #   region, then freed at label_MultiGemmEnd for body reuse) — no manual SGPR index needed.
-    # Auto(-1): Absolute on gfx1250 non-Stream-K, Relative otherwise.
+    # Auto(-1): Absolute on gfx1250 non-Stream-K non-f64 non-PostLoopStoreInNll, Relative otherwise.
     # Explicit Absolute(2) on Stream-K / non-gfx1250 is rejected in Solution.py.
     #
     # Legacy booleans are accepted as a deprecated alias (True -> Relative, False -> Off) so
