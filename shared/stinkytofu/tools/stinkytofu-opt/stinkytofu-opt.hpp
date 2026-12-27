@@ -332,6 +332,8 @@ const std::vector<PassInfo> availablePasses = {
      }},
     {"WmmaInPlaceAccumulationCheckPass",
      [](const auto&) { return createWmmaInPlaceAccumulationCheckPass(); }},
+    // --RegionClonePass=<PLSIN block label>,<exit SGPR>,<LoopCounterL SGPR> adds the single k step
+    // jump (PostLoopStoreInNll + HalfPLR) from the InitC clone of label_LoopBeginL.
     {"RegionClonePass",
      [](const std::vector<std::string>& args) {
          // --RegionClonePass=noInitC,hiPrecPhase selects the jobs; the default is InitC only.
@@ -341,8 +343,16 @@ const std::vector<PassInfo> availablePasses = {
              jobs.push_back(CloneSpec{"InitCIterWmma", "label_LoopBeginL"});
          if (hasPassArg(args, "hiPrecPhase"))
              jobs.push_back(CloneSpec{"WmmaHiPrecPhase", "label_LoopBeginL"});
+         PostLoopSingleStepSpec singleStep;
+         if (args.size() == 3 && !hasPassArg(args, "noInitC") &&
+             !hasPassArg(args, "hiPrecPhase") && !hasPassArg(args, "hoistXors")) {
+             singleStep.loopLabel = "label_LoopBeginL";
+             singleStep.blockLabel = args[0];
+             singleStep.exitSgpr = std::stoi(args[1]);
+             singleStep.counterSgpr = std::stoi(args[2]);
+         }
          return createRegionClonePass(std::move(jobs), /*hiPrecParitySgpr=*/-1,
-                                      hasPassArg(args, "hoistXors") ? 64 : 0);
+                                      hasPassArg(args, "hoistXors") ? 64 : 0, singleStep);
      }},
 };
 
