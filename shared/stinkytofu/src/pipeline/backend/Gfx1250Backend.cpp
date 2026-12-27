@@ -517,7 +517,7 @@ struct Gfx1250Registrar {
         BackendRegistry::setArchPipeline(
             GFX1250_ARCH, {buildGfx1250Pipeline,
                            {"loopWithPrefetch", "noLoadLoopBody", "globalWriteEpilogue",
-                            std::string(kPlsinLoopExitGroup)}});
+                            std::string(kPlsinLoopExitGroup), std::string(kPlsinLastCopyGroup)}});
     }
 };
 static Gfx1250Registrar s_gfx1250Registrar;
@@ -527,7 +527,7 @@ struct Gfx1251Registrar {
         BackendRegistry::setArchPipeline(
             GFX1251_ARCH, {buildGfx1250Pipeline,
                            {"loopWithPrefetch", "noLoadLoopBody", "globalWriteEpilogue",
-                            std::string(kPlsinLoopExitGroup)}});
+                            std::string(kPlsinLoopExitGroup), std::string(kPlsinLastCopyGroup)}});
     }
 };
 static Gfx1251Registrar s_gfx1251Registrar;
