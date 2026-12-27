@@ -16,7 +16,10 @@ class StinkyAsmModule;
 ///
 /// kPlsinLoopExitGroup: one loop exit compare, `s_cmp_le_u32 LoopCounterL, plsinExit` (plsinExit is
 /// 1 when the workgroup takes the PLSIN path).
+/// kPlsinLastCopyGroup: the prologue SALUs computing lastCopy = (k steps - 1) % 3, the loop copy
+/// that runs the last k step; the last one writes it.
 inline constexpr std::string_view kPlsinLoopExitGroup = "plsinLoopExit";
+inline constexpr std::string_view kPlsinLastCopyGroup = "plsinLastCopy";
 
 struct PlsinLoopExitSgprs {
     int counter;  ///< LoopCounterL
