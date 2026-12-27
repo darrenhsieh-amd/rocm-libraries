@@ -132,6 +132,10 @@
     X(RegisterAllocationDump, bool)               \
     X(RemoveInstructions, std::string)            \
     X(CloneList, std::vector<CloneSpec>)          \
+    X(PostLoopPrefixWmmas, int)                   \
+    X(PostLoopPrefixStartLabel, std::string)      \
+    X(PostLoopPrefixInsertLabel, std::string)     \
+    X(PostLoopPrefixExitLabel, std::string)       \
     X(DsReadQueueDepth, int)                      \
     X(DsReadDrainLatency, int)                    \
     X(WmmaRefillMode, int)                        \
