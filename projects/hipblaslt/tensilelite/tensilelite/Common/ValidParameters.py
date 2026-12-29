@@ -40,6 +40,11 @@ from .Types import IsaVersion
 #    1 Relative  : PC-relative prefetch (s_prefetch_inst_pc_rel; legacy default).
 #    2 Absolute  : absolute prefetch (s_prefetch_inst + label-fixed base);
 #                  gfx1250 non-Stream-K only.
+#    3 Lead      : Relative with post-loop prefetch and no per-BB grid anywhere
+#                  (a grid prefetch fetches the 4 KiB it sits in, so the wave
+#                  waits for it): the entry window, the path head prefetch and
+#                  the node entry bursts stay, and the rest of each node past
+#                  the main loop is fetched by lead prefetches ahead of the wave.
 # Legacy booleans remain accepted as a deprecated alias so already-shipped
 # library-logic YAMLs (which carry `SwInstructionPrefetch: true`) keep loading
 # without a mass rewrite: True -> Relative(1), False -> Off(0).
@@ -47,6 +52,7 @@ SW_INSTRUCTION_PREFETCH_AUTO = -1
 SW_INSTRUCTION_PREFETCH_OFF = 0
 SW_INSTRUCTION_PREFETCH_RELATIVE = 1
 SW_INSTRUCTION_PREFETCH_ABSOLUTE = 2
+SW_INSTRUCTION_PREFETCH_LEAD = 3
 SW_INSTRUCTION_PREFETCH_ENTRY_WINDOW_BYTES = 32640
 
 
@@ -82,7 +88,7 @@ def resolveSwInstructionPrefetch(value, isGfx1250, isStreamK, isF64=False, isPls
     mode = normalizeSwInstructionPrefetch(value)
     if mode == SW_INSTRUCTION_PREFETCH_OFF:
         return (False, False)
-    if mode == SW_INSTRUCTION_PREFETCH_RELATIVE:
+    if mode in (SW_INSTRUCTION_PREFETCH_RELATIVE, SW_INSTRUCTION_PREFETCH_LEAD):
         return (True, False)
     if mode == SW_INSTRUCTION_PREFETCH_ABSOLUTE:
         # Absolute on f64 is rejected earlier; defensively fall back to Relative
@@ -92,6 +98,12 @@ def resolveSwInstructionPrefetch(value, isGfx1250, isStreamK, isF64=False, isPls
     if isGfx1250 and not isStreamK and not isF64 and not isPlsin:
         return (False, True)
     return (True, False)
+
+
+def isSwInstructionPrefetchLead(value):
+    """True for Lead(3): the Relative pass runs post-loop prefetch with lead prefetches and no
+    per-BB grid (module options SwPrefetchPostLoop and SwPrefetchLeadOnly)."""
+    return normalizeSwInstructionPrefetch(value) == SW_INSTRUCTION_PREFETCH_LEAD
 
 
 ################################################################################
@@ -502,7 +514,7 @@ validParameters = { # we need to make sure this matches develop
     "SuppressNoLoadLoop": [False, True],
     # StinkyTofu: whether SwInstructionPrefetchRelStaticPass may insert software instruction prefetch.
     # StinkyTofu software instruction-prefetch mode (single integer bitmask; see
-    # SW_INSTRUCTION_PREFETCH_* above). -1 Auto, 0 Off, 1 Relative, 2 Absolute.
+    # SW_INSTRUCTION_PREFETCH_* above). -1 Auto, 0 Off, 1 Relative, 2 Absolute, 3 Lead.
     #
     # Purpose: command-processor (CP) prefetch only covers a bounded amount of code. When
     # the kernel's assembly footprint is large enough to exceed that window, the front of the
@@ -518,12 +530,14 @@ validParameters = { # we need to make sure this matches develop
     #   (SwInstructionPrefetchAbsDynamicPass). The 3-SGPR base (even-aligned pair s[base:base+1] +
     #   scratch s[base+2]) is auto-allocated in KernelWriter (reserved past the kernel-argument
     #   region, then freed at label_MultiGemmEnd for body reuse) — no manual SGPR index needed.
+    # Lead(3): Relative, plus post-loop prefetch on every kernel, and no per-BB grid anywhere: past
+    #   the main loop each node is fetched by its entry burst and lead prefetches ahead of the wave.
     # Auto(-1): Absolute on gfx1250 non-Stream-K non-f64 non-PostLoopStoreInNll, Relative otherwise.
     # Explicit Absolute(2) on Stream-K / non-gfx1250 is rejected in Solution.py.
     #
     # Legacy booleans are accepted as a deprecated alias (True -> Relative, False -> Off) so
     # already-shipped library-logic YAMLs keep loading; hence bool is a valid type here.
-    "SwInstructionPrefetch": [-1, 0, 1, 2, False, True],
+    "SwInstructionPrefetch": [-1, 0, 1, 2, 3, False, True],
     # For PrefetchGlobalRead=1, create a second copy of the unroll loop with
     # the LDS pointer swaps expanded into inline constants for LDS read and write instructions
     # This eliminates 4 vector XOR instructions used for pointer swap

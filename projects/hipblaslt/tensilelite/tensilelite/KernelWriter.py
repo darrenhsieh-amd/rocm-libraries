@@ -109,6 +109,7 @@ from .Common.ScaleAlphaVec import scaleAlphaSupportsDeviceScalar, scaleAlphaVect
 from .Common.Capabilities import archCapOverrides
 from .Common.MxScaleLayout import mxFreePhase, mxFreeTile, mxsaRotateMidGroup, mxsaRotateSplit, mxsbRotateMidGroup, mxsbRotateSplit, splatFirst
 from .Common.ValidParameters import resolveSwInstructionPrefetch, \
+  isSwInstructionPrefetchLead, \
   parseStinkyTofuRegisterAllocation, SW_INSTRUCTION_PREFETCH_AUTO, \
   SW_INSTRUCTION_PREFETCH_ENTRY_WINDOW_BYTES
 from .Common.LdsReadPlan import effective_lrvw_tile, effective_lrvw_unroll, \
@@ -9046,9 +9047,14 @@ class KernelWriter(PersistentKernelState, StreamKKernelState, metaclass=abc.ABCM
         stinky_module_options["PostLoopPrefixExitLabel"] = ",".join(exitLabels)
       # Post-loop instruction prefetch past the main loop (StinkyTofu SwInstructionPrefetchRelDynamicPass): the
       # kernel-entry window stops at the main loop end and each path after it is fetched on its own. On for PLSIN
-      # kernels; the rest follow SwPrefetchPostLoopNonPlsin.
-      stinky_module_options["SwPrefetchPostLoop"] = isPlsinOn(kernel) \
+      # kernels and with SwInstructionPrefetch 3 (Lead); the rest follow SwPrefetchPostLoopNonPlsin.
+      swpLead = isSwInstructionPrefetchLead(
+          kernel.get("SwInstructionPrefetch", SW_INSTRUCTION_PREFETCH_AUTO))
+      stinky_module_options["SwPrefetchPostLoop"] = isPlsinOn(kernel) or swpLead \
         or bool(globalParameters.get("SwPrefetchPostLoopNonPlsin", False))
+      # Lead: no per-BB grid anywhere; past the main loop each node is fetched by its entry burst and
+      # lead prefetches ahead of the wave.
+      stinky_module_options["SwPrefetchLeadOnly"] = swpLead
       # Its path head prefetch: a decision tree in the prologue fetching the head of each node the tile will run
       # ("window": at the first data wait before the main loop, "early": as early as it can decide the same).
       stinky_module_options["SwPrefetchPathHead"] = \

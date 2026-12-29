@@ -17,10 +17,12 @@ from tensilelite.Common.ValidParameters import (
     validParameters,
     normalizeSwInstructionPrefetch,
     resolveSwInstructionPrefetch,
+    isSwInstructionPrefetchLead,
     SW_INSTRUCTION_PREFETCH_AUTO,
     SW_INSTRUCTION_PREFETCH_OFF,
     SW_INSTRUCTION_PREFETCH_RELATIVE,
     SW_INSTRUCTION_PREFETCH_ABSOLUTE,
+    SW_INSTRUCTION_PREFETCH_LEAD,
 )
 
 SWP = "SwInstructionPrefetch"
@@ -39,7 +41,7 @@ def _default(name):
 # --------------------------------------------------------------------------- #
 def test_bitmask_domain_contains_all_modes():
     domain = validParameters[SWP]
-    for mode in (-1, 0, 1, 2):
+    for mode in (-1, 0, 1, 2, 3):
         assert mode in domain
 
 
@@ -75,7 +77,7 @@ def test_normalize_bool_alias():
 
 
 def test_normalize_int_passthrough():
-    for mode in (-1, 0, 1, 2):
+    for mode in (-1, 0, 1, 2, 3):
         assert normalizeSwInstructionPrefetch(mode) == mode
 
 
@@ -98,6 +100,9 @@ def test_normalize_int_passthrough():
         (SW_INSTRUCTION_PREFETCH_AUTO, True, True, (True, False)),
         (SW_INSTRUCTION_PREFETCH_AUTO, False, False, (True, False)),
         (SW_INSTRUCTION_PREFETCH_AUTO, False, True, (True, False)),
+        # Lead -> the Relative pass (its post-loop prefetch without the grid).
+        (SW_INSTRUCTION_PREFETCH_LEAD, True, False, (True, False)),
+        (SW_INSTRUCTION_PREFETCH_LEAD, True, True, (True, False)),
         # Legacy bool alias flows through the resolver too.
         (True, True, False, (True, False)),   # True -> Relative
         (False, True, False, (False, False)),  # False -> Off
@@ -143,6 +148,19 @@ def test_resolve_mapping_f64_excluded(value, isGfx1250, isStreamK, expected):
 )
 def test_resolve_mapping_plsin_relative(value, expected):
     assert resolveSwInstructionPrefetch(value, True, False, isPlsin=True) == expected
+
+
+# --------------------------------------------------------------------------- #
+# Lead(3) alone turns on the lead-only module option (and post-loop prefetch);
+# every other mode, and the legacy bools, leave it off.
+# --------------------------------------------------------------------------- #
+def test_lead_only_for_mode_3():
+    assert isSwInstructionPrefetchLead(SW_INSTRUCTION_PREFETCH_LEAD)
+    for value in (-1, 0, 1, 2, True, False):
+        assert not isSwInstructionPrefetchLead(value)
+    for isPlsin in (True, False):
+        assert resolveSwInstructionPrefetch(
+            SW_INSTRUCTION_PREFETCH_LEAD, True, False, isPlsin=isPlsin) == (True, False)
 
 
 # --------------------------------------------------------------------------- #
@@ -239,6 +257,9 @@ def test_explicit_absolute_ok_on_gfx1250_list_isa():
     [
         # On gfx1250 Stream-K, Auto resolves to Relative (a real, working mode).
         (SW_INSTRUCTION_PREFETCH_AUTO, GFX1250, 1),
+        # Lead is the Relative pass: fine on gfx1250, Stream-K or not.
+        (SW_INSTRUCTION_PREFETCH_LEAD, GFX1250, 0),
+        (SW_INSTRUCTION_PREFETCH_LEAD, GFX1250, 1),
         # On non-gfx1250 the StinkyTofu backend is skipped entirely
         # (isSupportedByStinkyTofu is gfx1250-only), so every non-Absolute mode
         # emits NO prefetch at all -- the resolver's relative-enable value is an
