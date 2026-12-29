@@ -19,6 +19,7 @@
 #include "stinkytofu/core/PassManager.hpp"
 #include "stinkytofu/hardware/ArchHelper.hpp"
 #include "stinkytofu/ir/asm/StinkyAsmIR.hpp"
+#include "stinkytofu/ir/asm/StinkySignature.hpp"
 #include "stinkytofu/serialization/asm/IRConverter.hpp"
 #include "stinkytofu/support/Casting.hpp"
 #include "stinkytofu/transforms/asm/CFGBuilderPass.hpp"
@@ -127,9 +128,10 @@ class SwPrefetchPathHeadTest : public ::testing::Test {
     Function* func = nullptr;
     std::optional<SwPrefetchPathHead> pathHead;
     std::ostringstream dbg;
-    SwPrefetchRelPhase1Accum layout;  // after path head prefetch
-    SwPrefetchNodePlan nodes;         // over that layout
-    int64_t windowMax = 0;            // the entry window's limit (0: no window in the I$ budget)
+    SwPrefetchRelPhase1Accum layout;    // after path head prefetch
+    SwPrefetchNodePlan nodes;           // over that layout
+    int64_t windowMax = 0;              // the entry window's limit (0: no window in the I$ budget)
+    std::optional<uint64_t> userSgprs;  // the kernel descriptor's user SGPR count, if any
 
     BasicBlock* block(const std::string& label) {
         for (BasicBlock& bb : *func)
@@ -161,6 +163,7 @@ class SwPrefetchPathHeadTest : public ::testing::Test {
         converter = std::make_unique<StinkyIRConverter>(archArr);  // owns func
         func = converter->convertToFunction(ir);
         ASSERT_NE(func, nullptr);
+        if (userSgprs) func->setMetaData(kSigUserSgprsMetaKey, *userSgprs);
         PassManager pm;
         GemmTileConfig config;
         config.arch = archArr;
@@ -970,6 +973,32 @@ TEST_F(SwPrefetchPathHeadTest, IcacheBudgetCountsEachLaunchOnItsOwn) {
     int64_t perLaunch = 0;
     for (const auto& [entry, bytes] : pathHead->headBytes) perLaunch += bytes;
     EXPECT_GT(perLaunch, mixed) << dbg.str();
+}
+
+// With the kernel descriptor's user SGPR count (2), a path from the kernel entry on which an SGPR
+// the dispatch never fills stays unwritten is never run (here: s41 and s15 loaded only when
+// s16 == 0): GSU and lastCopy still count as the launch's. An SGPR it may fill (a system SGPR, s3)
+// does not.
+TEST_F(SwPrefetchPathHeadTest, IcacheBudgetIgnoresAPathThatReadsAnUnfilledSgpr) {
+    windowMax = kSwPrefetchICacheBytes;
+    userSgprs = 2;
+    const std::string loads = salu("SCC13 = \"st.s_cmp_eq_u32\"(s16, 0)") +
+                              branch("s_cbranch_scc0", "label_NoLoad", "SCC13") + "label_Load:\n" +
+                              salu("s41 = \"st.s_load_b32\"(s[0:1])") +
+                              salu("s15 = \"st.s_load_b32\"(s[0:1])") + "label_NoLoad:\n" +
+                              salu("\"st.s_wait_kmcnt\"(0)");
+    build(replaceOnce(kernel(pad(400)), "label_start:\n", "label_start:\n" + loads));
+    ASSERT_TRUE(pathHead.has_value()) << dbg.str();
+    EXPECT_NE(dbg.str().find("same for the whole launch: plsinExit lastCopy"), std::string::npos)
+        << dbg.str();
+    // GSU in s3 (a system SGPR slot past the 2 user SGPRs), loaded on one arm only.
+    std::string ir = replaceOnce(kernel(pad(400)), "label_start:\n",
+                                 "label_start:\n" + replaceOnce(loads, "s41 =", "s3 ="));
+    ir = replaceOnce(ir, "\"st.s_cmp_eq_u32\"(s41, 1)", "\"st.s_cmp_eq_u32\"(s3, 1)");
+    dbg.str("");
+    build(ir);
+    ASSERT_TRUE(pathHead.has_value()) << dbg.str();
+    EXPECT_NE(dbg.str().find("plsinExit may differ between waves"), std::string::npos) << dbg.str();
 }
 
 // Seven independent far nodes, each run for one bit of s5: 128 leaves, past the limit. No stage
