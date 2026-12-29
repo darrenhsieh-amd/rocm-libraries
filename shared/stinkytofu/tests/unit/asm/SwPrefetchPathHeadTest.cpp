@@ -1177,19 +1177,89 @@ TEST_F(SwPrefetchPathHeadTest, KernelArgumentStillInPlaceNeedsNoCopy) {
     EXPECT_NE(prefetchOf("label_Act"), nullptr) << dbg.str();
 }
 
-// Not the same kernel argument: another offset, or the prologue's branch testing another ArgType.
-// The compare stays opaque; the node keeps its entry burst only.
-TEST_F(SwPrefetchPathHeadTest, KernelArgumentLoadedOtherwiseStaysOpaque) {
+// Not the same kernel argument the prologue loads: another offset, or the prologue's branch testing
+// another ArgType. The tree loads it itself, from s[0:1] in front of its first split: the ArgType
+// compare again, the offset its SCC takes (ArgType 2: 192), the load, and the test waits for it.
+TEST_F(SwPrefetchPathHeadTest, KernelArgumentThePrologueDoesNotLoadTheTreeLoads) {
     for (const auto& [ir, what] : {std::pair{kernargKernel(false, 196, 192), "offset"},
                                    std::pair{kernargKernel(false, 192, 192, 3), "branch"}}) {
+        dbg.str("");
         build(ir);
         ASSERT_TRUE(pathHead.has_value()) << what << "\n" << dbg.str();
         EXPECT_NE(dbg.str().find("the prologue does not load 120 / 192 the same way"),
                   std::string::npos)
             << what << "\n"
             << dbg.str();
-        EXPECT_TRUE(treeCompares(*func).empty()) << what;
-        EXPECT_EQ(prefetchOf("label_Act"), nullptr) << what;
-        EXPECT_EQ(count(GFX::s_mov_b32), 4) << what;  // the kernel's own
+        EXPECT_NE(dbg.str().find("kernel argument 120 / 192 (s28 of s_cmp_eq_u32): the prologue "
+                                 "does not load it, the tree does"),
+                  std::string::npos)
+            << what << "\n"
+            << dbg.str();
+        // The kernel's two loads in each of the prologue and the post-loop code, and the tree's.
+        ASSERT_EQ(count(GFX::s_load_b32), 5) << what;
+        StinkyInstruction* load = nullptr;
+        for (BasicBlock& bb : *func)
+            for (auto it = bb.begin(); it != bb.end(); ++it)
+                if (auto* inst = dyn_cast<StinkyInstruction>(it.getNodePtr());
+                    inst && inst->getUnifiedOpcode() == GFX::s_load_b32 &&
+                    inst->getDestRegs()[0].reg.idx != 28 && inst->getDestRegs()[0].reg.idx != 50)
+                    load = inst;
+        ASSERT_NE(load, nullptr) << what;
+        const uint32_t value = load->getDestRegs()[0].reg.idx;
+        EXPECT_EQ(load->getSrcRegs()[0].reg.idx, 0u) << what;
+        EXPECT_EQ(load->getSrcRegs()[0].reg.num, 2u) << what;
+        const StinkyRegister& offset = load->getSrcRegs()[1];
+        ASSERT_TRUE(offset.isRegister()) << what;
+        EXPECT_NE(offset.reg.idx, value) << what;
+        auto* sel = dyn_cast<StinkyInstruction>(load->getPrev());
+        ASSERT_NE(sel, nullptr) << what;
+        ASSERT_EQ(sel->getUnifiedOpcode(), GFX::s_cselect_b32) << what;
+        EXPECT_EQ(sel->getDestRegs()[0].reg.idx, offset.reg.idx) << what;
+        EXPECT_EQ(sel->getSrcRegs()[0].getLiteralInt(), 192) << what;  // SCC 1: ArgType 2
+        EXPECT_EQ(sel->getSrcRegs()[1].reg.idx, value) << what;
+        // One literal per instruction: the other offset goes through the value's SGPR.
+        auto* other = dyn_cast<StinkyInstruction>(sel->getPrev());
+        ASSERT_NE(other, nullptr) << what;
+        ASSERT_EQ(other->getUnifiedOpcode(), GFX::s_mov_b32) << what;
+        EXPECT_EQ(other->getDestRegs()[0].reg.idx, value) << what;
+        EXPECT_EQ(other->getSrcRegs()[0].getLiteralInt(), 120) << what;
+        auto* argType = dyn_cast<StinkyInstruction>(other->getPrev());
+        ASSERT_NE(argType, nullptr) << what;
+        ASSERT_EQ(argType->getUnifiedOpcode(), GFX::s_cmp_eq_u32) << what;
+        EXPECT_EQ(argType->getSrcRegs()[0].reg.idx, offset.reg.idx) << what;
+        EXPECT_EQ(argType->getSrcRegs()[1].getLiteralInt(), 2) << what;
+        auto* mask = dyn_cast<StinkyInstruction>(argType->getPrev());
+        ASSERT_NE(mask, nullptr) << what;
+        ASSERT_EQ(mask->getUnifiedOpcode(), GFX::s_and_b32) << what;
+        EXPECT_EQ(mask->getDestRegs()[0].reg.idx, offset.reg.idx) << what;
+        EXPECT_EQ(mask->getSrcRegs()[0].reg.idx, 7u) << what;
+        // Every test reads the loaded value behind an s_wait_kmcnt 0 in its block.
+        const std::vector<StinkyInstruction*> cmps = treeCompares(*func);
+        ASSERT_FALSE(cmps.empty()) << what << "\n" << dbg.str();
+        for (StinkyInstruction* cmp : cmps) {
+            EXPECT_EQ(cmp->getSrcRegs()[0].reg.idx, value) << what;
+            bool waited = false;
+            for (IRBase* n = cmp->getPrev(); n != nullptr && !waited; n = n->getPrev())
+                if (auto* w = dyn_cast<StinkyInstruction>(n))
+                    waited = w->getUnifiedOpcode() == GFX::s_wait_kmcnt;
+            EXPECT_TRUE(waited) << what;
+        }
+        EXPECT_NE(prefetchOf("label_Act"), nullptr) << what;
+        EXPECT_EQ(count(GFX::s_mov_b32), 5) << what;  // the kernel's own and the offset's
     }
+}
+
+// The base pair is rewritten past the anchor before the post-loop loads: the tree cannot load the
+// argument, the compare stays opaque and the node keeps its entry burst only.
+TEST_F(SwPrefetchPathHeadTest, KernelArgumentFromAnotherBaseStaysOpaque) {
+    const std::string ir = replaceOnce(kernargKernel(false, 196, 192), "label_NonEdge:\n",
+                                       "label_NonEdge:\n" + salu("s0 = \"st.s_or_b32\"(s0, 0)"));
+    build(ir);
+    ASSERT_TRUE(pathHead.has_value()) << dbg.str();
+    EXPECT_NE(dbg.str().find("the tree cannot load it: its base is not final at the anchor"),
+              std::string::npos)
+        << dbg.str();
+    EXPECT_TRUE(treeCompares(*func).empty());
+    EXPECT_EQ(prefetchOf("label_Act"), nullptr);
+    EXPECT_EQ(count(GFX::s_load_b32), 4);
 }

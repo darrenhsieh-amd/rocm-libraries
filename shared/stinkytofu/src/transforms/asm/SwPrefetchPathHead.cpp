@@ -604,8 +604,12 @@ struct Var {
     /// Compare: operand SGPRs holding a kernel argument the prologue loads (index into kargs_);
     /// the tree reads the prologue's SGPR (or its copy) instead.
     std::vector<std::pair<uint32_t, int>> karg;
+    /// Compare: operand SGPRs holding a kernel argument the prologue does not load (index into
+    /// tloads_); the tree loads it and reads that.
+    std::vector<std::pair<uint32_t, int>> tload;
     /// Compare: an operand comes from an SMEM load that some path reaches the anchor without an
-    /// s_wait_kmcnt 0 behind (the kernel waits past the anchor): the test waits first.
+    /// s_wait_kmcnt 0 behind (the kernel waits past the anchor), or that the tree issues: the test
+    /// waits first.
     bool kmWait = false;
 };
 
@@ -620,6 +624,22 @@ struct KernargCopy {
     std::string what;  // offsets, for logs and comments
     std::optional<uint32_t> copy;
     bool used = false;
+};
+
+/// A kernel argument a compare past the anchor loads (s_load_b32, or one of two a branch picks)
+/// that the prologue does not load: the tree loads it itself into `reg`, once in front of its
+/// first split, from the same base SGPRs (final at the anchor). Two loads: `pick` repeats the
+/// branch's compare (its SGPRs in `offReg`), whose SCC value `value0` takes `loads[0]`, and an
+/// s_cselect_b32 picks the offset into `offReg`.
+struct TreeLoad {
+    std::vector<StinkyInstruction*> loads;  // by offset
+    StinkyRegister base;
+    std::optional<Var> pick;
+    int value0 = 0;
+    std::string what;  // offsets, for logs and comments
+    bool used = false;
+    uint32_t reg = 0;
+    uint32_t offReg = 0;
 };
 
 /// The conditional branch one arm of which alone leads to a block: the branch's block, the SCC
@@ -768,6 +788,9 @@ class Planner {
                    const StinkyRegister& rb, int depth) const;
     bool sameCompute(StinkyInstruction* a, StinkyInstruction* b, int depth) const;
     std::optional<int> kernarg(StinkyInstruction* use, uint32_t sgpr);
+    std::optional<int> treeLoad(StinkyInstruction* use, uint32_t sgpr);
+    /// The tree loads that some split's compare reads.
+    std::set<int> treeLoadsUsed() const;
     int64_t treeBytes() const;
     bool fitBudget();
     bool allocateScratch();
@@ -827,6 +850,9 @@ class Planner {
     std::vector<KernargCopy> kargs_;
     /// kernarg() by the loads past the anchor.
     std::map<std::vector<StinkyInstruction*>, std::optional<int>> kargCache_;
+    std::vector<TreeLoad> tloads_;
+    /// treeLoad() by the loads past the anchor.
+    std::map<std::vector<StinkyInstruction*>, std::optional<int>> tloadCache_;
 
     /// Per path-head node: its blocks in the head, with conditions; head bytes.
     struct NodeHeads {
@@ -1337,12 +1363,14 @@ std::optional<Var> Planner::recompute(StinkyInstruction* def, bool* perWave) {
     std::unordered_set<const StinkyInstruction*> skip(moves_.begin(), moves_.end());
     skip.insert(chain.begin(), chain.end());
     std::vector<std::pair<uint32_t, int>> karg;
+    std::vector<std::pair<uint32_t, int>> tload;
     bool kmWait = false;
     for (const RegUnit& u : live) {
         const std::string name = regTypeToString(u.first) + std::to_string(u.second);
         if (u == kSccUnit) return reject("reads SCC from before");
-        if (std::any_of(karg.begin(), karg.end(),
-                        [&](const auto& k) { return k.first == u.second; }))
+        const auto sameSgpr = [&](const auto& k) { return k.first == u.second; };
+        if (std::any_of(karg.begin(), karg.end(), sameSgpr) ||
+            std::any_of(tload.begin(), tload.end(), sameSgpr))
             continue;
         const bool movedHere =
             std::any_of(moves_.begin(), moves_.end(), [&](auto* g) { return writesUnit(*g, u); });
@@ -1352,11 +1380,18 @@ std::optional<Var> Planner::recompute(StinkyInstruction* def, bool* perWave) {
             chain.begin(), chain.end() - 1,
             [&](const StinkyInstruction* x) { return readsUnit(*x, u) || writesUnit(*x, u); });
         if (defAfter && u.first == RegType::S && !movedHere && onlyCompareReads &&
-            !unwrittenBetween(anchor_.at, def, u, skip, nullptr, &cut_))
+            !unwrittenBetween(anchor_.at, def, u, skip, nullptr, &cut_)) {
             if (std::optional<int> k = kernarg(def, u.second)) {
                 karg.push_back({u.second, *k});
                 continue;
             }
+            // Not one the prologue loads: the tree loads it, and the test waits for it.
+            if (std::optional<int> t = treeLoad(def, u.second)) {
+                tload.push_back({u.second, *t});
+                kmWait = true;
+                continue;
+            }
+        }
         if (!movedHere && !(defAfter ? readyFor(def, u) : readyAt(anchor_.at, u))) {
             // Loaded by SMEM, with no wait behind on some path to the anchor: the compare past the
             // anchor reads the loaded value (unwritten in between, checked below), so the tree
@@ -1384,6 +1419,7 @@ std::optional<Var> Planner::recompute(StinkyInstruction* def, bool* perWave) {
     v.slice.assign(chain.begin(), chain.end() - 1);
     v.cmpSrcs = cmpSrcs;
     v.karg = karg;
+    v.tload = tload;
     v.kmWait = kmWait;
     // Key: the chain with the values it writes numbered, the compare canonical; a kernel argument
     // by the prologue's load.
@@ -1395,9 +1431,12 @@ std::optional<Var> Planner::recompute(StinkyInstruction* def, bool* perWave) {
                 if (auto it = defs.find(r.reg.idx); it != defs.end() && isSgprOrPair(r))
                     return "%" + std::to_string(it->second) +
                            (r.reg.num == 2 ? "," + std::to_string(defs.at(r.reg.idx + 1)) : "");
-                if (r.reg.type == RegType::S && r.reg.num == 1)
+                if (r.reg.type == RegType::S && r.reg.num == 1) {
                     for (const auto& [sgpr, k] : karg)
                         if (sgpr == r.reg.idx) return "karg" + std::to_string(k);
+                    for (const auto& [sgpr, t] : tload)
+                        if (sgpr == r.reg.idx) return "tload" + std::to_string(t);
+                }
                 return regTypeToString(r.reg.type) + std::to_string(r.reg.idx) + ":" +
                        std::to_string(r.reg.num);
             case StinkyRegister::Type::LiteralInt:
@@ -1837,7 +1876,9 @@ bool Planner::allocateScratch() {
     }
     const bool copies = std::any_of(kargs_.begin(), kargs_.end(),
                                     [](const KernargCopy& k) { return k.used && k.needCopy; });
-    if (singles == 0 && pairs == 0 && !copies) return true;
+    const std::set<int> loads = treeLoadsUsed();
+    for (int t : loads) tloads_.at(static_cast<size_t>(t)).used = true;
+    if (singles == 0 && pairs == 0 && !copies && loads.empty()) return true;
     std::unordered_set<uint32_t> reserved;
     const auto reserve = [&](const RegUnit& u) {
         if (u.first == RegType::S) reserved.insert(u.second);
@@ -1858,6 +1899,13 @@ bool Planner::allocateScratch() {
     reserved.insert(counters_.begin(), counters_.end());
     for (const KernargCopy& k : kargs_)
         if (k.used) reserved.insert(k.sgpr);
+    for (const TreeLoad& l : tloads_) {
+        if (!l.used) continue;
+        forEachUnit({l.base}, reserve);
+        if (!l.pick) continue;
+        forEachUnit(l.pick->compare->getSrcRegs(), reserve);
+        for (const StinkyInstruction* s : l.pick->slice) forEachUnit(s->getSrcRegs(), reserve);
+    }
     for (BasicBlock& b : func_)
         for (auto it = b.begin(); it != b.end(); ++it) {
             auto* inst = dyn_cast<StinkyInstruction>(it.getNodePtr());
@@ -1900,6 +1948,30 @@ bool Planner::allocateScratch() {
                     (idx >= used || (reserved.count(idx) == 0 &&
                                      !isUnitLiveFrom(anchor_.bb, IRList::iterator(anchor_.at),
                                                      RegUnit{RegType::S, idx})));
+    // A tree load's SGPRs (the value, the picked offset): free at the anchor, and apart from the
+    // compares' scratch, as the loads run once in front of the first split.
+    std::vector<uint32_t> loadRegs;
+    const auto take = [&]() -> std::optional<uint32_t> {
+        for (uint32_t idx = 0; idx < kMaxSgprs; ++idx)
+            if (free[idx]) {
+                free[idx] = false;
+                loadRegs.push_back(idx);
+                return idx;
+            }
+        return std::nullopt;
+    };
+    for (TreeLoad& l : tloads_) {
+        if (!l.used) continue;
+        const std::optional<uint32_t> reg = take();
+        const std::optional<uint32_t> off = l.pick ? take() : reg;
+        if (!reg || !off) {
+            log("no free SGPR to load kernel argument " + l.what);
+            return false;
+        }
+        l.reg = *reg;
+        l.offReg = *off;
+        log("kernel argument " + l.what + ": the tree loads it into s" + std::to_string(l.reg));
+    }
     for (uint32_t idx = 0; idx + 1 < kMaxSgprs && scratchPair_.size() < pairs; idx += 2)
         if (free[idx] && free[idx + 1]) {
             scratchPair_.push_back(idx);
@@ -1915,6 +1987,7 @@ bool Planner::allocateScratch() {
     for (uint32_t idx : scratch_) top = std::max(top, idx + 1);
     for (uint32_t idx : scratchPair_) top = std::max(top, idx + 2);
     for (uint32_t idx : copyRegs) top = std::max(top, idx + 1);
+    for (uint32_t idx : loadRegs) top = std::max(top, idx + 1);
     if (top > used)
         log("scratch: " + std::to_string(top - used) + " SGPR(s) past the kernel's " +
             std::to_string(used));
@@ -2255,6 +2328,16 @@ std::string loadOffset(const StinkyInstruction& inst) {
     return "?";
 }
 
+/// The constant offset of an SMEM load (0 when it has none), -1 when not a constant.
+int64_t loadOffsetValue(const StinkyInstruction& inst) {
+    const auto& s = inst.getSrcRegs();
+    if (s.size() < 2) return 0;
+    if (s[1].dataType == StinkyRegister::Type::LiteralInt) return s[1].getLiteralInt();
+    if (s[1].dataType == StinkyRegister::Type::LiteralString)
+        return parseIntLiteral(s[1].getLiteralString()).value_or(-1);
+    return -1;
+}
+
 /// The conditional branch (s_cbranch_scc0/1, SCC written in its block) one arm of which alone
 /// leads to \p bb, through blocks with one predecessor and one successor.
 std::optional<Arm> armOf(BasicBlock* bb) {
@@ -2312,16 +2395,8 @@ std::optional<int> Planner::kernarg(StinkyInstruction* use, uint32_t sgpr) {
     if (loads.size() > 2 ||
         !std::all_of(loads.begin(), loads.end(), [](auto* d) { return isLoadB32(*d); }))
         return no("not one or two s_load_b32");
-    const auto offsetValue = [](const StinkyInstruction* x) -> int64_t {
-        const auto& s = x->getSrcRegs();
-        if (s.size() < 2) return 0;
-        if (s[1].dataType == StinkyRegister::Type::LiteralInt) return s[1].getLiteralInt();
-        if (s[1].dataType == StinkyRegister::Type::LiteralString)
-            return parseIntLiteral(s[1].getLiteralString()).value_or(-1);
-        return -1;
-    };
     std::sort(loads.begin(), loads.end(),
-              [&](auto* x, auto* y) { return offsetValue(x) < offsetValue(y); });
+              [&](auto* x, auto* y) { return loadOffsetValue(*x) < loadOffsetValue(*y); });
     std::optional<Arm> arm[2];
     if (loads.size() == 2) {
         arm[0] = armOf(loads[0]->getParent());
@@ -2405,6 +2480,75 @@ std::optional<int> Planner::kernarg(StinkyInstruction* use, uint32_t sgpr) {
     return no("the prologue does not load " + what + " the same way");
 }
 
+/// \p sgpr as \p use (a compare past the anchor) reads it: a kernel argument loaded past the
+/// anchor (one s_load_b32, or two in the arms of a branch whose compare the anchor can repeat)
+/// from base SGPRs final at the anchor and unwritten up to the loads. The tree loads it itself
+/// (kernel arguments do not change during the launch). Index into tloads_.
+std::optional<int> Planner::treeLoad(StinkyInstruction* use, uint32_t sgpr) {
+    const RegUnit unit{RegType::S, sgpr};
+    const auto no = [&](const std::string& why) -> std::optional<int> {
+        const std::string c = comment(*use);
+        log("s" + std::to_string(sgpr) + " of " + mnemonic(*use) +
+            (c.empty() ? "" : "(" + c + ")") + ": the tree cannot load it: " + why);
+        return std::nullopt;
+    };
+    std::vector<StinkyInstruction*> loads;
+    if (!reachingDefsPastAnchor(use, unit, loads)) return no("written in front of the anchor");
+    if (auto it = tloadCache_.find(loads); it != tloadCache_.end()) return it->second;
+    std::optional<int>& result = tloadCache_[loads];
+    if (loads.size() > 2 ||
+        !std::all_of(loads.begin(), loads.end(), [](auto* d) { return isLoadB32(*d); }))
+        return no("not one or two s_load_b32");
+    std::sort(loads.begin(), loads.end(),
+              [&](auto* x, auto* y) { return loadOffsetValue(*x) < loadOffsetValue(*y); });
+    const StinkyRegister base = loads[0]->getSrcRegs()[0];
+    if (!base.isRegister() || base.reg.type != RegType::S || base.reg.num != 2 || isPseudoReg(base))
+        return no("the base is not an SGPR pair");
+    for (StinkyInstruction* d : loads) {
+        const StinkyRegister& b = d->getSrcRegs()[0];
+        if (d->getSrcRegs().size() != 2 || loadOffsetValue(*d) < 0 || !b.isRegister() ||
+            b.reg.type != base.reg.type || b.reg.idx != base.reg.idx || b.reg.num != base.reg.num)
+            return no("not one base SGPR pair and a constant offset");
+    }
+    bool ready = true;
+    forEachUnit({base}, [&](const RegUnit& u) {
+        ready = ready && readyAt(anchor_.at, u) &&
+                std::all_of(loads.begin(), loads.end(), [&](StinkyInstruction* d) {
+                    return unwrittenBetween(anchor_.at, d, u, {}, nullptr, &cut_);
+                });
+    });
+    if (!ready) return no("its base is not final at the anchor");
+    TreeLoad t;
+    t.loads = loads;
+    t.base = base;
+    if (loads.size() == 2) {
+        const std::optional<Arm> a0 = armOf(loads[0]->getParent());
+        const std::optional<Arm> a1 = armOf(loads[1]->getParent());
+        if (!a0 || !a1 || a0->branchBB != a1->branchBB || a0->value == a1->value)
+            return no("two loads, not the two arms of one branch");
+        bool perWave = false;
+        std::optional<Var> pick = recompute(a0->scc, &perWave);
+        if (!pick || perWave || !pick->karg.empty() || !pick->tload.empty() || pick->kmWait ||
+            pick->pairs != 0 || pick->scratch > 1)
+            return no("cannot repeat the branch picking the offset");
+        t.pick = std::move(pick);
+        t.value0 = a0->value;
+    }
+    for (size_t i = 0; i < loads.size(); ++i) t.what += (i ? " / " : "") + loadOffset(*loads[i]);
+    const std::string c = comment(*use);
+    log("kernel argument " + t.what + " (s" + std::to_string(sgpr) + " of " + mnemonic(*use) +
+        (c.empty() ? "" : "(" + c + ")") + "): the prologue does not load it, the tree does");
+    tloads_.push_back(std::move(t));
+    return result = static_cast<int>(tloads_.size()) - 1;
+}
+
+std::set<int> Planner::treeLoadsUsed() const {
+    std::set<int> out;
+    for (const DagSplit& split : splits_)
+        for (const auto& [sgpr, t] : vars_.at(static_cast<size_t>(split.var)).tload) out.insert(t);
+    return out;
+}
+
 /// Upper bound of the tree's bytes: every prefetch unmerged, every compare with its slice per
 /// value, a branch per sequence and per value.
 int64_t Planner::treeBytes() const {
@@ -2436,6 +2580,14 @@ int64_t Planner::treeBytes() const {
         for (const auto& [sgpr, k] : vars_.at(static_cast<size_t>(split.var)).karg)
             if (kargs_.at(static_cast<size_t>(k)).needCopy) copies.insert(k);
     bytes += static_cast<int64_t>(copies.size()) * kInst;
+    // The tree's kernel argument loads (the offset pick: its slice, compare, s_mov_b32 and
+    // s_cselect_b32), and an s_wait_xcnt behind them.
+    const std::set<int> loads = treeLoadsUsed();
+    for (int t : loads) {
+        const TreeLoad& l = tloads_.at(static_cast<size_t>(t));
+        bytes += kInst + (l.pick ? static_cast<int64_t>(l.pick->slice.size() + 3) * kInst : 0);
+    }
+    if (!loads.empty()) bytes += kInst;
     return bytes + (banks ? 2 * kInst : 0);  // the join's word back
 }
 
@@ -2661,6 +2813,8 @@ class Emitter {
     int64_t setBank(BasicBlock* bb, StinkyInstruction* inst);
     void emitSeq(const Item& item, const Item* next);
     void emitSplit(const Item& item, const Item* next);
+    /// The tree's kernel argument loads, at the end of \p bb; the instructions emitted.
+    int64_t emitLoads(BasicBlock* bb);
     const Item& itemOf(bool isSplit, int id) const {
         return items_.at(index_.at({isSplit, id}));
     }
@@ -2729,6 +2883,8 @@ int64_t Emitter::emitTest(BasicBlock* bb, int var, int value) {
                 const KernargCopy& c = p_.kargs_.at(static_cast<size_t>(k));
                 renamed[sgpr] = c.copy.value_or(c.sgpr);
             }
+            for (const auto& [sgpr, t] : v.tload)  // kernel argument -> the tree's load
+                renamed[sgpr] = p_.tloads_.at(static_cast<size_t>(t)).reg;
             const auto src = [&](const StinkyRegister& r) {
                 if (isSgprOrPair(r))
                     if (auto it = renamed.find(r.reg.idx); it != renamed.end())
@@ -2762,6 +2918,71 @@ int64_t Emitter::emitTest(BasicBlock* bb, int var, int value) {
     setComment(cmp, "path-head prefetch: " + p_.varName(var) +
                         (v.kind == VarKind::LastCopy ? " == " + std::to_string(value) : ""));
     return count + setBank(bb, cmp);
+}
+
+int64_t Emitter::emitLoads(BasicBlock* bb) {
+    int64_t count = 0;
+    for (const TreeLoad& l : p_.tloads_) {
+        if (!l.used) continue;
+        StinkyRegister offset = l.loads[0]->getSrcRegs()[1];
+        if (l.pick) {
+            // The branch's compare again (the SGPRs its slice writes in offReg), then the offset
+            // of the arm its SCC takes.
+            const Var& v = *l.pick;
+            std::unordered_map<uint32_t, uint32_t> renamed;
+            const auto src = [&](const StinkyRegister& r) {
+                if (isSgprOrPair(r) && r.reg.num == 1)
+                    if (auto it = renamed.find(r.reg.idx); it != renamed.end())
+                        return StinkyRegister("s", it->second, 1);
+                return r;
+            };
+            const std::string why = "path-head prefetch: for the load of kernel argument " + l.what;
+            for (const StinkyInstruction* s : v.slice) {
+                StinkyInstruction* c = add(bb, static_cast<GFX>(s->getUnifiedOpcode()));
+                for (const StinkyRegister& r : s->getSrcRegs()) c->addSrcReg(src(r));
+                for (const StinkyRegister& r : s->getDestRegs()) {
+                    if (!isSgprOrPair(r)) {
+                        c->addDestReg(r);
+                        continue;
+                    }
+                    c->addDestReg(StinkyRegister("s", l.offReg, 1));
+                    renamed[r.reg.idx] = l.offReg;
+                }
+                setComment(c, why);
+                count += 1 + setBank(bb, c);
+            }
+            StinkyInstruction* cmp = add(bb, static_cast<GFX>(v.compare->getUnifiedOpcode()));
+            for (const StinkyRegister& r : v.cmpSrcs) cmp->addSrcReg(src(r));
+            cmp->addDestReg(StinkyRegister::getSCCRegister());
+            setComment(cmp, why);
+            // One literal per instruction: the SCC 0 offset goes through reg first.
+            StinkyInstruction* mov = add(bb, GFX::s_mov_b32);
+            mov->addDestReg(StinkyRegister("s", l.reg, 1));
+            mov->addSrcReg(l.loads[l.value0 == 1 ? 1 : 0]->getSrcRegs()[1]);  // SCC = 0
+            setComment(mov, why);
+            StinkyInstruction* sel = add(bb, GFX::s_cselect_b32);
+            sel->addDestReg(StinkyRegister("s", l.offReg, 1));
+            sel->addSrcReg(l.loads[l.value0 == 1 ? 0 : 1]->getSrcRegs()[1]);  // SCC = 1
+            sel->addSrcReg(StinkyRegister("s", l.reg, 1));
+            sel->addSrcReg(StinkyRegister::getSCCRegister());
+            setComment(sel, why);
+            offset = StinkyRegister("s", l.offReg, 1);
+            count += 3;
+        }
+        StinkyInstruction* load = add(bb, GFX::s_load_b32);
+        load->addDestReg(StinkyRegister("s", l.reg, 1));
+        load->addSrcReg(l.base);
+        load->addSrcReg(offset);
+        setComment(load, "path-head prefetch: load kernel argument " + l.what);
+        ++count;
+    }
+    // The loads' replay group closes before the tree's prefetches; the tests wait for the data.
+    if (count > 0 && emitXnackWait_) {
+        StinkyInstruction* w = add(bb, GFX::s_wait_xcnt);
+        w->addSrcReg(StinkyRegister(0));
+        ++count;
+    }
+    return count;
 }
 
 void Emitter::emitSeq(const Item& item, const Item* next) {
@@ -2987,6 +3208,7 @@ SwPrefetchPathHead Emitter::run() {
         StinkyInstruction* w = add(a.bb, GFX::s_wait_xcnt);
         w->addSrcReg(StinkyRegister(0));
     }
+    const int64_t loads = emitLoads(a.bb);
 
     BasicBlock* last = a.bb;
     for (size_t i = 0; i < order.size(); ++i) {
@@ -3045,7 +3267,7 @@ SwPrefetchPathHead Emitter::run() {
                              std::to_string(c),
                          cost + sc.at(c));
             };
-        walk(*p_.tree_, "", 0);
+        walk(*p_.tree_, "", loads);
         int64_t lo = std::numeric_limits<int64_t>::max();
         int64_t hi = 0;
         for (const auto& [name, cost] : paths) {
@@ -3056,7 +3278,8 @@ SwPrefetchPathHead Emitter::run() {
         *p_.dbg_ << "[SwPrefetchPathHead] tree at " << a.bb->getLabel() << " in front of "
                  << mnemonic(*a.at) << ": " << paths.size() << " path(s), " << lo << ".." << hi
                  << " instructions per path, " << out_.prefetches.size() << " prefetch(es), "
-                 << items_.size() << " block(s), " << moved.size() << " SALU(s) moved\n";
+                 << items_.size() << " block(s), " << moved.size() << " SALU(s) moved, " << loads
+                 << " instruction(s) loading kernel arguments\n";
     }
     return out_;
 }
