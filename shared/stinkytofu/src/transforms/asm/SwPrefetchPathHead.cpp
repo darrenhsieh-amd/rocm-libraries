@@ -58,6 +58,9 @@ constexpr size_t kMaxCubes = 64;
 constexpr size_t kMaxRecomputeSalus = 12;
 /// Addressable SGPRs on gfx1250 (rocisa MaxSgpr); scratch SGPRs stay below it.
 constexpr uint32_t kMaxSgprs = 106;
+/// System SGPRs the dispatch may fill past the user SGPRs (workgroup id x / y / z, workgroup
+/// info, private segment wave offset).
+constexpr uint32_t kMaxSystemSgprs = 5;
 /// A variable splits the tree only when some node's head (0 lines where the node does not run)
 /// differs by this many lines between its values; below it the union (a few spare lines, often in
 /// the same prefetch) costs less than a compare and a branch per value on every path below.
@@ -403,6 +406,18 @@ std::optional<int> parseIntLiteral(const std::string& text) {
         value < std::numeric_limits<int>::min() || value > std::numeric_limits<int>::max())
         return std::nullopt;
     return static_cast<int>(value);
+}
+
+/// A literal operand spelled as text that is an integer constant of any width ("0xffff0000").
+bool isIntegerText(const std::string& text) {
+    if (text.empty()) return false;
+    char* end = nullptr;
+    errno = 0;
+    if (text[0] == '-')
+        (void)std::strtoll(text.c_str(), &end, 0);
+    else
+        (void)std::strtoull(text.c_str(), &end, 0);
+    return errno == 0 && end == text.c_str() + text.size();
 }
 
 /// Lane 0 is on in EXEC in front of \p at: on every path back the last EXEC write sets a constant
@@ -766,6 +781,9 @@ class Planner {
     /// SGPRs the dispatch fills with kernel arguments (s[0:1] when the descriptor does not say).
     const uint32_t userSgprs_ = static_cast<uint32_t>(
         std::max<uint64_t>(2, func_.getMetaData(kSigUserSgprsMetaKey).value_or(2)));
+    /// The kernel descriptor gives the user SGPR count (else the SGPRs past s[0:1] may hold
+    /// anything the dispatch fills).
+    const bool userSgprsKnown_ = func_.hasMetaData(kSigUserSgprsMetaKey);
 
     std::vector<Var> vars_;
     std::vector<int> domains_;
@@ -2009,6 +2027,9 @@ std::vector<StinkyInstruction*> Planner::reachingDefs(StinkyInstruction* at, con
 /// Every wave of a launch reads the same value at each of \p uses (instruction, unit) and gets
 /// the same from each of \p defs: all of it comes from SALUs and SMEM loads on constants and the
 /// kernel argument pointer, never from a VGPR, a hardware register or a workgroup id (ttmp).
+/// Data only: a value a branch on the workgroup picks (the GEMM a grouped GEMM workgroup finds,
+/// so its kernel arguments, beta and activationType) counts as the launch's; a grouped GEMM whose
+/// GEMMs differ there is rare, and its waves fetch more than the budget assumed.
 bool Planner::launchUniform(std::vector<std::pair<StinkyInstruction*, RegUnit>> uses,
                             std::vector<StinkyInstruction*> defs, std::string& why) const {
     std::set<std::pair<const StinkyInstruction*, RegUnit>> seenUse;
@@ -2050,7 +2071,7 @@ bool Planner::launchUniform(std::vector<std::pair<StinkyInstruction*, RegUnit>> 
                         break;
                     case StinkyRegister::Type::LiteralString: {
                         const std::string& text = r.getLiteralString();
-                        if (!parseIntLiteral(text) && text != "null" && text != "off")
+                        if (!isIntegerText(text) && text != "null" && text != "off")
                             return no(d, "reads " + text);
                         break;
                     }
@@ -2071,7 +2092,13 @@ bool Planner::launchUniform(std::vector<std::pair<StinkyInstruction*, RegUnit>> 
         if (orphan != nullptr)
             return no(at, "reads " + reg + " that reaches " + orphan->getLabel() +
                               ", which has no predecessor");
-        // Live into the kernel: the user SGPRs (kernarg pointer s[0:1], preloaded kernargs).
+        // Live into the kernel: the user SGPRs (kernarg pointer s[0:1], preloaded kernargs) hold
+        // the launch's values, the system SGPRs past them (workgroup ids) do not. With the
+        // descriptor known, an SGPR the dispatch never fills is never read on a path the kernel
+        // runs: that path (e.g. one ArgType's preload into another ArgType's code) adds nothing.
+        if (fromEntry && userSgprsKnown_ && u.first == RegType::S &&
+            u.second >= userSgprs_ + kMaxSystemSgprs)
+            fromEntry = false;
         if (fromEntry && !(u.first == RegType::S && u.second < userSgprs_))
             return no(at, "reads " + reg + " live into the kernel (" + std::to_string(userSgprs_) +
                               " user SGPRs)");
