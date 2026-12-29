@@ -715,8 +715,9 @@ TEST_F(SwPrefetchPathHeadTest, RepeatedCompareReachesPastADiamond) {
 }
 
 // A compare operand loaded in front of the window with no wait for it there, read behind a wait
-// for other loads: another SALU that reads it with no wait in between shows the load is done at
-// the anchor, so the compare repeats (HPLR0 checks beta twice, the second time behind a wait).
+// for other loads: the tree waits for it too. Another SALU that reads it with no wait in between
+// shows the load is done at the anchor, so the tree needs no wait (HPLR0 checks beta twice, the
+// second time behind a wait).
 TEST_F(SwPrefetchPathHeadTest, OperandReadElsewhereWithoutAWaitIsReady) {
     const std::string load = salu("s20 = \"st.s_load_b32\"(s[0:1])");
     const std::string waitAtEdge = salu("\"st.s_wait_kmcnt\"(0)");
@@ -725,11 +726,13 @@ TEST_F(SwPrefetchPathHeadTest, OperandReadElsewhereWithoutAWaitIsReady) {
     const std::string ir = replaceOnce(kernel(load), edgeAnd, waitAtEdge + edgeAnd);
     build(ir);
     ASSERT_TRUE(pathHead.has_value()) << dbg.str();
-    EXPECT_EQ(pathHead->headBytes.count(block("label_Edge")), 0u) << dbg.str();
+    EXPECT_NE(pathHead->headBytes.count(block("label_Edge")), 0u) << dbg.str();
+    EXPECT_NE(dbg.str().find("s20 may still be loading"), std::string::npos) << dbg.str();
     dbg.str("");
     build(replaceOnce(ir, "label_LoopEndL:\n", "label_LoopEndL:\n" + earlyRead));
     ASSERT_TRUE(pathHead.has_value()) << dbg.str();
     EXPECT_NE(pathHead->headBytes.count(block("label_Edge")), 0u) << dbg.str();
+    EXPECT_EQ(dbg.str().find("may still be loading"), std::string::npos) << dbg.str();
 }
 
 // A variable splits the tree only for a difference of a few lines: Plsin's odd half 2 lines
@@ -1056,6 +1059,25 @@ std::string kernargKernel(bool keep = false, int prologueExt = 192, int postExt 
     return ir + "label_Act:\n" + pad(30) + salu("\"st.s_endpgm\"()");
 }
 
+/// Beta (s50) loaded in the prologue on two paths; on the plain one no s_wait_kmcnt 0 follows
+/// (unless \p waitBoth): the kernel waits for it past the main loop, in front of its compare.
+std::string loadingKernel(bool waitBoth) {
+    const auto load = [](int offset) {
+        return salu("s50 = \"st.s_load_b32\"(s[0:1], " + std::to_string(offset) + ")");
+    };
+    const std::string wait = salu("\"st.s_wait_kmcnt\"(0)");
+    const std::string prologue =
+        salu("s51 = \"st.s_and_b32\"(s7, 255)") + salu("SCC12 = \"st.s_cmp_eq_u32\"(s51, 2)") +
+        branch("s_cbranch_scc1", "label_PExt", "SCC12") + "label_PPlain:\n" + load(60) +
+        (waitBoth ? wait : "") + salu("\"st.s_branch\"(label_PDone)") + "label_PExt:\n" + load(96) +
+        wait + "label_PDone:\n";
+    const std::string post = "label_NonEdge:\n" + wait +
+                             salu("SCC11 = \"st.s_cmp_eq_u32\"(s50, 3)") +
+                             branch("s_cbranch_scc1", "label_Act", "SCC11");
+    std::string ir = replaceOnce(kernel(prologue), "label_NonEdge:\n", post);
+    return ir + "label_Act:\n" + pad(30) + salu("\"st.s_endpgm\"()");
+}
+
 /// The tree's compares of the activation value (s_cmp_eq_u32 against 3).
 std::vector<StinkyInstruction*> treeCompares(Function& func) {
     std::vector<StinkyInstruction*> out;
@@ -1073,6 +1095,114 @@ std::vector<StinkyInstruction*> treeCompares(Function& func) {
 }
 
 }  // namespace
+
+// A compare past the anchor on an SGPR an SMEM load may still be filling at the anchor (no
+// s_wait_kmcnt 0 behind it on one path; the kernel waits past the main loop): the tree tests it
+// behind an s_wait_kmcnt 0 of its own. With a wait on both paths, no wait goes into the tree.
+TEST_F(SwPrefetchPathHeadTest, CompareOnALoadStillInFlightWaitsFirst) {
+    for (bool waitBoth : {false, true}) {
+        dbg.str("");
+        build(loadingKernel(waitBoth));
+        ASSERT_TRUE(pathHead.has_value()) << dbg.str();
+        EXPECT_EQ(dbg.str().find("may still be loading") != std::string::npos, !waitBoth)
+            << dbg.str();
+        const std::vector<StinkyInstruction*> cmps = treeCompares(*func);
+        ASSERT_FALSE(cmps.empty()) << dbg.str();
+        for (StinkyInstruction* cmp : cmps) {
+            EXPECT_EQ(cmp->getSrcRegs()[0].reg.idx, 50u);
+            bool waited = false;
+            for (IRBase* n = cmp->getPrev(); n != nullptr; n = n->getPrev())
+                if (auto* x = dyn_cast<StinkyInstruction>(n))
+                    waited = waited || x->getUnifiedOpcode() == GFX::s_wait_kmcnt;
+            EXPECT_EQ(waited, !waitBoth) << cmp->getParent()->getLabel();
+        }
+    }
+}
+
+// A flag set behind the anchor from SGPRs the prologue loads (plsinNoEpilogue: bias / ScaleAlphaVec
+// addresses or'ed, compared with 0) and tested past the main loop: the repeated compare follows the
+// flag up across the main loop, which does not write it, and the tree waits for the loads. A load
+// reused as scratch once the flag is set does not matter. A main loop that writes the flag leaves
+// it opaque.
+TEST_F(SwPrefetchPathHeadTest, FlagSetInFrontOfTheMainLoopIsRepeatedAcrossIt) {
+    for (bool loopWrites : {false, true}) {
+        dbg.str("");
+        const std::string loads = salu("s50 = \"st.s_load_b32\"(s[0:1], 88)") +
+                                  salu("s52 = \"st.s_load_b32\"(s[0:1], 120)");
+        const std::string flag =
+            salu("\"st.s_wait_kmcnt\"(0)") + salu("s53 = \"st.s_or_b32\"(s50, s52)") +
+            salu("SCC13 = \"st.s_cmp_eq_u32\"(s53, 0)") +
+            salu("s54 = \"st.s_cselect_b32\"(1, 0, SCC13)") + salu("s50 = \"st.s_mov_b32\"(0)");
+        const std::string post = "label_NonEdge:\n" + salu("SCC11 = \"st.s_cmp_eq_u32\"(s54, 1)") +
+                                 branch("s_cbranch_scc1", "label_Act", "SCC11");
+        std::string ir = replaceOnce(kernel(loads, flag), "label_NonEdge:\n", post);
+        if (loopWrites)
+            ir = replaceOnce(ir, "label_L1:\n", "label_L1:\n" + salu("s54 = \"st.s_mov_b32\"(0)"));
+        ir += "label_Act:\n" + pad(30) + salu("\"st.s_endpgm\"()");
+        build(ir);
+        ASSERT_TRUE(pathHead.has_value()) << dbg.str();
+        EXPECT_EQ(dbg.str().find("s54 rewritten") == std::string::npos, !loopWrites) << dbg.str();
+        EXPECT_EQ(dbg.str().find("s52 may still be loading") != std::string::npos, !loopWrites)
+            << dbg.str();
+        EXPECT_EQ(prefetchOf("label_Act") != nullptr, !loopWrites) << dbg.str();
+    }
+}
+
+/// Most and fewest s_wait_kmcnt on a path through the tree's blocks (label_PrefetchPathHead_*) from
+/// \p bb, and whether every compare reading one of \p sgprs has a wait in front on its path.
+struct TreeWaits {
+    int most = 0, fewest = 0;
+    bool comparesWaited = true;
+};
+TreeWaits treeWaits(BasicBlock* bb, const std::set<uint32_t>& sgprs, int before = 0) {
+    TreeWaits out;
+    if (bb == nullptr || bb->getLabel().rfind("label_PrefetchPathHead_", 0) != 0) {
+        out.most = out.fewest = before;
+        return out;
+    }
+    int n = before;
+    for (auto it = bb->begin(); it != bb->end(); ++it) {
+        auto* inst = dyn_cast<StinkyInstruction>(it.getNodePtr());
+        if (inst == nullptr) continue;
+        if (inst->getUnifiedOpcode() == GFX::s_wait_kmcnt) ++n;
+        if (inst->getUnifiedOpcode() == GFX::s_cmp_eq_u32 ||
+            inst->getUnifiedOpcode() == GFX::s_or_b32)
+            for (const StinkyRegister& r : inst->getSrcRegs())
+                if (r.isRegister() && r.reg.type == RegType::S && sgprs.count(r.reg.idx) && n == 0)
+                    out.comparesWaited = false;
+    }
+    bool first = true;
+    for (BasicBlock* succ : bb->getSuccessors()) {
+        const TreeWaits w = treeWaits(succ, sgprs, n);
+        out.most = first ? w.most : std::max(out.most, w.most);
+        out.fewest = first ? w.fewest : std::min(out.fewest, w.fewest);
+        out.comparesWaited = out.comparesWaited && w.comparesWaited;
+        first = false;
+    }
+    if (first) out.most = out.fewest = n;
+    return out;
+}
+
+// Two compares past the loop on loads still in flight at the anchor, one under the other: the
+// tree waits once on each path (its own loads are all in front of it, the first wait covers them).
+TEST_F(SwPrefetchPathHeadTest, TreeWaitsForKernelArgumentLoadsOncePerPath) {
+    const std::string loads =
+        salu("s50 = \"st.s_load_b32\"(s[0:1], 88)") + salu("s56 = \"st.s_load_b32\"(s[0:1], 96)");
+    const std::string wait = salu("\"st.s_wait_kmcnt\"(0)");
+    const std::string post = "label_NonEdge:\n" + wait +
+                             salu("SCC11 = \"st.s_cmp_eq_u32\"(s50, 1)") +
+                             branch("s_cbranch_scc1", "label_Act", "SCC11");
+    std::string ir = replaceOnce(kernel(loads), "label_NonEdge:\n", post);
+    ir += "label_Act:\n" + pad(30) + salu("SCC14 = \"st.s_cmp_eq_u32\"(s56, 2)") +
+          branch("s_cbranch_scc1", "label_Act2", "SCC14") + "label_Act1:\n" + pad(30) +
+          salu("\"st.s_endpgm\"()") + "label_Act2:\n" + pad(30) + salu("\"st.s_endpgm\"()");
+    build(ir);
+    ASSERT_TRUE(pathHead.has_value()) << dbg.str();
+    ASSERT_NE(prefetchOf("label_Act2"), nullptr) << dbg.str();
+    const TreeWaits w = treeWaits(block("label_PrefetchPathHead_0"), {50, 56});
+    EXPECT_TRUE(w.comparesWaited) << dbg.str();
+    EXPECT_EQ(w.most, 1) << dbg.str();
+}
 
 // A compare on a kernel argument the post-loop code loads again (one of two offsets picked by
 // ArgType) that the prologue loaded the same way: an s_mov behind the prologue's s_wait_kmcnt 0
