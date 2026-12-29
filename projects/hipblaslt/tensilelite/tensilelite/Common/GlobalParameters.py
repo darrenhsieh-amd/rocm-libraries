@@ -791,7 +791,8 @@ defaultBenchmarkCommonParameters = [
     {"MXScaleFormat": ["Auto"]},
     {"MXLoadInst": ["Auto"]},
     # SwInstructionPrefetch — StinkyTofu software instruction-prefetch mode (single integer):
-    # -1 Auto, 0 Off, 1 Relative (PC-relative), 2 Absolute (label-fixed base). Default 1 (Relative),
+    # -1 Auto, 0 Off, 1 Relative (PC-relative), 2 Absolute (label-fixed base), 3 Lead (Relative with
+    # post-loop prefetch and no per-BB grid: lead prefetches past the main loop). Default 1 (Relative),
     # preserving the legacy default kernel naming. Set -1 (Auto) to opt into Absolute on gfx1250
     # non-Stream-K (Relative otherwise), or 2 for explicit Absolute.
     # Purpose: CP prefetch covers only a bounded window; very large kernels can see early kernel
