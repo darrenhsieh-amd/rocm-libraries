@@ -212,6 +212,7 @@ class SwInstructionPrefetchRelDynamicPass : public StinkyInstPass {
         if (std::any_of(m_entryBursts.begin(), m_entryBursts.end(),
                         [](const EntryBurst& b) { return b.lead; }))
             leadGridAhead(func, before);
+        if (!nodePlan.nodes.empty()) trimGridAtNodeEnds(func, nodePlan, before);
 
         if (m_pathHead) {
             SwPrefetchRelPhase1Accum finalLayout;
@@ -270,8 +271,9 @@ class SwInstructionPrefetchRelDynamicPass : public StinkyInstPass {
     }
 
    private:
-    /// 32 KiB: what the CP window preloads, so a burst plus that window fit the 64 KiB I$.
-    static constexpr int kEntryBurstMaxPrefetches = 8;
+    /// 12 KiB. A node longer than that runs on behind a lead grid (leadGridAhead): a bigger burst
+    /// lands all at once and evicts the node's own head, which the path head prefetch fetched.
+    static constexpr int kEntryBurstMaxPrefetches = 3;
     /// Sizing only: the burst and earlier bursts push the range back a little. What a burst
     /// covers is decided in Phase 2 from final addresses, so a short burst only leaves the grid.
     static constexpr int64_t kEntryBurstSizingSlackBytes = 256;
@@ -592,6 +594,59 @@ class SwInstructionPrefetchRelDynamicPass : public StinkyInstPass {
                                << runEnd << ", " << retargeted
                                << " grid prefetch(es) fetch ahead\n";
         }
+    }
+
+    /// Final layout: a grid prefetch (one not in \p before) in a node fetches up to the node end
+    /// and no further. The code past it is another node, which a wave here does not run next: its
+    /// head is the path head prefetch's, and its own entry burst fetches the rest. When the node
+    /// jumps or falls through into the next node, the grid keeps its length. Lengths only, so no
+    /// address moves.
+    void trimGridAtNodeEnds(Function& func, const SwPrefetchNodePlan& plan,
+                            const std::unordered_set<const StinkyInstruction*>& before) {
+        SwPrefetchRelPhase1Accum layout;
+        computeSwPrefetchRelPhase1Accum(func, &m_asmSetSymbols, layout, nullptr, getName(),
+                                        m_usePerBbAnchorPrefetchGrid);
+        int trimmed = 0;
+        for (const SwPrefetchNode& node : plan.nodes) {
+            if (node.next == nullptr) continue;  // the kernel end: placeEntryBursts' last-line rule
+            const int64_t start = layout.layoutStart.at(node.entry);
+            const int64_t end = layout.layoutStart.at(node.next);
+            std::vector<BasicBlock*> blocks;
+            bool runsOn = false;
+            for (BasicBlock& bb : func) {
+                const int64_t at = layout.layoutStart.at(&bb);
+                if (at < start || at >= end) continue;
+                blocks.push_back(&bb);
+                for (const BasicBlock* succ : bb.getSuccessors())
+                    runsOn = runsOn || succ == node.next;
+            }
+            if (runsOn) continue;
+            for (BasicBlock* bb : blocks)
+                for (IRBase& n : *bb) {
+                    auto* p = dyn_cast<StinkyInstruction>(&n);
+                    if (p == nullptr || p->getUnifiedOpcode() != GFX::s_prefetch_inst_pc_rel ||
+                        before.count(p) != 0)
+                        continue;
+                    const std::vector<StinkyRegister>& src = p->getSrcRegs();
+                    const int64_t from = layout.layoutGlobal.at(p) +
+                                         getEffectiveBaseSizeInBytes(*p) +
+                                         src.at(0).getLiteralInt();
+                    const int64_t lines = src.at(2).getLiteralInt() + 1;
+                    const int64_t fromLine = from / kICacheLineBytes * kICacheLineBytes;
+                    if (from >= end || fromLine + lines * kICacheLineBytes <= end) continue;
+                    const int64_t keep = (end - fromLine + kICacheLineBytes - 1) / kICacheLineBytes;
+                    setSwPrefetchInstPcRelLines(*p, keep);
+                    ++trimmed;
+                    if (m_debug)
+                        *m_debugStream << "[" << getName() << "] grid prefetch in \""
+                                       << bb->getLabel() << "\" fetches from " << from << ": "
+                                       << lines << " -> " << keep << " lines, node \""
+                                       << node.entry->getLabel() << "\" ends at " << end << "\n";
+                }
+        }
+        if (m_debug)
+            *m_debugStream << "[" << getName() << "] " << trimmed
+                           << " grid prefetch(es) stop at their node end\n";
     }
 
     /// True when a placed burst reaches \p bb and fetches all of it (\p blockEndGlobal is final:
