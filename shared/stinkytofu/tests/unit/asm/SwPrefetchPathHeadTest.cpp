@@ -1000,4 +1000,140 @@ TEST_F(SwPrefetchPathHeadTest, TooManyLeavesNoPathHead) {
     EXPECT_EQ(count(GFX::s_prefetch_inst_pc_rel), 0);
 }
 
+/// A kernel argument picked by ArgType (s7 & 255 == 2: offset 192, else 120): the prologue loads it
+/// into s50 (then rewrites s50 unless \p keep), NonEdge loads it into s28 and jumps to Act when it
+/// is 3. \p prologueExt / \p postExt: the offsets the ArgType 2 arms load.
+std::string kernargKernel(bool keep = false, int prologueExt = 192, int postExt = 192,
+                          int prologueArgType = 2) {
+    const auto load = [](const std::string& dest, int offset) {
+        return salu(dest + " = \"st.s_load_b32\"(s[0:1], " + std::to_string(offset) + ")");
+    };
+    const std::string prologue =
+        salu("s51 = \"st.s_and_b32\"(s7, 255)") +
+        salu("SCC12 = \"st.s_cmp_eq_u32\"(s51, " + std::to_string(prologueArgType) + ")") +
+        branch("s_cbranch_scc1", "label_PExt", "SCC12") + "label_PPlain:\n" + load("s50", 120) +
+        salu("\"st.s_branch\"(label_PDone)") + "label_PExt:\n" + load("s50", prologueExt) +
+        "label_PDone:\n" + salu("\"st.s_wait_kmcnt\"(0)") +
+        (keep ? "" : salu("s50 = \"st.s_or_b32\"(s50, s51)"));
+    const std::string post =
+        "label_NonEdge:\n" + salu("s29 = \"st.s_and_b32\"(s7, 255)") +
+        salu("SCC10 = \"st.s_cmp_eq_u32\"(s29, 2)") +
+        branch("s_cbranch_scc1", "label_ArgExt", "SCC10") + "label_ArgPlain:\n" + load("s28", 120) +
+        salu("\"st.s_branch\"(label_ArgDone)") + "label_ArgExt:\n" + load("s28", postExt) +
+        "label_ArgDone:\n" + salu("\"st.s_wait_kmcnt\"(0)") + salu("s29 = \"st.s_mov_b32\"(3)") +
+        salu("SCC11 = \"st.s_cmp_eq_u32\"(s28, s29)") +
+        branch("s_cbranch_scc1", "label_Act", "SCC11");
+    std::string ir = replaceOnce(kernel(prologue), "label_NonEdge:\n", post);
+    return ir + "label_Act:\n" + pad(30) + salu("\"st.s_endpgm\"()");
+}
+
+/// The tree's compares of the activation value (s_cmp_eq_u32 against 3).
+std::vector<StinkyInstruction*> treeCompares(Function& func) {
+    std::vector<StinkyInstruction*> out;
+    for (BasicBlock& bb : func) {
+        if (bb.getLabel().rfind("label_PrefetchPathHead_", 0) != 0) continue;
+        for (auto it = bb.begin(); it != bb.end(); ++it)
+            if (auto* inst = dyn_cast<StinkyInstruction>(it.getNodePtr());
+                inst && inst->getUnifiedOpcode() == GFX::s_cmp_eq_u32 &&
+                inst->getSrcRegs().size() == 2 &&
+                inst->getSrcRegs()[1].dataType == StinkyRegister::Type::LiteralInt &&
+                inst->getSrcRegs()[1].getLiteralInt() == 3)
+                out.push_back(inst);
+    }
+    return out;
+}
+
 }  // namespace
+
+// A compare on a kernel argument the post-loop code loads again (one of two offsets picked by
+// ArgType) that the prologue loaded the same way: an s_mov behind the prologue's s_wait_kmcnt 0
+// keeps the value the prologue then rewrites, the tree compares the copy (the s_mov of the constant
+// folded), and the node the compare jumps to gets its head.
+TEST_F(SwPrefetchPathHeadTest, KernelArgumentThePrologueLoadedIsKeptForTheTree) {
+    build(kernargKernel());
+    ASSERT_TRUE(pathHead.has_value()) << dbg.str();
+    EXPECT_NE(dbg.str().find("kernel argument 120 / 192"), std::string::npos) << dbg.str();
+    BasicBlock* done = block("label_PDone");
+    ASSERT_NE(done, nullptr);
+    StinkyInstruction* wait = find(done, GFX::s_wait_kmcnt);
+    ASSERT_NE(wait, nullptr);
+    auto* copy = dyn_cast<StinkyInstruction>(wait->getNext());
+    ASSERT_NE(copy, nullptr);
+    ASSERT_EQ(copy->getUnifiedOpcode(), GFX::s_mov_b32);
+    EXPECT_EQ(copy->getSrcRegs()[0].reg.idx, 50u);
+    const uint32_t kept = copy->getDestRegs()[0].reg.idx;
+    EXPECT_NE(kept, 50u);
+    EXPECT_NE(kept, 51u);
+    // Nothing else writes the copy up to the tree, and the tree's scratch is another SGPR.
+    for (BasicBlock& bb : *func) {
+        if (bb.getLabel().rfind("label_PrefetchPathHead_", 0) != 0) continue;
+        for (auto it = bb.begin(); it != bb.end(); ++it) {
+            auto* inst = dyn_cast<StinkyInstruction>(it.getNodePtr());
+            if (inst == nullptr) continue;
+            for (const StinkyRegister& d : inst->getDestRegs()) {
+                EXPECT_FALSE(d.isRegister() && d.reg.type == RegType::S && d.reg.idx <= kept &&
+                             kept < d.reg.idx + d.reg.num)
+                    << bb.getLabel();
+            }
+        }
+    }
+    const std::vector<StinkyInstruction*> cmps = treeCompares(*func);
+    ASSERT_FALSE(cmps.empty()) << dbg.str();
+    for (StinkyInstruction* cmp : cmps) {
+        EXPECT_EQ(cmp->getSrcRegs()[0].reg.idx, kept);
+    }
+    EXPECT_NE(prefetchOf("label_Act"), nullptr) << dbg.str();
+}
+
+// A jump from in front of the anchor straight to the compare's loads (a zero-iteration launch) that
+// writes the compared SGPR on its own: a tile coming that way never runs the tree, so its write
+// does not count; the tree still compares the kernel argument and prefetches the node's head.
+TEST_F(SwPrefetchPathHeadTest, KernelArgumentWrittenOnAPathPastTheAnchorDoesNotCount) {
+    std::string ir = replaceOnce(kernargKernel(), salu("s51 = \"st.s_and_b32\"(s7, 255)"),
+                                 salu("SCC13 = \"st.s_cmp_eq_u32\"(s52, 0)") +
+                                     branch("s_cbranch_scc1", "label_ZeroIter", "SCC13") +
+                                     "label_Iter:\n" + salu("s51 = \"st.s_and_b32\"(s7, 255)"));
+    ir += "label_ZeroIter:\n" + salu("s28 = \"st.s_mov_b32\"(0)") +
+          salu("\"st.s_branch\"(label_ArgDone)");
+    build(ir);
+    ASSERT_TRUE(pathHead.has_value()) << dbg.str();
+    EXPECT_EQ(dbg.str().find("written in front of the anchor"), std::string::npos) << dbg.str();
+    EXPECT_NE(dbg.str().find("kernel argument 120 / 192"), std::string::npos) << dbg.str();
+    EXPECT_FALSE(treeCompares(*func).empty()) << dbg.str();
+    EXPECT_NE(prefetchOf("label_Act"), nullptr) << dbg.str();
+}
+
+// The prologue leaves the value where it is: the tree compares the prologue's SGPR, no copy.
+TEST_F(SwPrefetchPathHeadTest, KernelArgumentStillInPlaceNeedsNoCopy) {
+    build(kernargKernel(/*keep=*/true));
+    ASSERT_TRUE(pathHead.has_value()) << dbg.str();
+    EXPECT_NE(dbg.str().find("the prologue's s50, read at the anchor"), std::string::npos)
+        << dbg.str();
+    StinkyInstruction* wait = find(block("label_PDone"), GFX::s_wait_kmcnt);
+    ASSERT_NE(wait, nullptr);
+    auto* next = dyn_cast<StinkyInstruction>(wait->getNext());
+    EXPECT_TRUE(next == nullptr || next->getUnifiedOpcode() != GFX::s_mov_b32);
+    const std::vector<StinkyInstruction*> cmps = treeCompares(*func);
+    ASSERT_FALSE(cmps.empty()) << dbg.str();
+    for (StinkyInstruction* cmp : cmps) {
+        EXPECT_EQ(cmp->getSrcRegs()[0].reg.idx, 50u);
+    }
+    EXPECT_NE(prefetchOf("label_Act"), nullptr) << dbg.str();
+}
+
+// Not the same kernel argument: another offset, or the prologue's branch testing another ArgType.
+// The compare stays opaque; the node keeps its entry burst only.
+TEST_F(SwPrefetchPathHeadTest, KernelArgumentLoadedOtherwiseStaysOpaque) {
+    for (const auto& [ir, what] : {std::pair{kernargKernel(false, 196, 192), "offset"},
+                                   std::pair{kernargKernel(false, 192, 192, 3), "branch"}}) {
+        build(ir);
+        ASSERT_TRUE(pathHead.has_value()) << what << "\n" << dbg.str();
+        EXPECT_NE(dbg.str().find("the prologue does not load 120 / 192 the same way"),
+                  std::string::npos)
+            << what << "\n"
+            << dbg.str();
+        EXPECT_TRUE(treeCompares(*func).empty()) << what;
+        EXPECT_EQ(prefetchOf("label_Act"), nullptr) << what;
+        EXPECT_EQ(count(GFX::s_mov_b32), 4) << what;  // the kernel's own
+    }
+}

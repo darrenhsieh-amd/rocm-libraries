@@ -586,6 +586,30 @@ struct Var {
     std::string key;                      // Compare: same key, same value at the anchor
     unsigned scratch = 0;                 // Compare: scratch SGPRs the slice needs, past the pairs
     unsigned pairs = 0;                   // Compare: scratch SGPR pairs the slice needs
+    /// Compare: operand SGPRs holding a kernel argument the prologue loads (index into kargs_);
+    /// the tree reads the prologue's SGPR (or its copy) instead.
+    std::vector<std::pair<uint32_t, int>> karg;
+};
+
+/// A kernel argument a compare past the anchor loads (s_load_b32, or one of two a branch picks)
+/// and the prologue loads the same way into `sgpr`: there behind `wait` (an s_wait_kmcnt 0 that
+/// dominates the anchor). When the prologue rewrites `sgpr` before the anchor, an s_mov behind
+/// `wait` keeps it in `copy` for the tree.
+struct KernargCopy {
+    uint32_t sgpr;
+    StinkyInstruction* wait;
+    bool needCopy;
+    std::string what;  // offsets, for logs and comments
+    std::optional<uint32_t> copy;
+    bool used = false;
+};
+
+/// The conditional branch one arm of which alone leads to a block: the branch's block, the SCC
+/// writer it tests, and the SCC value that takes the arm.
+struct Arm {
+    BasicBlock* branchBB;
+    StinkyInstruction* scc;
+    int value;
 };
 
 struct Anchor {
@@ -720,6 +744,12 @@ class Planner {
     bool launchUniform(std::vector<std::pair<StinkyInstruction*, RegUnit>> uses,
                        std::vector<StinkyInstruction*> defs, std::string& why) const;
     bool launchUniformVar(int var, std::string& why) const;
+    bool reachingDefsPastAnchor(StinkyInstruction* use, const RegUnit& unit,
+                                std::vector<StinkyInstruction*>& out) const;
+    bool sameValue(StinkyInstruction* a, const StinkyRegister& ra, StinkyInstruction* b,
+                   const StinkyRegister& rb, int depth) const;
+    bool sameCompute(StinkyInstruction* a, StinkyInstruction* b, int depth) const;
+    std::optional<int> kernarg(StinkyInstruction* use, uint32_t sgpr);
     int64_t treeBytes() const;
     bool fitBudget();
     bool allocateScratch();
@@ -771,6 +801,11 @@ class Planner {
     std::vector<BasicBlock*> region_;  // reachable from the anchor, reverse post order
     std::unordered_map<const BasicBlock*, Cond> reach_;
     std::map<std::pair<const BasicBlock*, const BasicBlock*>, Cond> loopExits_;
+    /// Conditions of the edges computeReach has taken so far.
+    std::map<std::pair<const BasicBlock*, const BasicBlock*>, Cond> edgeConds_;
+    std::vector<KernargCopy> kargs_;
+    /// kernarg() by the loads past the anchor.
+    std::map<std::vector<StinkyInstruction*>, std::optional<int>> kargCache_;
 
     /// Per path-head node: its blocks in the head, with conditions; head bytes.
     struct NodeHeads {
@@ -1239,6 +1274,8 @@ std::optional<Var> Planner::recompute(StinkyInstruction* def, bool* perWave) {
                        live.end());
             continue;
         }
+        // An SMEM load: the operand may be a kernel argument the prologue loads too (below).
+        if (isSMemLoad(*inst)) break;
         if (!isScalarALU(*inst)) return reject(mnemonic(*inst) + " computes an operand");
         if (chain.size() > kMaxRecomputeSalus) return reject("more than 12 SALUs");
         for (const StinkyRegister& d : inst->getDestRegs())
@@ -1278,11 +1315,26 @@ std::optional<Var> Planner::recompute(StinkyInstruction* def, bool* perWave) {
     if (!scratch) return reject("reads half of an SGPR pair it writes");
     std::unordered_set<const StinkyInstruction*> skip(moves_.begin(), moves_.end());
     skip.insert(chain.begin(), chain.end());
+    std::vector<std::pair<uint32_t, int>> karg;
     for (const RegUnit& u : live) {
         const std::string name = regTypeToString(u.first) + std::to_string(u.second);
         if (u == kSccUnit) return reject("reads SCC from before");
+        if (std::any_of(karg.begin(), karg.end(),
+                        [&](const auto& k) { return k.first == u.second; }))
+            continue;
         const bool movedHere =
             std::any_of(moves_.begin(), moves_.end(), [&](auto* g) { return writesUnit(*g, u); });
+        // Rewritten past the anchor by a kernel argument load the prologue has done the same way:
+        // the compare reads the prologue's SGPR. Only the compare itself may read it.
+        const bool onlyCompareReads = std::none_of(
+            chain.begin(), chain.end() - 1,
+            [&](const StinkyInstruction* x) { return readsUnit(*x, u) || writesUnit(*x, u); });
+        if (defAfter && u.first == RegType::S && !movedHere && onlyCompareReads &&
+            !unwrittenBetween(anchor_.at, def, u, skip, nullptr, &cut_))
+            if (std::optional<int> k = kernarg(def, u.second)) {
+                karg.push_back({u.second, *k});
+                continue;
+            }
         if (!movedHere && !(defAfter ? readyFor(def, u) : readyAt(anchor_.at, u)))
             return reject(name + " not ready");
         if (defAfter) {
@@ -1300,7 +1352,9 @@ std::optional<Var> Planner::recompute(StinkyInstruction* def, bool* perWave) {
     v.op = canonicalCompare(static_cast<GFX>(def->getUnifiedOpcode()), cmpSrcs).op;
     v.slice.assign(chain.begin(), chain.end() - 1);
     v.cmpSrcs = cmpSrcs;
-    // Key: the chain with the values it writes numbered, the compare canonical.
+    v.karg = karg;
+    // Key: the chain with the values it writes numbered, the compare canonical; a kernel argument
+    // by the prologue's load.
     std::unordered_map<uint32_t, int> defs;
     int n = 0;
     const auto operand = [&](const StinkyRegister& r) -> std::string {
@@ -1309,6 +1363,9 @@ std::optional<Var> Planner::recompute(StinkyInstruction* def, bool* perWave) {
                 if (auto it = defs.find(r.reg.idx); it != defs.end() && isSgprOrPair(r))
                     return "%" + std::to_string(it->second) +
                            (r.reg.num == 2 ? "," + std::to_string(defs.at(r.reg.idx + 1)) : "");
+                if (r.reg.type == RegType::S && r.reg.num == 1)
+                    for (const auto& [sgpr, k] : karg)
+                        if (sgpr == r.reg.idx) return "karg" + std::to_string(k);
                 return regTypeToString(r.reg.type) + std::to_string(r.reg.idx) + ":" +
                        std::to_string(r.reg.num);
             case StinkyRegister::Type::LiteralInt:
@@ -1547,6 +1604,7 @@ void Planner::computeReach() {
             } else {
                 e = edgeCond(p, b);
                 noteUse(e, p);
+                edgeConds_[{p, b}] = e;
             }
             acc = algebra_.orCond(acc, algebra_.andCond(r->second, e));
             any = true;
@@ -1742,8 +1800,12 @@ bool Planner::allocateScratch() {
     for (const DagSplit& s : splits_) {
         singles = std::max(singles, vars_.at(s.var).scratch);
         pairs = std::max(pairs, vars_.at(s.var).pairs);
+        for (const auto& [sgpr, k] : vars_.at(s.var).karg)
+            kargs_.at(static_cast<size_t>(k)).used = true;
     }
-    if (singles == 0 && pairs == 0) return true;
+    const bool copies = std::any_of(kargs_.begin(), kargs_.end(),
+                                    [](const KernargCopy& k) { return k.used && k.needCopy; });
+    if (singles == 0 && pairs == 0 && !copies) return true;
     std::unordered_set<uint32_t> reserved;
     const auto reserve = [&](const RegUnit& u) {
         if (u.first == RegType::S) reserved.insert(u.second);
@@ -1762,6 +1824,8 @@ bool Planner::allocateScratch() {
     }
     if (tags_.exit) reserved.insert(static_cast<uint32_t>(*tags_.exit));
     reserved.insert(counters_.begin(), counters_.end());
+    for (const KernargCopy& k : kargs_)
+        if (k.used) reserved.insert(k.sgpr);
     for (BasicBlock& b : func_)
         for (auto it = b.begin(); it != b.end(); ++it) {
             auto* inst = dyn_cast<StinkyInstruction>(it.getNodePtr());
@@ -1771,11 +1835,39 @@ bool Planner::allocateScratch() {
             forEachUnit(inst->getDestRegs(), reserve);
         }
     const uint32_t used = highestRegisterCount(func_, RegType::S);
+    // A kernel argument copy: an SGPR dead behind its wait and unwritten from there to the anchor
+    // (so dead past the tree too). From the kernel's top SGPR down (scratch takes the low ones),
+    // then past it.
+    std::vector<uint32_t> order;
+    for (uint32_t idx = std::min(used, kMaxSgprs); idx-- > 0;) order.push_back(idx);
+    for (uint32_t idx = used; idx < kMaxSgprs; ++idx) order.push_back(idx);
+    std::unordered_set<uint32_t> copyRegs;
+    for (KernargCopy& k : kargs_) {
+        if (!k.used || !k.needCopy) continue;
+        for (uint32_t idx : order) {
+            if (k.copy) break;
+            if (reserved.count(idx) != 0 || copyRegs.count(idx) != 0) continue;
+            const RegUnit u{RegType::S, idx};
+            if (idx < used &&
+                (isUnitLiveFrom(k.wait->getParent(), std::next(IRList::iterator(k.wait)), u) ||
+                 !unwrittenBetween(k.wait, anchor_.at, u)))
+                continue;
+            k.copy = idx;
+            copyRegs.insert(idx);
+        }
+        if (!k.copy) {
+            log("no free SGPR to keep kernel argument " + k.what);
+            return false;
+        }
+        log("kernel argument " + k.what + ": s" + std::to_string(k.sgpr) + " kept in s" +
+            std::to_string(*k.copy));
+    }
     std::vector<bool> free(kMaxSgprs, false);
     for (uint32_t idx = 0; idx < kMaxSgprs; ++idx)
-        free[idx] = idx >= used || (reserved.count(idx) == 0 &&
-                                    !isUnitLiveFrom(anchor_.bb, IRList::iterator(anchor_.at),
-                                                    RegUnit{RegType::S, idx}));
+        free[idx] = copyRegs.count(idx) == 0 &&
+                    (idx >= used || (reserved.count(idx) == 0 &&
+                                     !isUnitLiveFrom(anchor_.bb, IRList::iterator(anchor_.at),
+                                                     RegUnit{RegType::S, idx})));
     for (uint32_t idx = 0; idx + 1 < kMaxSgprs && scratchPair_.size() < pairs; idx += 2)
         if (free[idx] && free[idx + 1]) {
             scratchPair_.push_back(idx);
@@ -1790,6 +1882,7 @@ bool Planner::allocateScratch() {
     uint32_t top = 0;
     for (uint32_t idx : scratch_) top = std::max(top, idx + 1);
     for (uint32_t idx : scratchPair_) top = std::max(top, idx + 2);
+    for (uint32_t idx : copyRegs) top = std::max(top, idx + 1);
     if (top > used)
         log("scratch: " + std::to_string(top - used) + " SGPR(s) past the kernel's " +
             std::to_string(used));
@@ -2008,6 +2101,273 @@ bool Planner::launchUniformVar(int var, std::string& why) const {
     return false;
 }
 
+/// The instructions writing \p unit whose value reaches \p use from the anchor, along edges whose
+/// conditions (so far computed) agree with the one \p use's block is reached under; paths from a
+/// block the anchor does not reach do not count. False when a path gets back to the anchor's block
+/// or into the main loop.
+bool Planner::reachingDefsPastAnchor(StinkyInstruction* use, const RegUnit& unit,
+                                     std::vector<StinkyInstruction*>& out) const {
+    out.clear();
+    const auto lastWriter = [&](IRBase* node) -> StinkyInstruction* {
+        for (; node != nullptr; node = node->getPrev())
+            if (auto* inst = dyn_cast<StinkyInstruction>(node);
+                inst && !isPseudoInst(inst) && writesUnit(*inst, unit))
+                return inst;
+        return nullptr;
+    };
+    if (StinkyInstruction* d = lastWriter(use->getPrev())) {
+        out.push_back(d);
+        return true;
+    }
+    const auto r = reach_.find(use->getParent());
+    const Cond target = r != reach_.end() ? r->second : Cond::True();
+    std::vector<BasicBlock*> work;
+    const auto up = [&](BasicBlock* bb) {
+        for (BasicBlock* p : bb->getPredecessors()) {
+            if (isCut(&cut_, p, bb)) continue;
+            // A block the anchor does not reach (a jump from in front of the anchor): a tile coming
+            // that way runs no path head prefetch, what it holds does not count.
+            const auto rp = reach_.find(p);
+            if (rp == reach_.end()) continue;
+            const auto e = edgeConds_.find({p, bb});
+            if (e != edgeConds_.end() &&
+                algebra_.andCond(algebra_.andCond(rp->second, e->second), target).isFalse())
+                continue;  // no tile reaching use takes this edge
+            work.push_back(p);
+        }
+    };
+    up(use->getParent());
+    std::unordered_set<BasicBlock*> seen;
+    while (!work.empty()) {
+        BasicBlock* bb = work.back();
+        work.pop_back();
+        if (!seen.insert(bb).second) continue;
+        if (bb == anchor_.bb || mainLoop_.count(bb) != 0) return false;
+        if (StinkyInstruction* d = lastWriter(bb->empty() ? nullptr : bb->rbegin().getNodePtr()))
+            out.push_back(d);
+        else
+            up(bb);
+    }
+    return !out.empty();
+}
+
+/// \p ra as \p a reads it and \p rb as \p b reads it hold the same value (\p a runs first): equal
+/// constants, an SGPR nothing writes from \p a to \p b, or (single SGPRs, \p depth more levels)
+/// one writer each, computing the same from the same.
+bool Planner::sameValue(StinkyInstruction* a, const StinkyRegister& ra, StinkyInstruction* b,
+                        const StinkyRegister& rb, int depth) const {
+    const auto literal = [](const StinkyRegister& r) -> std::optional<int64_t> {
+        if (r.dataType == StinkyRegister::Type::LiteralInt) return r.getLiteralInt();
+        if (r.dataType == StinkyRegister::Type::LiteralString)
+            if (std::optional<int> v = parseIntLiteral(r.getLiteralString())) return *v;
+        return std::nullopt;
+    };
+    if (std::optional<int64_t> x = literal(ra)) {
+        const std::optional<int64_t> y = literal(rb);
+        return y && *x == *y;
+    }
+    if (literal(rb)) return false;
+    if (!ra.isRegister() || !rb.isRegister() || ra.reg.type != RegType::S ||
+        rb.reg.type != RegType::S || ra.reg.num != rb.reg.num || isPseudoReg(ra) || isPseudoReg(rb))
+        return false;
+    if (ra.reg.idx == rb.reg.idx) {
+        bool clean = true;
+        forEachUnit({ra}, [&](const RegUnit& u) { clean = clean && unwrittenBetween(a, b, u); });
+        if (clean) return true;
+    }
+    if (depth <= 0 || ra.reg.num != 1) return false;
+    bool fromEntry = false;
+    const BasicBlock* orphan = nullptr;
+    const std::vector<StinkyInstruction*> da =
+        reachingDefs(a, RegUnit{RegType::S, ra.reg.idx}, fromEntry, &orphan);
+    if (fromEntry || orphan != nullptr || da.size() != 1) return false;
+    const std::vector<StinkyInstruction*> db =
+        reachingDefs(b, RegUnit{RegType::S, rb.reg.idx}, fromEntry, &orphan);
+    if (fromEntry || orphan != nullptr || db.size() != 1) return false;
+    return sameCompute(da[0], db[0], depth - 1);
+}
+
+/// SALUs \p a and \p b compute the same: same opcode, same values read (sameValue).
+bool Planner::sameCompute(StinkyInstruction* a, StinkyInstruction* b, int depth) const {
+    if (!isScalarALU(*a) || a->getUnifiedOpcode() != b->getUnifiedOpcode() ||
+        a->is(InstFlag::IF_ImplicitReadSCC))
+        return false;
+    const auto& sa = a->getSrcRegs();
+    const auto& sb = b->getSrcRegs();
+    if (sa.size() != sb.size()) return false;
+    for (size_t i = 0; i < sa.size(); ++i)
+        if (!sameValue(a, sa[i], b, sb[i], depth)) return false;
+    return true;
+}
+
+/// `s_load_b32 sN, s[base], offset...` writing one SGPR.
+bool isLoadB32(const StinkyInstruction& inst) {
+    if (inst.getUnifiedOpcode() != GFX::s_load_b32 || inst.getSrcRegs().empty()) return false;
+    int dests = 0;
+    for (const StinkyRegister& d : inst.getDestRegs())
+        if (d.isRegister() && d.reg.type == RegType::S && d.reg.num == 1) ++dests;
+    return dests == 1 && inst.getDestRegs().size() == 1;
+}
+
+std::string loadOffset(const StinkyInstruction& inst) {
+    const auto& s = inst.getSrcRegs();
+    if (s.size() < 2) return "0";
+    if (s[1].dataType == StinkyRegister::Type::LiteralInt)
+        return std::to_string(s[1].getLiteralInt());
+    if (s[1].dataType == StinkyRegister::Type::LiteralString) return s[1].getLiteralString();
+    return "?";
+}
+
+/// The conditional branch (s_cbranch_scc0/1, SCC written in its block) one arm of which alone
+/// leads to \p bb, through blocks with one predecessor and one successor.
+std::optional<Arm> armOf(BasicBlock* bb) {
+    std::unordered_set<BasicBlock*> seen;
+    for (BasicBlock* b = bb; seen.insert(b).second;) {
+        const std::unordered_set<BasicBlock*> preds(b->getPredecessors().begin(),
+                                                    b->getPredecessors().end());
+        if (preds.size() != 1) return std::nullopt;
+        BasicBlock* p = *preds.begin();
+        if (p->getSuccessors().size() == 1) {
+            b = p;
+            continue;
+        }
+        if (p->getSuccessors().size() != 2 || p->getSuccessors()[0] == p->getSuccessors()[1])
+            return std::nullopt;
+        StinkyInstruction* term = nullptr;
+        IRBase* node = nullptr;
+        for (auto it = p->rbegin(); it != p->rend() && term == nullptr; ++it)
+            if (auto* inst = dyn_cast<StinkyInstruction>(it.getNodePtr());
+                inst && !isPseudoInst(inst) && isConditionalBranch(*inst)) {
+                term = inst;
+                node = inst->getPrev();
+            }
+        if (term == nullptr) return std::nullopt;
+        const uint16_t op = term->getUnifiedOpcode();
+        if (op != GFX::s_cbranch_scc0 && op != GFX::s_cbranch_scc1) return std::nullopt;
+        StinkyInstruction* scc = nullptr;
+        for (; node != nullptr && scc == nullptr; node = node->getPrev())
+            if (auto* inst = dyn_cast<StinkyInstruction>(node);
+                inst && !isPseudoInst(inst) && writesUnit(*inst, kSccUnit))
+                scc = inst;
+        if (scc == nullptr) return std::nullopt;
+        const bool toTaken = b->getLabel() == getBranchTarget(*term);
+        return Arm{p, scc, toTaken == (op == GFX::s_cbranch_scc1) ? 1 : 0};
+    }
+    return std::nullopt;
+}
+
+/// \p sgpr as \p use (a compare past the anchor) reads it: a kernel argument loaded past the
+/// anchor (one s_load_b32, or two in the arms of a branch) that the prologue loads the same way
+/// (same base SGPRs unwritten in between, same offsets, a branch computing the same) into one
+/// SGPR, complete behind an s_wait_kmcnt 0 dominating the anchor. Index into kargs_.
+std::optional<int> Planner::kernarg(StinkyInstruction* use, uint32_t sgpr) {
+    const RegUnit unit{RegType::S, sgpr};
+    const auto no = [&](const std::string& why) -> std::optional<int> {
+        const std::string c = comment(*use);
+        log("s" + std::to_string(sgpr) + " of " + mnemonic(*use) +
+            (c.empty() ? "" : "(" + c + ")") + ": no kernel argument the prologue holds: " + why);
+        return std::nullopt;
+    };
+    std::vector<StinkyInstruction*> loads;
+    if (!reachingDefsPastAnchor(use, unit, loads)) return no("written in front of the anchor");
+    if (auto it = kargCache_.find(loads); it != kargCache_.end()) return it->second;
+    std::optional<int>& result = kargCache_[loads];
+    if (loads.size() > 2 ||
+        !std::all_of(loads.begin(), loads.end(), [](auto* d) { return isLoadB32(*d); }))
+        return no("not one or two s_load_b32");
+    const auto offsetValue = [](const StinkyInstruction* x) -> int64_t {
+        const auto& s = x->getSrcRegs();
+        if (s.size() < 2) return 0;
+        if (s[1].dataType == StinkyRegister::Type::LiteralInt) return s[1].getLiteralInt();
+        if (s[1].dataType == StinkyRegister::Type::LiteralString)
+            return parseIntLiteral(s[1].getLiteralString()).value_or(-1);
+        return -1;
+    };
+    std::sort(loads.begin(), loads.end(),
+              [&](auto* x, auto* y) { return offsetValue(x) < offsetValue(y); });
+    std::optional<Arm> arm[2];
+    if (loads.size() == 2) {
+        arm[0] = armOf(loads[0]->getParent());
+        arm[1] = armOf(loads[1]->getParent());
+        if (!arm[0] || !arm[1] || arm[0]->branchBB != arm[1]->branchBB ||
+            arm[0]->value == arm[1]->value)
+            return no("two loads, not the two arms of one branch");
+    }
+    const auto sameLoad = [&](StinkyInstruction* p, StinkyInstruction* d) {
+        if (!isLoadB32(*p) || p->getSrcRegs().size() != d->getSrcRegs().size()) return false;
+        for (size_t i = 0; i < p->getSrcRegs().size(); ++i)
+            if (!sameValue(p, p->getSrcRegs()[i], d, d->getSrcRegs()[i], 0)) return false;
+        return true;
+    };
+    const auto destOf = [](const StinkyInstruction* x) { return x->getDestRegs()[0].reg.idx; };
+    // The prologue's loads, by destination SGPR: for each load past the anchor, the matching one.
+    std::map<uint32_t, std::vector<StinkyInstruction*>> found;
+    for (BasicBlock& bb : func_) {
+        if (mainLoop_.count(&bb) != 0) continue;
+        for (auto it = bb.begin(); it != bb.end(); ++it) {
+            auto* p = dyn_cast<StinkyInstruction>(it.getNodePtr());
+            if (p == nullptr || isPseudoInst(p) || !isLoadB32(*p) || afterAnchor(p)) continue;
+            auto& v = found[destOf(p)];
+            v.resize(loads.size(), nullptr);
+            for (size_t i = 0; i < loads.size(); ++i)
+                if (v[i] == nullptr && sameLoad(p, loads[i])) v[i] = p;
+        }
+    }
+    std::string what;
+    for (size_t i = 0; i < loads.size(); ++i) what += (i ? " / " : "") + loadOffset(*loads[i]);
+    for (auto& [x, p] : found) {
+        if (std::any_of(p.begin(), p.end(), [](auto* q) { return q == nullptr; })) continue;
+        if (loads.size() == 2) {
+            const std::optional<Arm> a0 = armOf(p[0]->getParent());
+            const std::optional<Arm> a1 = armOf(p[1]->getParent());
+            // The prologue's branch tests what the one past the anchor does, and takes the same
+            // arm to the same offset.
+            if (!a0 || !a1 || a0->branchBB != a1->branchBB || a0->value != arm[0]->value ||
+                a1->value != arm[1]->value || !sameCompute(a0->scc, arm[0]->scc, 4))
+                continue;
+        }
+        // The latest s_wait_kmcnt 0 dominating the anchor that the prologue's loads (only) reach.
+        const std::set<StinkyInstruction*> want(p.begin(), p.end());
+        StinkyInstruction* wait = nullptr;
+        for (BasicBlock* bb = anchor_.bb; bb != nullptr && wait == nullptr; bb = idom(bb)) {
+            if (mainLoop_.count(bb) != 0) break;
+            IRBase* node = bb == anchor_.bb ? anchor_.at->getPrev()
+                           : bb->empty()    ? nullptr
+                                            : bb->rbegin().getNodePtr();
+            for (; node != nullptr && wait == nullptr; node = node->getPrev()) {
+                auto* w = dyn_cast<StinkyInstruction>(node);
+                if (w == nullptr || w->getUnifiedOpcode() != GFX::s_wait_kmcnt ||
+                    w->getSrcRegs().empty() ||
+                    w->getSrcRegs()[0].dataType != StinkyRegister::Type::LiteralInt ||
+                    w->getSrcRegs()[0].getLiteralInt() != 0)
+                    continue;
+                bool fromEntry = false;
+                const BasicBlock* orphan = nullptr;
+                const std::vector<StinkyInstruction*> reaching =
+                    reachingDefs(w, RegUnit{RegType::S, x}, fromEntry, &orphan);
+                if (!fromEntry && orphan == nullptr &&
+                    std::set<StinkyInstruction*>(reaching.begin(), reaching.end()) == want)
+                    wait = w;
+            }
+        }
+        if (wait == nullptr) continue;
+        const RegUnit xu{RegType::S, x};
+        const bool needCopy =
+            !unwrittenBetween(wait, anchor_.at, xu) ||
+            std::any_of(moves_.begin(), moves_.end(),
+                        [&](const StinkyInstruction* g) { return writesUnit(*g, xu); }) ||
+            (sccLate_ != nullptr && writesUnit(*sccLate_, xu));
+        for (size_t i = 0; i < kargs_.size(); ++i)
+            if (kargs_[i].sgpr == x && kargs_[i].wait == wait) return result = static_cast<int>(i);
+        kargs_.push_back(KernargCopy{x, wait, needCopy, what});
+        log("kernel argument " + what + " (s" + std::to_string(sgpr) + " of " + mnemonic(*use) +
+            "): the prologue's s" + std::to_string(x) +
+            (needCopy ? ", kept by a copy behind its s_wait_kmcnt 0" : ", read at the anchor"));
+        return result = static_cast<int>(kargs_.size()) - 1;
+    }
+    return no("the prologue does not load " + what + " the same way");
+}
+
 /// Upper bound of the tree's bytes: every prefetch unmerged, every compare with its slice per
 /// value, a branch per sequence and per value.
 int64_t Planner::treeBytes() const {
@@ -2032,6 +2392,12 @@ int64_t Planner::treeBytes() const {
             bytes += 2 * kInst;
             banks = true;
         }
+    // The kernel argument copies (in front of the main loop too).
+    std::set<int> copies;
+    for (const DagSplit& split : splits_)
+        for (const auto& [sgpr, k] : vars_.at(static_cast<size_t>(split.var)).karg)
+            if (kargs_.at(static_cast<size_t>(k)).needCopy) copies.insert(k);
+    bytes += static_cast<int64_t>(copies.size()) * kInst;
     return bytes + (banks ? 2 * kInst : 0);  // the join's word back
 }
 
@@ -2321,6 +2687,10 @@ int64_t Emitter::emitTest(BasicBlock* bb, int var, int value) {
                        static_cast<uint32_t>(slot & 1U);
             };
             std::unordered_map<uint32_t, uint32_t> renamed;  // SGPR the chain wrote -> scratch
+            for (const auto& [sgpr, k] : v.karg) {  // kernel argument -> the prologue's (copy)
+                const KernargCopy& c = p_.kargs_.at(static_cast<size_t>(k));
+                renamed[sgpr] = c.copy.value_or(c.sgpr);
+            }
             const auto src = [&](const StinkyRegister& r) {
                 if (isSgprOrPair(r))
                     if (auto it = renamed.find(r.reg.idx); it != renamed.end())
@@ -2495,6 +2865,19 @@ SwPrefetchPathHead Emitter::run() {
         for (int c : p_.splits_[id].seqByValue) place(false, c);
     };
     place(false, p_.tree_->seq);
+
+    // Kernel argument copies, behind their waits.
+    for (const KernargCopy& k : p_.kargs_) {
+        if (!k.used || !k.copy) continue;
+        AsmIRBuilder builder(*k.wait->getParent(), archId_);
+        IRBase* behind = k.wait->getNext();
+        StinkyInstruction* mov = behind != nullptr
+                                     ? builder.create(getMCIDByUOp(GFX::s_mov_b32, archId_), behind)
+                                     : builder.create(getMCIDByUOp(GFX::s_mov_b32, archId_));
+        mov->addDestReg(StinkyRegister("s", *k.copy, 1));
+        mov->addSrcReg(StinkyRegister("s", k.sgpr, 1));
+        setComment(mov, "path-head prefetch: keep kernel argument " + k.what);
+    }
 
     // An open SMEM replay group reaching the anchor closes before the tree's prefetches.
     const bool xcnt =
