@@ -184,6 +184,7 @@
     X(SwInstructionPrefetchEntryWindowBytes, int, 0)                                               \
     X(SwPrefetchPostLoop, bool, false) /* post-loop prefetch past the main loop */                 \
     X(SwPrefetchPathHead, int, 2)      /* path head prefetch: 0 off, 1 window, 2 early */          \
+    X(SwPrefetchLeadOnly, bool, false) /* post-loop prefetch with lead prefetches, no grid */      \
     X(VgprMsbUnusedSlotsDontCare, bool, true)                                                      \
     /* Enable SGPR dedup in logical lowering. Direct conversion uses rocISA's pass. */             \
     X(RemoveDupAssign, bool, true)

@@ -607,6 +607,7 @@ TEST(SwInstructionPrefetchRelDynamicDefaults, ModuleOptionsDefaultToOff) {
     const StinkyAsmModule::ModuleOptions opts{};
     EXPECT_EQ(opts.SwInstructionPrefetchEntryWindowBytes, 0);
     EXPECT_FALSE(opts.SwPrefetchPostLoop);
+    EXPECT_FALSE(opts.SwPrefetchLeadOnly);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -653,7 +654,7 @@ class SwPrefetchPostLoopTest : public SwInstructionPrefetchRelDynamicPassTest {
         return block;
     }
 
-    void run(bool postLoop, bool xnackReplay = false) {
+    void run(bool postLoop, bool xnackReplay = false, bool leadOnly = false) {
         PassManager pm;
         registerAllAnalyses(pm.getAnalysisManager());
         pm.setGemmTileConfig(gemmConfig);
@@ -661,11 +662,12 @@ class SwPrefetchPostLoopTest : public SwInstructionPrefetchRelDynamicPassTest {
         caps.enableXnackReplay = xnackReplay;
         pm.setAsmCapsConfig(caps);
         pm.addPass(createSwInstructionPrefetchRelDynamicPass(
-            std::string{}, true, static_cast<int>(kSwPrefetchFirstGlobalByte), postLoop));
+            std::string{}, true, static_cast<int>(kSwPrefetchFirstGlobalByte), postLoop, leadOnly));
         pm.run(*func);
     }
 
     void expectLeadAcross(const std::vector<BasicBlock*>& run);
+    void expectLeadOnly(const std::vector<BasicBlock*>& node);
 
     /// Byte the k-th prefetch of \p burst fetches from, in the final layout.
     int64_t target(const std::vector<StinkyInstruction*>& burst, size_t k) {
@@ -725,6 +727,65 @@ TEST_F(SwPrefetchPostLoopTest, BlockEnteredFromAnotherNodeIsNotCovered) {
     ASSERT_EQ(plan.nodes.size(), 3u);
     EXPECT_EQ(plan.nodes[1].entry, c);
     EXPECT_EQ(plan.nodes[1].covered, (std::unordered_set<const BasicBlock*>{c}));
+    EXPECT_EQ(plan.nodes[2].entry, far);
+}
+
+// Split rule: a -> b (fall-through) or c, and b -> c; the join c starts a node past a's, so b
+// (10 KiB a wave may skip) starts a node too. Each node's certain blocks: its entry, then the
+// blocks post-dominating it inside the node. Without the rule b stays in a's node.
+TEST_F(SwPrefetchPostLoopTest, SplitSideJoiningPastTheNodeStartsANode) {
+    BasicBlock* loop = addMainLoop();
+    BasicBlock* a = addBlock("a", 2500);
+    BasicBlock* b = addBlock("b", 2500);
+    BasicBlock* c = addBlock("c", 3000);
+    wire(loop, a);
+    wire(a, b);
+    wire(a, c);
+    wire(b, c);
+
+    SwPrefetchRelPhase1Accum layout;
+    computeSwPrefetchRelPhase1Accum(*func, nullptr, layout);
+    ASSERT_EQ(findSwPrefetchNodes(*func, layout).nodes.size(), 2u);
+    const SwPrefetchNodePlan plan = findSwPrefetchNodes(*func, layout, true);
+
+    ASSERT_EQ(plan.nodes.size(), 3u);
+    EXPECT_EQ(plan.nodes[0].entry, a);
+    EXPECT_EQ(plan.nodes[0].end, layout.layoutStart.at(b));
+    EXPECT_EQ(plan.nodes[0].next, b);
+    EXPECT_EQ(plan.nodes[0].certain, (std::vector<const BasicBlock*>{a}));
+    EXPECT_EQ(plan.nodes[1].entry, b);
+    EXPECT_EQ(plan.nodes[1].certain, (std::vector<const BasicBlock*>{b}));
+    EXPECT_EQ(plan.nodes[2].entry, c);
+}
+
+// Split rule: a side that joins again inside the node (a short skip, load C or not) stays in it,
+// and so does a side that is a stub into a node (an s_branch: under 64 B to the node start) even
+// when the node behind it is long. mid, 2 KiB up to the join far, starts a node.
+TEST_F(SwPrefetchPostLoopTest, SplitSidesThatRejoinOrStubStayInTheNode) {
+    BasicBlock* loop = addMainLoop();
+    BasicBlock* a = addBlock("a", 2500);
+    BasicBlock* loadC = addBlock("loadC", 250);  // a -> d past it is a short jump
+    BasicBlock* d = addBlock("d", 1000);
+    BasicBlock* stub = addBlock("stub", 2);
+    BasicBlock* mid = addBlock("mid", 500);  // stub -> far jumps over it: far
+    BasicBlock* far = addBlock("far", 2500);
+    wire(loop, a);
+    wire(a, loadC);
+    wire(a, d);
+    wire(loadC, d);
+    wire(d, stub);
+    wire(d, mid);
+    wire(stub, far);
+    wire(mid, far);
+
+    SwPrefetchRelPhase1Accum layout;
+    computeSwPrefetchRelPhase1Accum(*func, nullptr, layout);
+    const SwPrefetchNodePlan plan = findSwPrefetchNodes(*func, layout, true);
+
+    ASSERT_EQ(plan.nodes.size(), 3u);
+    EXPECT_EQ(plan.nodes[0].entry, a);
+    EXPECT_EQ(plan.nodes[0].certain, (std::vector<const BasicBlock*>{a, d}));
+    EXPECT_EQ(plan.nodes[1].entry, mid);
     EXPECT_EQ(plan.nodes[2].entry, far);
 }
 
@@ -1084,4 +1145,203 @@ TEST_F(SwPrefetchPostLoopTest, BurstFollowsTheGridXnackRule) {
         EXPECT_GE(prefetchesIn(*a).size(), 3u) << "replay=" << replay;
         EXPECT_EQ(countSWaitXcnt(*a), replay ? 1 : 0) << "replay=" << replay;
     }
+}
+
+// Lead-only (no per-BB grid), over the blocks of one node: no prefetch fetches the line it sits in;
+// the burst goes first; every line from the burst's first line to the node end is fetched, those
+// past the burst's reach by a prefetch at least 8 KiB ahead of them; a lead prefetch fetches no
+// more than kLeadBytes + 4 KiB ahead, plus the 1 KiB a block it cannot go in (skipped, or a
+// loop) spans at most in these kernels; and nothing is fetched past the node end.
+void SwPrefetchPostLoopTest::expectLeadOnly(const std::vector<BasicBlock*>& node) {
+    SwPrefetchRelPhase1Accum layout;
+    computeSwPrefetchRelPhase1Accum(*func, nullptr, layout);
+    struct Range {
+        int64_t pc, from, to;
+    };
+    std::vector<Range> ranges;
+    for (BasicBlock* b : node)
+        for (StinkyInstruction* p : prefetchesIn(*b)) {
+            const int64_t from = target({p}, 0);
+            ranges.push_back(
+                {layout.layoutGlobal.at(p), from,
+                 from / 128 * 128 + (p->getSrcRegs()[2].getLiteralInt() + 1) * int64_t{128}});
+        }
+    constexpr size_t kBurst = 3;
+    ASSERT_GT(ranges.size(), kBurst);
+    const int64_t start = layout.layoutStart.at(node.front());
+    const int64_t end = layout.layoutStart.at(node.back()) + layout.blockLocalBytes.at(node.back());
+    for (size_t k = 0; k < kBurst; ++k) EXPECT_EQ(ranges[k].pc, start + 8 * int64_t(k));
+    int64_t burstEnd = 0;
+    for (size_t k = 0; k < kBurst; ++k) burstEnd = std::max(burstEnd, ranges[k].to);
+    for (size_t k = kBurst; k < ranges.size(); ++k)
+        EXPECT_LE(ranges[k].from - ranges[k].pc, 12 * 1024 + 1024 + 128)
+            << "the prefetch at " << ranges[k].pc;
+    for (const Range& r : ranges) {
+        EXPECT_GT(r.from / 128, r.pc / 128) << "the prefetch at " << r.pc;
+        EXPECT_LE(r.to, (end + 127) / 128 * 128) << "the prefetch at " << r.pc;
+    }
+    for (int64_t line = ranges[0].from / 128 * 128; line < end; line += 128) {
+        int64_t firstPc = -1;
+        for (const Range& r : ranges)
+            if (r.from / 128 * 128 <= line && line < r.to && (firstPc < 0 || r.pc < firstPc))
+                firstPc = r.pc;
+        ASSERT_GE(firstPc, 0) << "line " << line << " is not fetched";
+        if (line >= burstEnd) {
+            EXPECT_LE(firstPc, line - 8192) << "line " << line;
+        }
+    }
+}
+
+// Lead-only: each node is fetched ahead up to its end, and the kernel gets no grid anywhere: the
+// prologue holds only the entry window, the main loop nothing. big -> y is a far jump (y is a node
+// of its own) and joins x there, past big's node: x, which a wave may skip, starts a node (split
+// rule) and gets a burst of its own; nothing in big fetches it.
+TEST_F(SwPrefetchPostLoopTest, LeadOnlyFetchesAheadToTheNodeEnd) {
+    BasicBlock* loop = addMainLoop();
+    BasicBlock* before = addBlock("before", 9000);
+    BasicBlock* big = addBlock("big", 12000);
+    BasicBlock* x = addBlock("x", 2500);
+    BasicBlock* y = addBlock("y", 2500);
+    wire(loop, before);
+    wire(before, big);
+    wire(loop, big);
+    wire(big, x);
+    wire(big, y);
+    wire(x, y);
+
+    run(true, false, true);
+
+    EXPECT_EQ(countPrefetchInstPcRel(*bb), 1);
+    EXPECT_EQ(countPrefetchInstPcRel(*loop), 0);
+    expectLeadOnly({before});
+    expectLeadOnly({big});
+    EXPECT_EQ(countPrefetchInstPcRel(*x), 3);  // 10 KB: the burst fetches it all
+    EXPECT_EQ(countPrefetchInstPcRel(*y), 3);
+}
+
+// Lead-only: a short branch that skips a small block (load C or not) and joins: the block it can
+// skip holds no prefetch, and the node is fetched ahead past it.
+TEST_F(SwPrefetchPostLoopTest, LeadOnlySkippedBlockHoldsNoPrefetch) {
+    BasicBlock* loop = addMainLoop();
+    BasicBlock* before = addBlock("before", 9000);
+    BasicBlock* head = addBlock("head", 10);
+    BasicBlock* loadC = addBlock("loadC", 250);  // 1000 B: head -> body stays a short jump
+    BasicBlock* body = addBlock("body", 12000);
+    wire(loop, before);
+    wire(before, head);
+    wire(loop, head);
+    wire(head, loadC);
+    wire(head, body);
+    wire(loadC, body);
+
+    run(true, false, true);
+
+    EXPECT_EQ(countPrefetchInstPcRel(*loadC), 0);
+    expectLeadOnly({head, loadC, body});
+}
+
+// Lead-only: a branch out of the node (to another node, like an activation that runs elsewhere):
+// the long block after it, which a wave may skip, starts a node (split rule) and is fetched ahead
+// from its own entry; head, inside one line, gets nothing. Without lead-only the run stops at that
+// branch and the long block gets the grid.
+TEST_F(SwPrefetchPostLoopTest, LeadOnlyBranchOutOfTheNodeStartsANode) {
+    for (bool leadOnly : {true, false}) {
+        SetUp();
+        BasicBlock* loop = addMainLoop();
+        BasicBlock* before = addBlock("before", 9000);
+        BasicBlock* head = addBlock("head", 10);
+        BasicBlock* body = addBlock("body", 12000);
+        BasicBlock* other = addBlock("other", 3000);
+        wire(loop, before);
+        wire(before, head);
+        wire(loop, head);
+        wire(head, other);  // far: a node of its own
+        wire(head, body);
+        wire(loop, other);
+
+        run(true, false, leadOnly);
+
+        if (leadOnly) {
+            EXPECT_EQ(countPrefetchInstPcRel(*head), 0);
+            expectLeadOnly({body});
+            continue;
+        }
+        int ownCode = 0;  // grid prefetches fetching the 4 KiB they sit in
+        SwPrefetchRelPhase1Accum layout;
+        computeSwPrefetchRelPhase1Accum(*func, nullptr, layout);
+        for (StinkyInstruction* p : prefetchesIn(*body))
+            ownCode += target({p}, 0) / 128 == layout.layoutGlobal.at(p) / 128;
+        EXPECT_GT(ownCode, 0);
+    }
+}
+
+// Lead-only: head branches to a node far away or runs on into tail, under a line (too short to
+// start a node). Only head runs for certain: the burst stops at its last line, short of tail's.
+TEST_F(SwPrefetchPostLoopTest, LeadOnlyBurstStopsAtTheLastCertainLine) {
+    BasicBlock* loop = addMainLoop();
+    BasicBlock* before = addBlock("before", 9000);
+    BasicBlock* head = addBlock("head", 1500);
+    BasicBlock* tail = addBlock("tail", 31);
+    BasicBlock* far = addBlock("far", 3000);
+    wire(loop, before);
+    wire(before, head);
+    wire(loop, head);
+    wire(head, tail);
+    wire(head, far);
+    wire(loop, far);
+
+    run(true, false, true);
+
+    SwPrefetchRelPhase1Accum layout;
+    computeSwPrefetchRelPhase1Accum(*func, nullptr, layout);
+    const auto lineEnd = [&](BasicBlock* b) {
+        return (layout.layoutStart.at(b) + layout.blockLocalBytes.at(b) + 127) / 128 * 128;
+    };
+    ASSERT_GT(lineEnd(tail), lineEnd(head));
+    const std::vector<StinkyInstruction*> burst = prefetchesIn(*head);
+    ASSERT_FALSE(burst.empty());
+    int64_t reach = 0;
+    for (size_t k = 0; k < burst.size(); ++k) {
+        const int64_t from = target(burst, k);
+        const int64_t to = from / 128 * 128 + (burst[k]->getSrcRegs()[2].getLiteralInt() + 1) * 128;
+        EXPECT_LE(to, lineEnd(head)) << "prefetch " << k;
+        reach = std::max(reach, to);
+    }
+    EXPECT_EQ(reach, lineEnd(head));
+}
+
+// Lead-only: a loop inside the node (its back branch is short) holds no prefetch; the prefetches
+// before it fetch its body, and the code past it is fetched ahead as before.
+TEST_F(SwPrefetchPostLoopTest, LeadOnlyLoopInTheNodeHoldsNoPrefetch) {
+    BasicBlock* loop = addMainLoop();
+    BasicBlock* before = addBlock("before", 9000);
+    BasicBlock* a = addBlock("a", 4000);
+    BasicBlock* inner = addBlock("inner", 200);
+    BasicBlock* tail = addBlock("tail", 8000);
+    wire(loop, before);
+    wire(before, a);
+    wire(loop, a);
+    wire(a, inner);
+    wire(inner, inner);
+    wire(inner, tail);
+
+    run(true, false, true);
+
+    EXPECT_EQ(countPrefetchInstPcRel(*inner), 0);
+    expectLeadOnly({a, inner, tail});
+}
+
+// Lead-only without a main loop: no nodes, and no grid either; only the entry window.
+TEST_F(SwPrefetchPostLoopTest, LeadOnlyWithoutNodesHasOnlyTheEntryWindow) {
+    createVAddInBlock(bb, arch, 0, 1, 2);
+    BasicBlock* a = addBlock("a", 4000);
+    BasicBlock* c = addBlock("c", 5000);
+    wire(bb, a);
+    wire(a, c);
+
+    run(true, false, true);
+
+    EXPECT_EQ(countPrefetchInstPcRel(*bb), 8);
+    EXPECT_EQ(countPrefetchInstPcRel(*a), 0);
+    EXPECT_EQ(countPrefetchInstPcRel(*c), 0);
 }

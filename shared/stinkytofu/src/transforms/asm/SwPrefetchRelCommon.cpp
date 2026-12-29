@@ -1564,6 +1564,24 @@ std::vector<StinkyInstruction*> insertSwPrefetchInstPcRelAtBlockStart(BasicBlock
     return prefetches;
 }
 
+StinkyInstruction* insertSwPrefetchInstPcRelBeforeInst(BasicBlock& bb,
+                                                       IRList::iterator insertBefore,
+                                                       GfxArchID archId, bool emitXnackWait) {
+    if (getMCIDByUOp(GFX::s_prefetch_inst_pc_rel, archId) == nullptr) return nullptr;
+    AsmIRBuilder builder(bb, archId);
+    int64_t unused = 0;
+    insertSwPrefetchInstPcRelBefore(bb, insertBefore, archId, builder, nullptr, 0, 0, unused,
+                                    nullptr, emitXnackWait);
+    // The insert can move in front of a setter or a tensor op: the prefetch is the node it
+    // put right before its anchor, and the anchor is still \p insertBefore or ahead of it.
+    for (IRList::iterator it = insertBefore; it != bb.begin();) {
+        --it;
+        auto* inst = dyn_cast<StinkyInstruction>(it.getNodePtr());
+        if (inst != nullptr && inst->getUnifiedOpcode() == GFX::s_prefetch_inst_pc_rel) return inst;
+    }
+    return nullptr;
+}
+
 void setSwPrefetchInstPcRelOffset(StinkyInstruction& prefetch, int64_t offset) {
     prefetch.setSrcReg(0, StinkyRegister(static_cast<int32_t>(offset)));
 }

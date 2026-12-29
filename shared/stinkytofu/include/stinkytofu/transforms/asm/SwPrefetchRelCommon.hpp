@@ -11,6 +11,7 @@
 #include <vector>
 
 #include "stinkytofu/Export.hpp"
+#include "stinkytofu/core/IRBase.hpp"
 #include "stinkytofu/hardware/ArchHelper.hpp"
 
 namespace stinkytofu {
@@ -170,6 +171,13 @@ STINKYTOFU_EXPORT int insertSwPrefetchLabelsDynamicPerBbAnchor(
 /// `setSwPrefetchInstPcRelOffset` once the layout is known.
 STINKYTOFU_EXPORT std::vector<StinkyInstruction*> insertSwPrefetchInstPcRelAtBlockStart(
     BasicBlock& bb, int count, GfxArchID archId, bool emitXnackWait);
+
+/// Inserts one `s_prefetch_inst_pc_rel` (`koffset` 0, `klength` 31) before \p insertBefore, with
+/// the grid's placement rules: in front of a tensor op / `v_nop` pair or an `s_set_vgpr_msb` it
+/// would split, behind an `s_wait_xcnt 0` when an SMEM replay group is open there. The caller keeps
+/// it out of an `s_getpc_b64` chain.
+STINKYTOFU_EXPORT StinkyInstruction* insertSwPrefetchInstPcRelBeforeInst(
+    BasicBlock& bb, IRList::iterator insertBefore, GfxArchID archId, bool emitXnackWait);
 
 /// Sets the `koffset` (bytes from the next instruction) of a prefetch made by the helpers above.
 STINKYTOFU_EXPORT void setSwPrefetchInstPcRelOffset(StinkyInstruction& prefetch, int64_t offset);
