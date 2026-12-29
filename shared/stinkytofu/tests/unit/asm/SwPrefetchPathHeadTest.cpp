@@ -1004,9 +1004,9 @@ TEST_F(SwPrefetchPathHeadTest, IcacheBudgetIgnoresAPathThatReadsAnUnfilledSgpr) 
     EXPECT_NE(dbg.str().find("plsinExit may differ between waves"), std::string::npos) << dbg.str();
 }
 
-// Seven independent far nodes, each run for one bit of s5: 128 leaves, past the limit. No stage
-// one, said in the dump.
-TEST_F(SwPrefetchPathHeadTest, TooManyLeavesNoPathHead) {
+// Seven independent far nodes, each run for one bit of s5: 128 leaves. The leaf count has no
+// limit: the tree goes in.
+TEST_F(SwPrefetchPathHeadTest, ManyLeavesStillGetAPathHead) {
     std::string post;
     for (int i = 0; i < 7; ++i) {
         const std::string n = std::to_string(i);
@@ -1027,9 +1027,9 @@ TEST_F(SwPrefetchPathHeadTest, TooManyLeavesNoPathHead) {
         salu("SCC0 = \"st.s_cmp_le_u32\"(s14, s6)") +
         branch("s_cbranch_scc0", "label_LoopBeginL", "SCC0") + post;
     build(ir);
-    EXPECT_FALSE(pathHead.has_value()) << dbg.str();
-    EXPECT_NE(dbg.str().find("leaves (more than 64)"), std::string::npos) << dbg.str();
-    EXPECT_EQ(count(GFX::s_prefetch_inst_pc_rel), 0);
+    ASSERT_TRUE(pathHead.has_value()) << dbg.str();
+    EXPECT_NE(dbg.str().find("decision tree has 128 leaves"), std::string::npos) << dbg.str();
+    EXPECT_GT(count(GFX::s_prefetch_inst_pc_rel), 0);
 }
 
 /// A kernel argument picked by ArgType (s7 & 255 == 2: offset 192, else 120): the prologue loads it

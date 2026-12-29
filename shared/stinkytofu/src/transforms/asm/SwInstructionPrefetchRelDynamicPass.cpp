@@ -68,7 +68,9 @@ class SwInstructionPrefetchRelDynamicPass : public StinkyInstPass {
         // where the driver has it off there is nothing to replay and nothing to pay for.
         const bool emitXnackWait = passCtx.getAsmCapsConfig().enableXnackReplay;
         int inserted = 0;
-        if (m_usePerBbAnchorPrefetchGrid) {
+        if (m_leadOnly) {
+            // No grid: lead prefetches went in before Phase 1 (planLeadPrefetches).
+        } else if (m_usePerBbAnchorPrefetchGrid) {
             // Real first post-CP byte from Phase 1 (honors alignment gaps), shifted from pre-insert
             // layout into Phase 2's post-insert coordinates so the per-BB grid stays
             // aligned with this BB's actual emitted offsets.
@@ -138,7 +140,7 @@ class SwInstructionPrefetchRelDynamicPass : public StinkyInstPass {
                                             m_usePerBbAnchorPrefetchGrid);
             // A kernel inside P(0) is all in the entry window already.
             if (before.totalLayoutBytes > kSwPrefetchFirstGlobalByte)
-                nodePlan = findSwPrefetchNodes(func, before);
+                nodePlan = findSwPrefetchNodes(func, before, m_leadOnly);
             if (!nodePlan.nodes.empty()) {
                 insertPathHead(func, passCtx, nodePlan, before, archId);
                 entryWindow =
@@ -157,7 +159,7 @@ class SwInstructionPrefetchRelDynamicPass : public StinkyInstPass {
                     *m_debugStream << "[" << getName() << "]   node \"" << node.entry->getLabel()
                                    << "\" [" << node.start << ", " << node.end << ")"
                                    << (node.hasWmma ? " wmma" : "") << ", " << node.covered.size()
-                                   << " blocks covered\n";
+                                   << " blocks covered, " << node.certain.size() << " certain\n";
             }
         }
         std::vector<StinkyInstruction*> hints;
@@ -171,6 +173,7 @@ class SwInstructionPrefetchRelDynamicPass : public StinkyInstPass {
                            << " B: inserted " << entryInserted << " hint(s)\n";
 
         if (!nodePlan.nodes.empty()) planNodeBursts(func, passCtx, nodePlan);
+        if (m_leadOnly && !nodePlan.nodes.empty()) planLeadPrefetches(func, passCtx);
 
         computeSwPrefetchRelPhase1Accum(func, &m_asmSetSymbols, m_phase1,
                                         m_debug ? m_debugStream : nullptr, getName(),
@@ -209,10 +212,14 @@ class SwInstructionPrefetchRelDynamicPass : public StinkyInstPass {
                     if (inst->getUnifiedOpcode() == GFX::s_prefetch_inst_pc_rel)
                         before.insert(inst);
         for (BasicBlock& bb : func) runOnBasicBlock(bb, passCtx);
-        if (std::any_of(m_entryBursts.begin(), m_entryBursts.end(),
-                        [](const EntryBurst& b) { return b.lead; }))
-            leadGridAhead(func, before);
-        if (!nodePlan.nodes.empty()) trimGridAtNodeEnds(func, nodePlan, before);
+        if (m_leadOnly) {
+            placeLeadPrefetches(func);
+        } else {
+            if (std::any_of(m_entryBursts.begin(), m_entryBursts.end(),
+                            [](const EntryBurst& b) { return b.lead; }))
+                leadGridAhead(func, before);
+            if (!nodePlan.nodes.empty()) trimGridAtNodeEnds(func, nodePlan, before);
+        }
 
         if (m_pathHead) {
             SwPrefetchRelPhase1Accum finalLayout;
@@ -265,6 +272,11 @@ class SwInstructionPrefetchRelDynamicPass : public StinkyInstPass {
         m_pathHeadAnchor = anchor;
     }
 
+    /// No per-BB grid anywhere: past each node's burst, lead prefetches (planLeadPrefetches).
+    void setLeadOnly(bool enable) {
+        m_leadOnly = enable;
+    }
+
     /// The module whose PLSIN group tags the path head prefetch reads (may be null).
     void setModule(const StinkyAsmModule* module) {
         m_module = module;
@@ -282,6 +294,11 @@ class SwInstructionPrefetchRelDynamicPass : public StinkyInstPass {
     /// How far ahead a lead grid prefetch fetches: a GL2 miss (~1450 cyc) at ~25 cyc per 128 B
     /// line the wave runs is about 7 KiB of code.
     static constexpr int64_t kLeadBytes = 8192;
+    /// Sizing only: a lead prefetch, with room for an s_wait_xcnt ahead of it.
+    static constexpr int64_t kLeadPrefetchBytes = 12;
+    /// s_getpc_b64 and the instructions after it that build an address from the PC it records
+    /// (the grid's forward window).
+    static constexpr unsigned kGetpcChainInsts = 4;
 
     struct EntryBurst {
         BasicBlock* entry = nullptr;
@@ -297,7 +314,23 @@ class SwInstructionPrefetchRelDynamicPass : public StinkyInstPass {
         std::vector<BasicBlock*> run;
         std::unordered_set<const BasicBlock*> always;
         bool lead = false;
+        /// Lead-only: the prefetches past the burst, in layout order (planLeadPrefetches).
+        std::vector<StinkyInstruction*> ahead;
+        /// Lead-only: the blocks every wave that enters the node runs (SwPrefetchNode::certain);
+        /// the burst and the lead prefetches stop at the end of the one that ends last.
+        std::unordered_set<const BasicBlock*> certain;
+        const BasicBlock* certainLast = nullptr;
     };
+
+    /// Where a node's burst and lead prefetches stop in \p layout: the node end, or lead-only the
+    /// end of its last certain block.
+    int64_t fetchEnd(const EntryBurst& burst, const SwPrefetchRelPhase1Accum& layout) const {
+        if (m_leadOnly && burst.certainLast != nullptr) {
+            auto* bb = const_cast<BasicBlock*>(burst.certainLast);
+            return layout.layoutStart.at(bb) + layout.blockLocalBytes.at(bb);
+        }
+        return burst.next != nullptr ? layout.layoutStart.at(burst.next) : layout.totalLayoutBytes;
+    }
 
     /// Path head prefetch goes in before the entry window is sized: its code sits in the prologue,
     /// so the main loop end moves.
@@ -370,7 +403,9 @@ class SwInstructionPrefetchRelDynamicPass : public StinkyInstPass {
     }
 
     /// Before Phase 1, so its layout already holds the bursts. Each node's burst is sized from the
-    /// layout without bursts: one prefetch per 4 KiB of [max(fetched end, entry), node end).
+    /// layout without bursts: one prefetch per 4 KiB of [max(fetched end, entry), node end);
+    /// lead-only up to the end of the node's last certain block instead, and the last prefetch
+    /// stops there.
     void planNodeBursts(Function& func, PassContext& passCtx, const SwPrefetchNodePlan& plan) {
         const auto& archArr = passCtx.getGemmTileConfig().arch;
         const GfxArchID archId =
@@ -393,36 +428,41 @@ class SwInstructionPrefetchRelDynamicPass : public StinkyInstPass {
             const int64_t headEnd =
                 start / kICacheLineBytes * kICacheLineBytes + pathHeadBytes(entry);
             const int64_t first = std::max<int64_t>({m_fetchedEnd, start, headEnd});
-            const int64_t last = i + 1 < plan.nodes.size()
-                                     ? layout.layoutStart.at(plan.nodes[i + 1].entry)
-                                     : layout.totalLayoutBytes;
+            EntryBurst burst;
+            burst.entry = entry;
+            burst.covered = node.covered;
+            burst.next = node.next;
+            burst.headBytes = pathHeadBytes(entry);
+            if (m_leadOnly) {
+                burst.certain.insert(node.certain.begin(), node.certain.end());
+                for (const BasicBlock* bb : node.certain) {
+                    auto* b = const_cast<BasicBlock*>(bb);
+                    auto* l = const_cast<BasicBlock*>(burst.certainLast);
+                    if (l == nullptr || layout.layoutStart.at(b) + layout.blockLocalBytes.at(b) >
+                                            layout.layoutStart.at(l) + layout.blockLocalBytes.at(l))
+                        burst.certainLast = bb;
+                }
+            }
+            const int64_t last = fetchEnd(burst, layout);
             // Nothing past the line the entry sits in (or all fetched, or the path head prefetch
             // fetches the whole node): no burst, and no grid prefetch either.
             const bool wholeByHead = m_pathHead && m_pathHead->wholeNode.count(entry) != 0;
             if (wholeByHead ||
                 last <= std::max({m_fetchedEnd, (start / kICacheLineBytes + 1) * kICacheLineBytes,
                                   headEnd})) {
-                EntryBurst none;
-                none.entry = entry;
-                none.covered = node.covered;
-                none.headBytes = pathHeadBytes(entry);
-                m_entryBursts.push_back(std::move(none));
+                m_entryBursts.push_back(std::move(burst));
                 continue;
             }
             const int n = static_cast<int>(std::min<int64_t>(
                 kEntryBurstMaxPrefetches,
                 (last - first + kEntryBurstSizingSlackBytes + kSwPrefetchSpacingBytes - 1) /
                     kSwPrefetchSpacingBytes));
-            EntryBurst burst;
             leadRun(order, index, entry, node.next, burst);
             const int64_t runEnd = layout.layoutStart.at(burst.run.back()) +
                                    layout.blockLocalBytes.at(burst.run.back());
-            burst.lead = runEnd + kICacheLineBytes > first + n * kSwPrefetchSpacingBytes;
-            burst.entry = entry;
-            burst.covered = node.covered;
-            burst.next = node.next;
-            burst.trim = node.wholeCovered;
-            burst.headBytes = pathHeadBytes(entry);
+            burst.lead =
+                !m_leadOnly && runEnd + kICacheLineBytes > first + n * kSwPrefetchSpacingBytes;
+            burst.trim = m_leadOnly || node.wholeCovered;
             burst.prefetches =
                 insertSwPrefetchInstPcRelAtBlockStart(*entry, n, archId, emitXnackWait);
             if (m_debug)
@@ -461,10 +501,10 @@ class SwInstructionPrefetchRelDynamicPass : public StinkyInstPass {
                       m_byteOffsetBase / kICacheLineBytes * kICacheLineBytes + burst.headBytes}) +
                  kICacheLineBytes - 1) /
                 kICacheLineBytes * kICacheLineBytes;
-            // A node with nothing inserted past its entry keeps its Phase 1 length: stop there.
-            const int64_t nodeEnd = (burst.next != nullptr ? m_phase1.layoutStart.at(burst.next)
-                                                           : m_phase1.totalLayoutBytes) +
-                                    layoutShift;
+            // A node with nothing inserted past its entry keeps its Phase 1 length: stop there
+            // (lead-only: at the end of its last certain block; the lead prefetches in between
+            // went in before Phase 1).
+            const int64_t nodeEnd = fetchEnd(burst, m_phase1) + layoutShift;
             // No prefetch may start past the kernel's last line: an address past the code can be
             // unmapped, and the prefetch then faults. The burst is sized with slack, so its last
             // prefetch can land there; it fetches the last line instead (the instruction stays: the
@@ -483,6 +523,15 @@ class SwInstructionPrefetchRelDynamicPass : public StinkyInstPass {
                                        << "\": prefetch " << k << " would start at " << from
                                        << ", past the kernel's last line " << kernelLastLine
                                        << ": fetches that line\n";
+                    continue;
+                }
+                if (m_leadOnly && from >= nodeEnd) {
+                    // Sized with slack past the certain code: fetch its last line again, nothing
+                    // a wave may skip.
+                    setSwPrefetchInstPcRelOffset(
+                        *burst.prefetches[k], (nodeEnd - 1) / kICacheLineBytes * kICacheLineBytes -
+                                                  nextPc(burst.prefetches[k]));
+                    setSwPrefetchInstPcRelLines(*burst.prefetches[k], 1);
                     continue;
                 }
                 setSwPrefetchInstPcRelOffset(*burst.prefetches[k],
@@ -649,6 +698,160 @@ class SwInstructionPrefetchRelDynamicPass : public StinkyInstPass {
                            << " grid prefetch(es) stop at their node end\n";
     }
 
+    /// Lead-only, after the bursts and before Phase 1 (which inserts nothing in this mode, so the
+    /// layout here is final up to these prefetches). A node that runs on past what its burst
+    /// fetches (from W) gets one prefetch per 4 KiB up to the end of its last certain block:
+    /// prefetch k fetches the 4 KiB from W + k * 4 KiB and goes kLeadBytes + 4 KiB ahead of it, at
+    /// the last instruction up to there in a certain block (one every wave that enters the node
+    /// runs: what it fetches runs after it); a loop that starts in the node holds none (the
+    /// prefetches before it fetch its body once). With no such instruction between
+    /// the previous prefetch and that point, it goes right after the previous one. Offsets and
+    /// lengths come from the final layout (placeLeadPrefetches).
+    void planLeadPrefetches(Function& func, PassContext& passCtx) {
+        const auto& archArr = passCtx.getGemmTileConfig().arch;
+        const GfxArchID archId =
+            getGfxArchID(static_cast<uint32_t>(archArr[0]), static_cast<uint32_t>(archArr[1]),
+                         static_cast<uint32_t>(archArr[2]));
+        const bool emitXnackWait = passCtx.getAsmCapsConfig().enableXnackReplay;
+        SwPrefetchRelPhase1Accum layout;
+        computeSwPrefetchRelPhase1Accum(func, &m_asmSetSymbols, layout, nullptr, getName(),
+                                        m_usePerBbAnchorPrefetchGrid);
+        const std::vector<Loop> loops = detectLoops(func);
+        std::vector<BasicBlock*> order;
+        std::unordered_map<const BasicBlock*, size_t> index;
+        for (BasicBlock& bb : func) {
+            index[&bb] = order.size();
+            order.push_back(&bb);
+        }
+        const auto roundUp = [](int64_t b) {
+            return (b + kICacheLineBytes - 1) / kICacheLineBytes * kICacheLineBytes;
+        };
+        for (EntryBurst& burst : m_entryBursts) {
+            if (burst.prefetches.empty()) continue;
+            const int64_t start = layout.layoutStart.at(burst.entry);
+            const int64_t nodeEnd =
+                burst.next != nullptr ? layout.layoutStart.at(burst.next) : layout.totalLayoutBytes;
+            const int64_t end = fetchEnd(burst, layout);
+            const StinkyInstruction* last = burst.prefetches.back();
+            const int64_t pastBurst = layout.layoutGlobal.at(const_cast<StinkyInstruction*>(last)) +
+                                      getEffectiveBaseSizeInBytes(*last);
+            // placeEntryBursts' reach, from this layout.
+            const int64_t reach =
+                roundUp(std::max<int64_t>(
+                    {m_fetchedEnd, pastBurst,
+                     start / kICacheLineBytes * kICacheLineBytes + burst.headBytes})) +
+                static_cast<int64_t>(burst.prefetches.size()) * kSwPrefetchSpacingBytes;
+            if (reach >= end) continue;
+            // Each prefetch pushes the node end back by its own bytes.
+            int count = 0;
+            while (reach + count * kSwPrefetchSpacingBytes < end + count * kLeadPrefetchBytes)
+                ++count;
+
+            // The node's blocks.
+            const size_t first = index.at(burst.entry);
+            size_t lastIdx = first;
+            while (lastIdx + 1 < order.size() && order[lastIdx + 1] != burst.next &&
+                   layout.layoutStart.at(order[lastIdx + 1]) < nodeEnd)
+                ++lastIdx;
+            std::unordered_set<const BasicBlock*> inLoop;
+            for (const Loop& loop : loops) {
+                auto h = index.find(loop.headerBB);
+                if (h == index.end() || h->second < first || h->second > lastIdx) continue;
+                for (const BasicBlock* b : loop.bodyBBs) inLoop.insert(b);
+            }
+            struct Spot {
+                BasicBlock* bb;
+                IRList::iterator it;
+                int64_t pc;
+            };
+            std::vector<Spot> spots;
+            for (size_t k = first; k <= lastIdx; ++k) {
+                BasicBlock* bb = order[k];
+                if (burst.certain.count(bb) == 0 || burst.covered.count(bb) == 0 ||
+                    inLoop.count(bb) != 0)
+                    continue;
+                // Not inside an s_getpc_b64 chain: the prefetch would move the PC it records.
+                unsigned chain = 0;
+                for (auto it = bb->begin(); it != bb->end(); ++it) {
+                    auto* inst = dyn_cast<StinkyInstruction>(it.getNodePtr());
+                    if (inst == nullptr || isPseudoInst(inst)) continue;
+                    const bool inChain = chain > 0;
+                    if (chain > 0) --chain;
+                    if (inst->getUnifiedOpcode() == GFX::s_getpc_b64) chain = kGetpcChainInsts;
+                    if (inChain) continue;
+                    const int64_t pc = layout.layoutGlobal.at(inst);
+                    if (pc >= pastBurst) spots.push_back({bb, it, pc});
+                }
+            }
+            if (spots.empty()) {
+                if (m_debug)
+                    *m_debugStream << "[" << getName() << "] lead in \"" << burst.entry->getLabel()
+                                   << "\": no certain block past the burst, [" << reach << ", "
+                                   << end << ") is not fetched ahead\n";
+                continue;
+            }
+            size_t pick = 0;
+            int late = 0;
+            for (int k = 0; k < count; ++k) {
+                const int64_t want = reach + static_cast<int64_t>(k) * kSwPrefetchSpacingBytes -
+                                     kLeadBytes - kSwPrefetchSpacingBytes;
+                while (pick + 1 < spots.size() && spots[pick + 1].pc <= want) ++pick;
+                if (spots[pick].pc > want) ++late;
+                if (StinkyInstruction* p = insertSwPrefetchInstPcRelBeforeInst(
+                        *spots[pick].bb, spots[pick].it, archId, emitXnackWait))
+                    burst.ahead.push_back(p);
+            }
+            if (m_debug)
+                *m_debugStream << "[" << getName() << "] lead in \"" << burst.entry->getLabel()
+                               << "\": " << burst.ahead.size() << " prefetch(es) for layout bytes ["
+                               << reach << ", " << end << "), " << late
+                               << " later than kLeadBytes + 4 KiB ahead\n";
+        }
+    }
+
+    /// Lead-only, final layout: each lead prefetch fetches from where the burst and the lead
+    /// prefetches before it stop (never the line it sits in), up to 4 KiB, to the end of the node's
+    /// last certain block. One with nothing left fetches that block's last line.
+    void placeLeadPrefetches(Function& func) {
+        SwPrefetchRelPhase1Accum layout;
+        computeSwPrefetchRelPhase1Accum(func, &m_asmSetSymbols, layout, nullptr, getName(),
+                                        m_usePerBbAnchorPrefetchGrid);
+        const int64_t kernelLastLine =
+            (layout.totalLayoutBytes - 1) / kICacheLineBytes * kICacheLineBytes;
+        for (const EntryBurst& burst : m_entryBursts) {
+            if (burst.ahead.empty()) continue;
+            const int64_t end = fetchEnd(burst, layout);
+            const int64_t endLine = (end - 1) / kICacheLineBytes * kICacheLineBytes;
+            int64_t frontier = burst.windowEnd;
+            int idle = 0;
+            for (StinkyInstruction* p : burst.ahead) {
+                const int64_t nextPc = layout.layoutGlobal.at(p) + getEffectiveBaseSizeInBytes(*p);
+                const int64_t ownEnd =
+                    (nextPc + kICacheLineBytes - 1) / kICacheLineBytes * kICacheLineBytes;
+                int64_t from = std::max(frontier, ownEnd);
+                int64_t lines = 1;
+                if (from >= end) {
+                    from = std::min(std::max(ownEnd, endLine), kernelLastLine);
+                    ++idle;
+                } else {
+                    lines =
+                        std::min<int64_t>(kSwPrefetchSpacingBytes / kICacheLineBytes,
+                                          (end - from + kICacheLineBytes - 1) / kICacheLineBytes);
+                    frontier = from + lines * kICacheLineBytes;
+                }
+                setSwPrefetchInstPcRelOffset(*p, from - nextPc);
+                setSwPrefetchInstPcRelLines(*p, lines);
+            }
+            if (m_debug)
+                *m_debugStream << "[" << getName() << "] lead behind \"" << burst.entry->getLabel()
+                               << "\": " << burst.ahead.size() << " prefetch(es) fetch ["
+                               << burst.windowEnd << ", " << frontier << "), fetch end " << end
+                               << (idle > 0 ? ", " + std::to_string(idle) + " with nothing left"
+                                            : std::string())
+                               << "\n";
+        }
+    }
+
     /// True when a placed burst reaches \p bb and fetches all of it (\p blockEndGlobal is final:
     /// a covered block gets no insert).
     bool coveredByEntryBurst(const BasicBlock& bb, int64_t blockEndGlobal) const {
@@ -660,6 +863,7 @@ class SwInstructionPrefetchRelDynamicPass : public StinkyInstPass {
     }
 
     bool m_postLoop = false;
+    bool m_leadOnly = false;
     SwPrefetchPathHeadAnchor m_pathHeadAnchor = SwPrefetchPathHeadAnchor::Off;
     const StinkyAsmModule* m_module = nullptr;
     std::optional<SwPrefetchPathHead> m_pathHead;
@@ -691,12 +895,13 @@ char SwInstructionPrefetchRelDynamicPass::ID = 0;
 
 std::unique_ptr<Pass> createSwInstructionPrefetchRelDynamicPass(const std::string& debugOutputPath,
                                                                 bool usePerBbAnchorPrefetchGrid,
-                                                                int entryWindowBytes,
-                                                                bool postLoop) {
+                                                                int entryWindowBytes, bool postLoop,
+                                                                bool leadOnly) {
     auto p = std::make_unique<SwInstructionPrefetchRelDynamicPass>();
     p->setUsePerBbAnchorPrefetchGrid(usePerBbAnchorPrefetchGrid);
     p->setEntryWindowBytes(entryWindowBytes);
-    p->setPostLoop(postLoop);
+    p->setPostLoop(postLoop || leadOnly);
+    p->setLeadOnly(leadOnly);
     p->setDebugOutputPath(debugOutputPath);
     if (!debugOutputPath.empty()) p->setDebug(true);
     return p;
@@ -707,7 +912,9 @@ std::unique_ptr<Pass> createSwInstructionPrefetchRelDynamicPass(StinkyAsmModule&
     auto p = std::make_unique<SwInstructionPrefetchRelDynamicPass>();
     p->setUsePerBbAnchorPrefetchGrid(usePerBbAnchorPrefetchGrid);
     p->setEntryWindowBytes(module.getModuleOptions().SwInstructionPrefetchEntryWindowBytes);
-    p->setPostLoop(module.getModuleOptions().SwPrefetchPostLoop);
+    p->setPostLoop(module.getModuleOptions().SwPrefetchPostLoop ||
+                   module.getModuleOptions().SwPrefetchLeadOnly);
+    p->setLeadOnly(module.getModuleOptions().SwPrefetchLeadOnly);
     p->setPathHead(static_cast<SwPrefetchPathHeadAnchor>(
         std::clamp(module.getModuleOptions().SwPrefetchPathHead, 0, 2)));
     p->setModule(&module);
