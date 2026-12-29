@@ -65,8 +65,6 @@ constexpr uint32_t kMaxSystemSgprs = 5;
 /// differs by this many lines between its values; below it the union (a few spare lines, often in
 /// the same prefetch) costs less than a compare and a branch per value on every path below.
 constexpr int64_t kSplitMinLines = 4;
-/// Leaves past this: no path head prefetch for the kernel.
-constexpr size_t kMaxLeaves = 64;
 /// Two heads one prefetch fetches together leave this many lines spare for the final layout.
 constexpr int64_t kMergeSlackLines = 1;
 /// I$ budget: launches past this many (values of the branches a launch takes one way) count as
@@ -775,7 +773,7 @@ class Planner {
     std::unique_ptr<TreeNode> build(const Assignment& a, size_t& leaves);
     void hoist(TreeNode& t);
     int intern(TreeNode& t, const std::vector<PfDesc>& above);
-    bool buildTree();
+    void buildTree();
     bool named(const std::string& label) const;
     std::vector<StinkyInstruction*> reachingDefs(StinkyInstruction* at, const RegUnit& unit,
                                                  bool& fromEntry, const BasicBlock** orphan) const;
@@ -2042,21 +2040,16 @@ std::string Planner::condString(const Cond& c) const {
     return out;
 }
 
-bool Planner::buildTree() {
+void Planner::buildTree() {
     seqs_.clear();
     splits_.clear();
     seqKeys_.clear();
     splitKeys_.clear();
     size_t leaves = 0;
     tree_ = build(Assignment(vars_.size(), -1), leaves);
-    if (leaves > kMaxLeaves) {
-        log("decision tree has " + std::to_string(leaves) + " leaves (more than " +
-            std::to_string(kMaxLeaves) + "): no path head prefetch");
-        return false;
-    }
+    log("decision tree has " + std::to_string(leaves) + " leaves");
     hoist(*tree_);
     intern(*tree_, {});
-    return true;
 }
 
 /// Some instruction's text operand names \p label (a branch target, a jump offset expression).
@@ -2685,7 +2678,7 @@ bool Planner::fitBudget() {
                          blocks.end());
             for (auto& b : blocks) b.second.end = std::min(b.second.end, h.headEnd);
         }
-        if (!buildTree()) return false;
+        buildTree();
     }
 }
 
@@ -2765,7 +2758,8 @@ bool Planner::run() {
             k == VarKind::Compare)
             splittable_.push_back(static_cast<int>(i));
     }
-    if (!buildTree() || !fitBudget() || !allocateScratch()) return false;
+    buildTree();
+    if (!fitBudget() || !allocateScratch()) return false;
     if (dbg_ != nullptr)
         for (const NodeHeads& h : heads_) {
             *dbg_ << "[SwPrefetchPathHead] node " << plan_.nodes[h.idx].entry->getLabel()

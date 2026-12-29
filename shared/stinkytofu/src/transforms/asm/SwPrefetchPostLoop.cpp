@@ -5,6 +5,8 @@
 
 #include <algorithm>
 #include <cstdlib>
+#include <iterator>
+#include <utility>
 
 #include "stinkytofu/core/BasicBlock.hpp"
 #include "stinkytofu/core/Function.hpp"
@@ -53,9 +55,134 @@ const Loop* findMainLoop(const std::vector<Loop>& loops, const SwPrefetchRelPhas
     return best;
 }
 
+/// Immediate post-dominators: Cooper-Harvey-Kennedy on the reverse CFG, with one exit past every
+/// block without successors. nullptr: the exit; a block that never reaches it has no entry.
+std::unordered_map<const BasicBlock*, const BasicBlock*> postDominators(Function& func) {
+    std::vector<const BasicBlock*> blocks;
+    std::unordered_map<const BasicBlock*, int> id;
+    for (BasicBlock& bb : func) {
+        id[&bb] = static_cast<int>(blocks.size());
+        blocks.push_back(&bb);
+    }
+    const int exit = static_cast<int>(blocks.size());
+    std::vector<std::vector<int>> succ(exit + 1);
+    std::vector<std::vector<int>> pred(exit + 1);
+    for (int b = 0; b < exit; ++b) {
+        for (const BasicBlock* s : blocks[b]->getSuccessors()) {
+            auto it = id.find(s);
+            if (it != id.end()) succ[b].push_back(it->second);
+        }
+        if (succ[b].empty()) succ[b].push_back(exit);
+        for (int s : succ[b]) pred[s].push_back(b);
+    }
+    // Reverse post order of the reverse CFG, from the exit.
+    std::vector<int> order;
+    std::vector<char> seen(exit + 1, 0);
+    std::vector<std::pair<int, size_t>> stack{{exit, 0}};
+    seen[exit] = 1;
+    while (!stack.empty()) {
+        const int b = stack.back().first;
+        const size_t k = stack.back().second++;
+        if (k < pred[b].size()) {
+            const int p = pred[b][k];
+            if (seen[p] == 0) {
+                seen[p] = 1;
+                stack.push_back({p, 0});
+            }
+        } else {
+            order.push_back(b);
+            stack.pop_back();
+        }
+    }
+    std::reverse(order.begin(), order.end());
+    std::vector<int> num(exit + 1, -1);
+    for (size_t i = 0; i < order.size(); ++i) num[order[i]] = static_cast<int>(i);
+    std::vector<int> ipdom(exit + 1, -1);
+    ipdom[exit] = exit;
+    const auto intersect = [&](int a, int b) {
+        while (a != b) {
+            while (num[a] > num[b]) a = ipdom[a];
+            while (num[b] > num[a]) b = ipdom[b];
+        }
+        return a;
+    };
+    for (bool changed = true; changed;) {
+        changed = false;
+        for (size_t i = 1; i < order.size(); ++i) {
+            const int b = order[i];
+            int dom = -1;
+            for (int s : succ[b])
+                if (ipdom[s] != -1) dom = dom == -1 ? s : intersect(s, dom);
+            if (dom != -1 && ipdom[b] != dom) {
+                ipdom[b] = dom;
+                changed = true;
+            }
+        }
+    }
+    std::unordered_map<const BasicBlock*, const BasicBlock*> out;
+    for (int b = 0; b < exit; ++b)
+        if (ipdom[b] != -1) out[blocks[b]] = ipdom[b] == exit ? nullptr : blocks[ipdom[b]];
+    return out;
+}
+
+/// Adds the node starts the split rule asks for (SwPrefetchPostLoop.hpp), until none is left.
+void cutAtSplitSides(Function& func, const SwPrefetchRelPhase1Accum& layout, int64_t mainLoopEnd,
+                     const std::unordered_map<const BasicBlock*, const BasicBlock*>& ipdom,
+                     std::vector<BasicBlock*>& starts,
+                     std::unordered_set<const BasicBlock*>& isStart) {
+    const auto at = [&](const BasicBlock* bb) {
+        return layout.layoutStart.at(const_cast<BasicBlock*>(bb));
+    };
+    const auto up = [&](const BasicBlock* bb) -> const BasicBlock* {
+        auto it = ipdom.find(bb);
+        return it == ipdom.end() ? nullptr : it->second;
+    };
+    for (bool added = true; added;) {
+        added = false;
+        std::sort(starts.begin(), starts.end(),
+                  [&](const BasicBlock* a, const BasicBlock* b) { return at(a) < at(b); });
+        std::vector<BasicBlock*> fresh;
+        for (BasicBlock& bb : func) {
+            const int64_t pos = at(&bb);
+            if (pos < mainLoopEnd) continue;
+            std::vector<BasicBlock*> sides;
+            for (BasicBlock* succ : bb.getSuccessors())
+                if (std::find(sides.begin(), sides.end(), succ) == sides.end())
+                    sides.push_back(succ);
+            if (sides.size() < 2) continue;
+            // The node the split is in: [nodeStart, nodeEnd).
+            auto next = std::upper_bound(starts.begin(), starts.end(), pos,
+                                         [&](int64_t p, const BasicBlock* s) { return p < at(s); });
+            if (next == starts.begin()) continue;
+            const int64_t nodeStart = at(*std::prev(next));
+            const int64_t nodeEnd = next == starts.end() ? layout.totalLayoutBytes : at(*next);
+            const BasicBlock* join = up(&bb);
+            if (join != nullptr && at(join) >= nodeStart && at(join) < nodeEnd) continue;
+            for (BasicBlock* side : sides) {
+                if (at(side) <= pos || isStart.count(side) != 0) continue;
+                int64_t certain = 0;
+                bool stub = false;
+                for (const BasicBlock* x = side; x != nullptr && x != join; x = up(x)) {
+                    if (isStart.count(x) != 0 && certain < kSwPrefetchSplitStubBytes) {
+                        stub = true;
+                        break;
+                    }
+                    certain += layout.blockLocalBytes.at(const_cast<BasicBlock*>(x));
+                }
+                if (stub || certain < kSwPrefetchSplitMinBytes) continue;
+                isStart.insert(side);
+                fresh.push_back(side);
+            }
+        }
+        added = !fresh.empty();
+        starts.insert(starts.end(), fresh.begin(), fresh.end());
+    }
+}
+
 }  // namespace
 
-SwPrefetchNodePlan findSwPrefetchNodes(Function& func, const SwPrefetchRelPhase1Accum& layout) {
+SwPrefetchNodePlan findSwPrefetchNodes(Function& func, const SwPrefetchRelPhase1Accum& layout,
+                                       bool cutAtSplits) {
     SwPrefetchNodePlan plan;
     const std::vector<Loop> loops = detectLoops(func);
     const Loop* mainLoop = findMainLoop(loops, layout);
@@ -83,6 +210,9 @@ SwPrefetchNodePlan findSwPrefetchNodes(Function& func, const SwPrefetchRelPhase1
         starts.push_back(&bb);
         isStart.insert(&bb);
     }
+    const auto ipdom = postDominators(func);
+    if (cutAtSplits && !starts.empty())
+        cutAtSplitSides(func, layout, plan.mainLoopEnd, ipdom, starts, isStart);
 
     for (size_t i = 0; i < starts.size(); ++i) {
         SwPrefetchNode node;
@@ -132,6 +262,11 @@ SwPrefetchNodePlan findSwPrefetchNodes(Function& func, const SwPrefetchRelPhase1
         for (BasicBlock& bb : func)
             if (inNode(&bb) && node.covered.count(&bb) == 0) node.wholeCovered = false;
         node.next = i + 1 < starts.size() ? starts[i + 1] : nullptr;
+        for (const BasicBlock* bb = node.entry; bb != nullptr && inNode(bb);) {
+            node.certain.push_back(bb);
+            auto it = ipdom.find(bb);
+            bb = it == ipdom.end() ? nullptr : it->second;
+        }
         plan.nodes.push_back(std::move(node));
     }
     return plan;

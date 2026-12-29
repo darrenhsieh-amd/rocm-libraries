@@ -29,6 +29,17 @@ struct SwPrefetchRelPhase1Accum;
 /// node. The first block past the main loop also starts a node.
 inline constexpr int64_t kSwPrefetchNearJumpBytes = 1024;
 
+/// Split rule (lead-only mode): a block past the main loop that branches two ways starts nodes at
+/// its sides when they do not meet again inside its node (the post-dominator of the split, its
+/// join, lies past the node or is the kernel's end). A side starts a node when it runs at least
+/// kSwPrefetchSplitMinBytes for certain before the join (the bytes of the blocks that
+/// post-dominate the side), and is not a stub into a node: no node starts within its first
+/// kSwPrefetchSplitStubBytes. Repeated until no side is left: a node a cut makes shorter can lose
+/// a join of its own. Then what a wave runs past a node's entry up to its first branch out is
+/// certain, and its entry burst fetches nothing a wave may skip.
+inline constexpr int64_t kSwPrefetchSplitMinBytes = 128;
+inline constexpr int64_t kSwPrefetchSplitStubBytes = 64;
+
 struct SwPrefetchNode {
     BasicBlock* entry = nullptr;
     int64_t start = 0;  ///< layout bytes [start, end)
@@ -40,6 +51,9 @@ struct SwPrefetchNode {
     /// Every block of the node is covered: nothing but the entry's prefetches goes in it.
     bool wholeCovered = false;
     BasicBlock* next = nullptr;  ///< the next node's entry; nullptr for the last node
+    /// The entry and the blocks that post-dominate it, in chain order, up to the first one outside
+    /// the node: every wave that enters the node runs them.
+    std::vector<const BasicBlock*> certain;
 };
 
 struct SwPrefetchNodePlan {
@@ -51,9 +65,11 @@ struct SwPrefetchNodePlan {
     std::vector<SwPrefetchNode> nodes;  ///< layout order
 };
 
-/// Nodes from the CFG (long branches included) and \p layout; reads only.
+/// Nodes from the CFG (long branches included) and \p layout; reads only. \p cutAtSplits: the
+/// split rule adds node starts too.
 STINKYTOFU_EXPORT SwPrefetchNodePlan findSwPrefetchNodes(Function& func,
-                                                         const SwPrefetchRelPhase1Accum& layout);
+                                                         const SwPrefetchRelPhase1Accum& layout,
+                                                         bool cutAtSplits = false);
 
 /// Post-loop prefetch entry window bytes covering [0, \p mainLoopEnd) once its own hints (8 B each,
 /// plus a possible s_wait_xcnt) push the loop back; at most \p maxBytes.
