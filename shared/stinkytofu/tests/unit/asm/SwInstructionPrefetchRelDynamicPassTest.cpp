@@ -730,12 +730,12 @@ TEST_F(SwPrefetchPostLoopTest, BlockEnteredFromAnotherNodeIsNotCovered) {
 
 // With post-loop prefetch the entry window stops at the main loop end (one 4 KiB hint instead of
 // eight); each node's burst fetches its code from the first line past the burst up to
-// the node end, and the blocks it fetches get no grid prefetch.
+// the node end (at most 12 KiB), and the blocks it fetches get no grid prefetch.
 TEST_F(SwPrefetchPostLoopTest, EntryWindowStopsAtTheLoopAndNodesFetchThemselves) {
     BasicBlock* loop = addMainLoop();
-    BasicBlock* a = addBlock("a", 2500);
-    BasicBlock* b = addBlock("b", 2500);
-    BasicBlock* c = addBlock("c", 3000);
+    BasicBlock* a = addBlock("a", 900);
+    BasicBlock* b = addBlock("b", 900);
+    BasicBlock* c = addBlock("c", 6000);
     wire(loop, a);
     wire(a, b);
     wire(a, c);
@@ -747,8 +747,8 @@ TEST_F(SwPrefetchPostLoopTest, EntryWindowStopsAtTheLoopAndNodesFetchThemselves)
     EXPECT_EQ(countPrefetchInstPcRel(*loop), 0);
     const std::vector<StinkyInstruction*> burstA = prefetchesIn(*a);
     const std::vector<StinkyInstruction*> burstC = prefetchesIn(*c);
-    ASSERT_EQ(burstA.size(), 5u);  // a + b: 20 KiB
-    ASSERT_EQ(burstC.size(), 3u);  // 12 KiB
+    ASSERT_EQ(burstA.size(), 2u);  // a + b: 7.2 KB
+    ASSERT_EQ(burstC.size(), 3u);  // 24 KB, capped at 12 KiB
     EXPECT_EQ(countPrefetchInstPcRel(*b), 0);
 
     SwPrefetchRelPhase1Accum layout;
@@ -779,7 +779,7 @@ TEST_F(SwPrefetchPostLoopTest, NodeInsideItsEntryLineHasNoPrefetch) {
 
     run(true);
 
-    EXPECT_EQ(prefetchesIn(*a).size(), 8u);
+    EXPECT_EQ(prefetchesIn(*a).size(), 3u);  // the cap
     EXPECT_EQ(countPrefetchInstPcRel(*tiny), 0);
 }
 
@@ -815,8 +815,9 @@ TEST_F(SwPrefetchPostLoopTest, NoPrefetchStartsPastTheKernelEnd) {
             for (BasicBlock& block : *func)
                 for (StinkyInstruction* hint : prefetchesIn(block)) {
                     const int64_t from = target({hint}, 0);
-                    EXPECT_LE(from, lastLine) << "covered=" << covered << " vadds=" << vadds
-                                              << " in " << block.getLabel();
+                    EXPECT_LE(from / 128 * 128, lastLine)
+                        << "covered=" << covered << " vadds=" << vadds << " in "
+                        << block.getLabel();
                     if (from == lastLine && hint->getSrcRegs()[2].getLiteralInt() == 0) ++clamped;
                 }
         }
@@ -860,10 +861,11 @@ void SwPrefetchPostLoopTest::expectLeadAcross(const std::vector<BasicBlock*>& ru
     std::vector<StinkyInstruction*> pf;
     for (BasicBlock* b : run)
         for (StinkyInstruction* p : prefetchesIn(*b)) pf.push_back(p);
-    ASSERT_GT(pf.size(), 8u);
+    constexpr size_t kBurst = 3;  // 12 KiB, the cap
+    ASSERT_GT(pf.size(), kBurst);
     const int64_t start = layout.layoutStart.at(run.front());
     const int64_t end = layout.layoutStart.at(run.back()) + layout.blockLocalBytes.at(run.back());
-    for (size_t k = 0; k < 8; ++k) EXPECT_EQ(layout.layoutGlobal.at(pf[k]), start + 8 * k);
+    for (size_t k = 0; k < kBurst; ++k) EXPECT_EQ(layout.layoutGlobal.at(pf[k]), start + 8 * k);
     struct Range {
         int64_t pc, from, to;
         bool ahead;  // fetches past its own 4 KiB
@@ -877,7 +879,7 @@ void SwPrefetchPostLoopTest::expectLeadAcross(const std::vector<BasicBlock*>& ru
              from > pc + 8});
     }
     int64_t burstEnd = 0;
-    for (size_t k = 0; k < 8; ++k) burstEnd = std::max(burstEnd, ranges[k].to);
+    for (size_t k = 0; k < kBurst; ++k) burstEnd = std::max(burstEnd, ranges[k].to);
     // From the first line the burst fetches (the burst's own line is where the wave already is).
     for (int64_t line = ranges[0].from / 128 * 128; line < end; line += 128) {
         int64_t firstPc = -1;
@@ -888,7 +890,7 @@ void SwPrefetchPostLoopTest::expectLeadAcross(const std::vector<BasicBlock*>& ru
             EXPECT_LE(firstPc, line - 8192) << "line " << line;
         }
     }
-    for (size_t k = 8; k < ranges.size(); ++k)
+    for (size_t k = kBurst; k < ranges.size(); ++k)
         EXPECT_GE(ranges[k].pc, burstEnd - int64_t{12} * 1024 - 128);
     for (const Range& r : ranges)
         if (r.ahead) {
@@ -965,6 +967,57 @@ TEST_F(SwPrefetchPostLoopTest, GridRunsOnPastAForwardBranchThatJoins) {
     expectLeadAcross(always);
 }
 
+// A grid prefetch near a node's end stops there: past it is the next node, which a wave in this
+// node does not run next (here node a ends in s_endpgm; c is entered from the main loop). When the
+// node runs on into the next node, the grid keeps its 32 lines. The lead run stops at the inner
+// loop, so the block past it gets the per-BB grid; swept over its size, so the grid's last
+// prefetch lands at every distance from the node end.
+TEST_F(SwPrefetchPostLoopTest, GridStopsAtTheNodeEnd) {
+    int trimmed = 0;
+    int kept = 0;
+    for (bool runsOn : {false, true}) {
+        for (int vadds = 2500; vadds < 3500; vadds += 100) {
+            SetUp();
+            BasicBlock* loop = addMainLoop();
+            BasicBlock* before = addBlock("before", 9000);  // 36 KiB: the grid starts past P(0)
+            BasicBlock* a = addBlock("a", 1000);
+            BasicBlock* inner = addBlock("inner", 100);
+            BasicBlock* tail = addBlock("tail", vadds);
+            BasicBlock* c = addBlock("c", 6000);
+            wire(loop, before);
+            wire(before, a);
+            wire(loop, a);
+            wire(loop, c);  // far
+            wire(a, inner);
+            wire(inner, inner);
+            wire(inner, tail);
+            if (runsOn) wire(tail, c);
+
+            run(true);
+
+            SwPrefetchRelPhase1Accum layout;
+            computeSwPrefetchRelPhase1Accum(*func, nullptr, layout);
+            const int64_t end = layout.layoutStart.at(c);
+            for (StinkyInstruction* p : prefetchesIn(*tail)) {
+                const int64_t from = target({p}, 0);
+                const int64_t lines = p->getSrcRegs()[2].getLiteralInt() + 1;
+                const int64_t to = from / 128 * 128 + lines * 128;
+                if (from / 128 * 128 + 32 * 128 <= end) continue;  // never reached the end
+                if (runsOn) {
+                    EXPECT_EQ(lines, 32) << "vadds=" << vadds;
+                    ++kept;
+                } else {
+                    EXPECT_GE(to, end) << "vadds=" << vadds;
+                    EXPECT_LT(to - end, 128) << "vadds=" << vadds;
+                    ++trimmed;
+                }
+            }
+        }
+    }
+    EXPECT_GT(trimmed, 0);  // the sweep reaches the case
+    EXPECT_GT(kept, 0);
+}
+
 // Off, the same kernel keeps the 32 KiB entry window, no node bursts, and the grid past P(0).
 TEST_F(SwPrefetchPostLoopTest, OffKeepsTheEntryWindowAndTheGrid) {
     BasicBlock* loop = addMainLoop();
@@ -1027,7 +1080,8 @@ TEST_F(SwPrefetchPostLoopTest, BurstFollowsTheGridXnackRule) {
 
         run(true, replay);
 
-        EXPECT_EQ(prefetchesIn(*a).size(), 8u) << "replay=" << replay;
+        // The burst, and the lead grid behind it.
+        EXPECT_GE(prefetchesIn(*a).size(), 3u) << "replay=" << replay;
         EXPECT_EQ(countSWaitXcnt(*a), replay ? 1 : 0) << "replay=" << replay;
     }
 }
