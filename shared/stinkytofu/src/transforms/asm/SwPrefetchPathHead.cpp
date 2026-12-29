@@ -604,6 +604,9 @@ struct Var {
     /// Compare: operand SGPRs holding a kernel argument the prologue loads (index into kargs_);
     /// the tree reads the prologue's SGPR (or its copy) instead.
     std::vector<std::pair<uint32_t, int>> karg;
+    /// Compare: an operand comes from an SMEM load that some path reaches the anchor without an
+    /// s_wait_kmcnt 0 behind (the kernel waits past the anchor): the test waits first.
+    bool kmWait = false;
 };
 
 /// A kernel argument a compare past the anchor loads (s_load_b32, or one of two a branch picks)
@@ -1334,6 +1337,7 @@ std::optional<Var> Planner::recompute(StinkyInstruction* def, bool* perWave) {
     std::unordered_set<const StinkyInstruction*> skip(moves_.begin(), moves_.end());
     skip.insert(chain.begin(), chain.end());
     std::vector<std::pair<uint32_t, int>> karg;
+    bool kmWait = false;
     for (const RegUnit& u : live) {
         const std::string name = regTypeToString(u.first) + std::to_string(u.second);
         if (u == kSccUnit) return reject("reads SCC from before");
@@ -1353,8 +1357,17 @@ std::optional<Var> Planner::recompute(StinkyInstruction* def, bool* perWave) {
                 karg.push_back({u.second, *k});
                 continue;
             }
-        if (!movedHere && !(defAfter ? readyFor(def, u) : readyAt(anchor_.at, u)))
-            return reject(name + " not ready");
+        if (!movedHere && !(defAfter ? readyFor(def, u) : readyAt(anchor_.at, u))) {
+            // Loaded by SMEM, with no wait behind on some path to the anchor: the compare past the
+            // anchor reads the loaded value (unwritten in between, checked below), so the tree
+            // waits for it.
+            if (!defAfter || readiness(anchor_.at, u) != Readiness::AfterKmWait)
+                return reject(name + " not ready");
+            const std::string c = comment(*def);
+            log(mnemonic(*def) + (c.empty() ? "" : "(" + c + ")") + ": " + name +
+                " may still be loading at the anchor: the test waits (s_wait_kmcnt 0)");
+            kmWait = true;
+        }
         if (defAfter) {
             if (!unwrittenBetween(anchor_.at, def, u, skip, nullptr, &cut_))
                 return reject(name + " rewritten");
@@ -1371,6 +1384,7 @@ std::optional<Var> Planner::recompute(StinkyInstruction* def, bool* perWave) {
     v.slice.assign(chain.begin(), chain.end() - 1);
     v.cmpSrcs = cmpSrcs;
     v.karg = karg;
+    v.kmWait = kmWait;
     // Key: the chain with the values it writes numbered, the compare canonical; a kernel argument
     // by the prologue's load.
     std::unordered_map<uint32_t, int> defs;
@@ -2413,6 +2427,7 @@ int64_t Planner::treeBytes() const {
         bytes +=
             static_cast<int64_t>(split.seqByValue.size()) *
             ((static_cast<int64_t>(v.slice.size()) + 1 + valus + (valus > 0)) * kInst + kBranch);
+        if (v.kmWait) bytes += kInst;
     }
     for (const StinkyInstruction* m : moves_)
         if (!isScalarALU(*m)) {
@@ -2841,6 +2856,12 @@ void Emitter::emitSplit(const Item& item, const Item* next) {
     std::vector<int64_t> cost(split.seqByValue.size(), 0);
     int64_t run = 0;
     bank_.label();
+    if (v.kmWait) {
+        StinkyInstruction* w = add(item.bb, GFX::s_wait_kmcnt);
+        w->addSrcReg(StinkyRegister(0));
+        setComment(w, "path-head prefetch: the test reads a kernel argument load");
+        ++run;
+    }
     if (v.kind == VarKind::LastCopy) {
         for (size_t c = 0; c < split.seqByValue.size(); ++c) {
             if (split.seqByValue[c] == ft) continue;
