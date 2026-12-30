@@ -1310,6 +1310,57 @@ TEST_F(SwPrefetchPostLoopTest, LeadOnlyBurstStopsAtTheLastCertainLine) {
     EXPECT_EQ(reach, lineEnd(head));
 }
 
+// Lead-only: a node whose last certain block ends in a jump to another node (an activation
+// jumping to its join block far away): one prefetch about kLeadBytes ahead of the jump fetches the
+// target's first line. The target's own burst runs only once the jump is taken. A node that only
+// branches there (no jump instruction at its end), or one under a line long (no spot a line ahead
+// of the jump), gets no such prefetch.
+TEST_F(SwPrefetchPostLoopTest, LeadOnlyJumpToAnotherNodeFetchesItsHeadAhead) {
+    struct Case {
+        bool jump;
+        int vadds;
+        int fetching;
+    };
+    for (const Case c : {Case{true, 5000, 1}, Case{false, 5000, 0}, Case{true, 20, 0}}) {
+        const bool jump = c.jump;
+        SetUp();
+        BasicBlock* loop = addMainLoop();
+        BasicBlock* act = addBlock("act", c.vadds);   // 20 KB, or 80 B
+        BasicBlock* other = addBlock("other", 9000);  // the kernel past the CP preload's 32 KB
+        BasicBlock* join = addBlock("join", 10);
+        if (jump) {
+            AsmIRBuilder builder(*act, arch);
+            builder.create(getMCIDByUOp(GFX::s_branch, arch))->addModifier(LabelData("join"));
+        }
+        wire(loop, act);
+        wire(act, join);
+        wire(loop, other);
+        wire(other, join);
+
+        run(true, false, true);
+
+        SwPrefetchRelPhase1Accum layout;
+        computeSwPrefetchRelPhase1Accum(*func, nullptr, layout);
+        const int64_t joinLine = layout.layoutStart.at(join) / 128 * 128;
+        int64_t jumpPc = -1;
+        for (auto it = act->begin(); it != act->end(); ++it)
+            if (auto* inst = dyn_cast<StinkyInstruction>(it.getNodePtr());
+                inst != nullptr && inst->getUnifiedOpcode() == GFX::s_branch)
+                jumpPc = layout.layoutGlobal.at(inst);
+        int fetching = 0;
+        const std::vector<StinkyInstruction*> pfs = prefetchesIn(*act);
+        for (size_t k = 0; k < pfs.size(); ++k) {
+            if (target(pfs, k) / 128 * 128 != joinLine) continue;
+            ++fetching;
+            // kLeadBytes ahead in the layout it is planned in; lead prefetches placed after it
+            // in front of the jump push the jump a few bytes further.
+            EXPECT_GE(jumpPc - layout.layoutGlobal.at(pfs[k]), 8192) << "jump=" << jump;
+            EXPECT_LT(jumpPc - layout.layoutGlobal.at(pfs[k]), 8192 + 1024) << "jump=" << jump;
+        }
+        EXPECT_EQ(fetching, c.fetching) << "jump=" << jump << " vadds=" << c.vadds;
+    }
+}
+
 // Lead-only: a loop inside the node (its back branch is short) holds no prefetch; the prefetches
 // before it fetch its body, and the code past it is fetched ahead as before.
 TEST_F(SwPrefetchPostLoopTest, LeadOnlyLoopInTheNodeHoldsNoPrefetch) {

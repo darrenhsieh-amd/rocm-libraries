@@ -320,6 +320,11 @@ class SwInstructionPrefetchRelDynamicPass : public StinkyInstPass {
         /// the burst and the lead prefetches stop at the end of the one that ends last.
         std::unordered_set<const BasicBlock*> certain;
         const BasicBlock* certainLast = nullptr;
+        /// Lead-only: the node the last certain block jumps to (an s_branch, or an s_setpc_b64
+        /// to a label), and the prefetch kLeadBytes ahead of the jump that fetches its first
+        /// certain bytes (up to 4 KiB; placeLeadPrefetches).
+        BasicBlock* jumpTo = nullptr;
+        StinkyInstruction* jumpAhead = nullptr;
     };
 
     /// Where a node's burst and lead prefetches stop in \p layout: the node end, or lead-only the
@@ -726,11 +731,11 @@ class SwInstructionPrefetchRelDynamicPass : public StinkyInstPass {
         const auto roundUp = [](int64_t b) {
             return (b + kICacheLineBytes - 1) / kICacheLineBytes * kICacheLineBytes;
         };
+        std::unordered_map<const BasicBlock*, const EntryBurst*> byEntry;
+        for (const EntryBurst& burst : m_entryBursts) byEntry[burst.entry] = &burst;
         for (EntryBurst& burst : m_entryBursts) {
             if (burst.prefetches.empty()) continue;
             const int64_t start = layout.layoutStart.at(burst.entry);
-            const int64_t nodeEnd =
-                burst.next != nullptr ? layout.layoutStart.at(burst.next) : layout.totalLayoutBytes;
             const int64_t end = fetchEnd(burst, layout);
             const StinkyInstruction* last = burst.prefetches.back();
             const int64_t pastBurst = layout.layoutGlobal.at(const_cast<StinkyInstruction*>(last)) +
@@ -747,12 +752,7 @@ class SwInstructionPrefetchRelDynamicPass : public StinkyInstPass {
             while (reach + count * kSwPrefetchSpacingBytes < end + count * kLeadPrefetchBytes)
                 ++count;
 
-            // The node's blocks.
-            const size_t first = index.at(burst.entry);
-            size_t lastIdx = first;
-            while (lastIdx + 1 < order.size() && order[lastIdx + 1] != burst.next &&
-                   layout.layoutStart.at(order[lastIdx + 1]) < nodeEnd)
-                ++lastIdx;
+            const auto [first, lastIdx] = nodeBlocks(burst, order, index, layout);
             std::unordered_set<const BasicBlock*> inLoop;
             for (const Loop& loop : loops) {
                 auto h = index.find(loop.headerBB);
@@ -807,6 +807,125 @@ class SwInstructionPrefetchRelDynamicPass : public StinkyInstPass {
                                << reach << ", " << end << "), " << late
                                << " later than kLeadBytes + 4 KiB ahead\n";
         }
+        // After the lead prefetches: the spots skip the prefetches inserted since the layout.
+        for (EntryBurst& burst : m_entryBursts)
+            planJumpAhead(burst, byEntry, order, index, loops, layout, archId, emitXnackWait);
+    }
+
+    /// Lead-only: the node's blocks in layout order, from its entry up to the next node.
+    static std::pair<size_t, size_t> nodeBlocks(
+        const EntryBurst& burst, const std::vector<BasicBlock*>& order,
+        const std::unordered_map<const BasicBlock*, size_t>& index,
+        const SwPrefetchRelPhase1Accum& layout) {
+        const int64_t nodeEnd =
+            burst.next != nullptr ? layout.layoutStart.at(burst.next) : layout.totalLayoutBytes;
+        const size_t first = index.at(burst.entry);
+        size_t lastIdx = first;
+        while (lastIdx + 1 < order.size() && order[lastIdx + 1] != burst.next &&
+               layout.layoutStart.at(order[lastIdx + 1]) < nodeEnd)
+            ++lastIdx;
+        return {first, lastIdx};
+    }
+
+    /// Lead-only: when the node's last certain block ends in a jump to another node's entry (an
+    /// s_branch, or an s_setpc_b64 whose one successor is that entry: a far jump through
+    /// s_getpc_b64), one prefetch kLeadBytes ahead of the jump, in a certain block of the node,
+    /// fetches that node's first certain bytes. The node's own burst and lead prefetches stop at
+    /// its end, and the target's entry burst runs only once the jump is taken: a line the path
+    /// head prefetch fetched at the kernel start can be gone by then.
+    void planJumpAhead(EntryBurst& burst,
+                       const std::unordered_map<const BasicBlock*, const EntryBurst*>& byEntry,
+                       const std::vector<BasicBlock*>& order,
+                       const std::unordered_map<const BasicBlock*, size_t>& index,
+                       const std::vector<Loop>& loops, const SwPrefetchRelPhase1Accum& layout,
+                       GfxArchID archId, bool emitXnackWait) {
+        if (burst.certainLast == nullptr) return;
+        auto* lastBb = const_cast<BasicBlock*>(burst.certainLast);
+        if (lastBb->getSuccessors().size() != 1) return;
+        BasicBlock* to = lastBb->getSuccessors().front();
+        auto target = byEntry.find(to);
+        if (target == byEntry.end() || target->second == &burst) return;
+        StinkyInstruction* jump = nullptr;
+        for (auto it = lastBb->begin(); it != lastBb->end(); ++it)
+            if (auto* inst = dyn_cast<StinkyInstruction>(it.getNodePtr());
+                inst != nullptr && !isPseudoInst(inst))
+                jump = inst;
+        if (jump == nullptr || (jump->getUnifiedOpcode() != GFX::s_branch &&
+                                jump->getUnifiedOpcode() != GFX::s_setpc_b64))
+            return;
+        // The target's first line already among what this node fetches (or right behind it).
+        const int64_t toLine = layout.layoutStart.at(to) / kICacheLineBytes * kICacheLineBytes;
+        const int64_t end = fetchEnd(burst, layout);
+        if (toLine < (end + kICacheLineBytes - 1) / kICacheLineBytes * kICacheLineBytes &&
+            toLine >= layout.layoutStart.at(burst.entry))
+            return;
+        const auto [first, lastIdx] = nodeBlocks(burst, order, index, layout);
+        std::unordered_set<const BasicBlock*> inLoop;
+        for (const Loop& loop : loops) {
+            auto h = index.find(loop.headerBB);
+            if (h == index.end() || h->second < first || h->second > lastIdx) continue;
+            for (const BasicBlock* b : loop.bodyBBs) inLoop.insert(b);
+        }
+        const int64_t pastBurst = burst.prefetches.empty()
+                                      ? layout.layoutStart.at(burst.entry)
+                                      : layout.layoutGlobal.at(burst.prefetches.back()) +
+                                            getEffectiveBaseSizeInBytes(*burst.prefetches.back());
+        const int64_t want = layout.layoutGlobal.at(jump) - kLeadBytes;
+        BasicBlock* spotBb = nullptr;
+        IRList::iterator spotIt;
+        int64_t spotPc = -1;
+        bool late = false;
+        for (size_t k = first; k <= lastIdx; ++k) {
+            BasicBlock* bb = order[k];
+            if (burst.certain.count(bb) == 0 || inLoop.count(bb) != 0) continue;
+            unsigned chain = 0;
+            for (auto it = bb->begin(); it != bb->end(); ++it) {
+                auto* inst = dyn_cast<StinkyInstruction>(it.getNodePtr());
+                if (inst == nullptr || isPseudoInst(inst)) continue;
+                const bool inChain = chain > 0;
+                if (chain > 0) --chain;
+                if (inst->getUnifiedOpcode() == GFX::s_getpc_b64) chain = kGetpcChainInsts;
+                auto at = layout.layoutGlobal.find(inst);
+                if (inChain || inst == jump || at == layout.layoutGlobal.end()) continue;
+                const int64_t pc = at->second;
+                if (pc < pastBurst) continue;
+                // The last spot at or before want; the first one when none is that early.
+                if (spotPc < 0 || pc <= want) {
+                    late = pc > want;
+                    spotBb = bb;
+                    spotIt = it;
+                    spotPc = pc;
+                }
+            }
+        }
+        if (spotBb == nullptr) {
+            if (m_debug)
+                *m_debugStream << "[" << getName() << "] jump ahead in \""
+                               << burst.entry->getLabel() << "\": no certain spot, \""
+                               << to->getLabel() << "\" not fetched\n";
+            return;
+        }
+        // Under a line ahead of the jump: about 25 cycles of code (kLeadBytes' rate), against a
+        // ~270-cycle fetch even when the line is in GL2.
+        if (layout.layoutGlobal.at(jump) - spotPc < kICacheLineBytes) {
+            if (m_debug)
+                *m_debugStream << "[" << getName() << "] jump ahead in \""
+                               << burst.entry->getLabel() << "\": the last spot is "
+                               << (layout.layoutGlobal.at(jump) - spotPc)
+                               << " B before the jump, \"" << to->getLabel() << "\" not fetched\n";
+            return;
+        }
+        burst.jumpTo = to;
+        burst.jumpAhead =
+            insertSwPrefetchInstPcRelBeforeInst(*spotBb, spotIt, archId, emitXnackWait);
+        if (m_debug)
+            *m_debugStream << "[" << getName() << "] jump ahead in \"" << burst.entry->getLabel()
+                           << "\": "
+                           << (jump->getUnifiedOpcode() == GFX::s_branch ? "s_branch"
+                                                                         : "s_setpc_b64")
+                           << " to \"" << to->getLabel() << "\", "
+                           << (layout.layoutGlobal.at(jump) - spotPc) << " B before the jump"
+                           << (late ? " (later than kLeadBytes)" : "") << "\n";
     }
 
     /// Lead-only, final layout: each lead prefetch fetches from where the burst and the lead
@@ -818,7 +937,22 @@ class SwInstructionPrefetchRelDynamicPass : public StinkyInstPass {
                                         m_usePerBbAnchorPrefetchGrid);
         const int64_t kernelLastLine =
             (layout.totalLayoutBytes - 1) / kICacheLineBytes * kICacheLineBytes;
+        std::unordered_map<const BasicBlock*, const EntryBurst*> byEntry;
+        for (const EntryBurst& burst : m_entryBursts) byEntry[burst.entry] = &burst;
         for (const EntryBurst& burst : m_entryBursts) {
+            if (burst.jumpAhead != nullptr) {
+                StinkyInstruction* p = burst.jumpAhead;
+                const int64_t nextPc = layout.layoutGlobal.at(p) + getEffectiveBaseSizeInBytes(*p);
+                const int64_t from =
+                    layout.layoutStart.at(burst.jumpTo) / kICacheLineBytes * kICacheLineBytes;
+                const int64_t to = std::max(from + kICacheLineBytes,
+                                            std::min(fetchEnd(*byEntry.at(burst.jumpTo), layout),
+                                                     from + kSwPrefetchSpacingBytes));
+                setSwPrefetchInstPcRelOffset(*p, from - nextPc);
+                setSwPrefetchInstPcRelLines(
+                    *p, std::min<int64_t>(kSwPrefetchSpacingBytes / kICacheLineBytes,
+                                          (to - from + kICacheLineBytes - 1) / kICacheLineBytes));
+            }
             if (burst.ahead.empty()) continue;
             const int64_t end = fetchEnd(burst, layout);
             const int64_t endLine = (end - 1) / kICacheLineBytes * kICacheLineBytes;
