@@ -51,6 +51,12 @@ struct SwPrefetchNodePlan {
     std::vector<SwPrefetchNode> nodes;  ///< layout order
 };
 
+/// TEMP experiment (relay, not for PR): env STINKYTOFU_SWPF_RELAY=1.
+STINKYTOFU_EXPORT bool swPrefetchRelayMode();
+/// A node some block at or before the main loop end jumps (or falls) into.
+STINKYTOFU_EXPORT bool swPrefetchRelayFirstNode(const SwPrefetchNode& node, int64_t mainLoopEnd,
+                                                const SwPrefetchRelPhase1Accum& layout);
+
 /// Nodes from the CFG (long branches included) and \p layout; reads only.
 STINKYTOFU_EXPORT SwPrefetchNodePlan findSwPrefetchNodes(Function& func,
                                                          const SwPrefetchRelPhase1Accum& layout);

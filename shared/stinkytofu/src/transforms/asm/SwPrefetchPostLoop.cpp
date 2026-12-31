@@ -137,6 +137,18 @@ SwPrefetchNodePlan findSwPrefetchNodes(Function& func, const SwPrefetchRelPhase1
     return plan;
 }
 
+bool swPrefetchRelayMode() {
+    const char* v = std::getenv("STINKYTOFU_SWPF_RELAY");
+    return v != nullptr && v[0] == '1';
+}
+
+bool swPrefetchRelayFirstNode(const SwPrefetchNode& node, int64_t mainLoopEnd,
+                              const SwPrefetchRelPhase1Accum& layout) {
+    for (BasicBlock* pred : node.entry->getPredecessors())
+        if (layout.layoutStart.at(pred) < mainLoopEnd) return true;
+    return false;
+}
+
 int64_t swPrefetchPostLoopEntryWindow(int64_t mainLoopEnd, int64_t maxBytes) {
     constexpr int64_t kLineBytes = 128;
     constexpr int64_t kHintBytes = 8;

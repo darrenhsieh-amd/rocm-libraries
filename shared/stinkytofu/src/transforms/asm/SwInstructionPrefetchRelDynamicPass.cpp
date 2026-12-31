@@ -20,6 +20,7 @@
 #include "stinkytofu/hardware/ArchHelper.hpp"
 #include "stinkytofu/ir/asm/AsmSetSymbolMap.hpp"
 #include "stinkytofu/ir/asm/StinkyAsmIR.hpp"
+#include "stinkytofu/ir/asm/StinkyModifiers.hpp"
 #include "stinkytofu/support/LoopDetection.hpp"
 #include "stinkytofu/transforms/asm/AccumulateInstructionSizePass.hpp"
 #include "stinkytofu/transforms/asm/InstructionSizeCosting.hpp"
@@ -129,6 +130,8 @@ class SwInstructionPrefetchRelDynamicPass : public StinkyInstPass {
                          static_cast<uint32_t>(archArr[2]));
         m_entryBursts.clear();
         m_pathHead.reset();
+        m_relayPfs.clear();
+        m_relayHeadBytes.clear();
         m_fetchedEnd = kSwPrefetchFirstGlobalByte;
         int64_t entryWindow = m_entryWindowBytes;
         SwPrefetchNodePlan nodePlan;
@@ -170,6 +173,7 @@ class SwInstructionPrefetchRelDynamicPass : public StinkyInstPass {
             *m_debugStream << "[" << getName() << "] entry window " << entryWindow
                            << " B: inserted " << entryInserted << " hint(s)\n";
 
+        if (!nodePlan.nodes.empty() && swPrefetchRelayMode()) planRelay(func, passCtx, nodePlan);
         if (!nodePlan.nodes.empty()) planNodeBursts(func, passCtx, nodePlan);
 
         computeSwPrefetchRelPhase1Accum(func, &m_asmSetSymbols, m_phase1,
@@ -219,6 +223,7 @@ class SwInstructionPrefetchRelDynamicPass : public StinkyInstPass {
                                             m_usePerBbAnchorPrefetchGrid);
             patchSwPrefetchPathHead(*m_pathHead, finalLayout);
         }
+        if (!m_relayPfs.empty()) patchRelay(func);
 
         if (m_debug) {
             *m_debugStream << "[" << getName() << "] Phase 2 complete: totalPrefetchInserted="
@@ -334,9 +339,113 @@ class SwInstructionPrefetchRelDynamicPass : public StinkyInstPass {
     }
 
     int64_t pathHeadBytes(const BasicBlock* entry) const {
-        if (!m_pathHead) return 0;
+        int64_t relay = 0;
+        if (auto r = m_relayHeadBytes.find(entry); r != m_relayHeadBytes.end()) relay = r->second;
+        if (!m_pathHead) return relay;
         auto it = m_pathHead->headBytes.find(entry);
-        return it == m_pathHead->headBytes.end() ? 0 : it->second;
+        return std::max(relay, it == m_pathHead->headBytes.end() ? 0 : it->second);
+    }
+
+    /// TEMP experiment (relay, not for PR; STINKYTOFU_SWPF_RELAY=1): at each node entry, after its
+    /// own burst, prefetch the head (4 KiB, 8 KiB without a matrix instruction, clipped to the node)
+    /// of every node a block of it jumps or falls into, but the nodes the main loop jumps to (the
+    /// path head tree fetches those). The successor's burst starts past that head.
+    struct RelayPf {
+        StinkyInstruction* inst = nullptr;
+        const BasicBlock* node = nullptr;
+        const BasicBlock* next = nullptr;  // the node after it in layout, nullptr = kernel end
+        int part = 0;
+        int64_t headBytes = 0;
+    };
+    std::vector<RelayPf> m_relayPfs;
+    std::unordered_map<const BasicBlock*, int64_t> m_relayHeadBytes;
+
+    void planRelay(Function& func, PassContext& passCtx, const SwPrefetchNodePlan& plan) {
+        const auto& archArr = passCtx.getGemmTileConfig().arch;
+        const GfxArchID archId =
+            getGfxArchID(static_cast<uint32_t>(archArr[0]), static_cast<uint32_t>(archArr[1]),
+                         static_cast<uint32_t>(archArr[2]));
+        const bool emitXnackWait = passCtx.getAsmCapsConfig().enableXnackReplay;
+        SwPrefetchRelPhase1Accum layout;
+        computeSwPrefetchRelPhase1Accum(func, &m_asmSetSymbols, layout, nullptr, getName(),
+                                        m_usePerBbAnchorPrefetchGrid);
+        // The plan's offsets predate the entry window hints: re-read them from this layout.
+        std::vector<SwPrefetchNode> nodes = plan.nodes;
+        for (SwPrefetchNode& n : nodes) {
+            n.start = layout.layoutStart.at(n.entry);
+            n.end = n.next != nullptr ? layout.layoutStart.at(n.next) : layout.totalLayoutBytes;
+        }
+        int64_t loopEnd = 0;
+        for (const BasicBlock* bb : plan.mainLoopBlocks) {
+            BasicBlock* b = const_cast<BasicBlock*>(bb);
+            loopEnd = std::max(loopEnd, layout.layoutStart.at(b) + layout.blockLocalBytes.at(b));
+        }
+        std::unordered_map<const BasicBlock*, size_t> nodeOf;
+        for (size_t i = 0; i < nodes.size(); ++i) nodeOf[nodes[i].entry] = i;
+        for (size_t i = 0; i < nodes.size(); ++i) {
+            const SwPrefetchNode& node = nodes[i];
+            std::vector<size_t> succs;
+            for (BasicBlock& bb : func) {
+                const int64_t s = layout.layoutStart.at(&bb);
+                if (s < node.start || s >= node.end) continue;
+                for (BasicBlock* succ : bb.getSuccessors()) {
+                    auto it = nodeOf.find(succ);
+                    if (it == nodeOf.end() || it->second == i) continue;
+                    const SwPrefetchNode& to = nodes[it->second];
+                    if (swPrefetchRelayFirstNode(to, loopEnd, layout)) continue;
+                    if (std::find(succs.begin(), succs.end(), it->second) == succs.end())
+                        succs.push_back(it->second);
+                }
+            }
+            std::vector<std::pair<size_t, int>> parts;
+            for (size_t j : succs) {
+                const SwPrefetchNode& to = nodes[j];
+                const int64_t lineStart = to.start / kICacheLineBytes * kICacheLineBytes;
+                const int64_t head =
+                    std::min(to.end, lineStart + (to.hasWmma ? kSwPrefetchPathHeadBytes
+                                                             : kSwPrefetchPathHeadBytesNoWmma)) -
+                    lineStart;
+                if (head <= 0) continue;
+                auto& hb = m_relayHeadBytes[to.entry];
+                hb = std::max(hb, head);
+                for (int k = 0; k * kSwPrefetchSpacingBytes < head; ++k) parts.push_back({j, k});
+            }
+            if (parts.empty()) continue;
+            auto pfs = insertSwPrefetchInstPcRelAtBlockStart(
+                *node.entry, static_cast<int>(parts.size()), archId, emitXnackWait);
+            for (size_t k = 0; k < pfs.size(); ++k) {
+                const SwPrefetchNode& to = nodes[parts[k].first];
+                pfs[k]->addModifier<CommentData>(CommentData{
+                    "relay head of " + to.entry->getLabel() + " part " +
+                    std::to_string(parts[k].second)});
+                m_relayPfs.push_back({pfs[k], to.entry, to.next, parts[k].second, 0});
+            }
+            if (m_debug)
+                *m_debugStream << "[" << getName() << "] relay at \"" << node.entry->getLabel()
+                               << "\": " << pfs.size() << " head prefetch(es) for "
+                               << succs.size() << " successor node(s)\n";
+        }
+        for (RelayPf& pf : m_relayPfs) pf.headBytes = m_relayHeadBytes.at(pf.node);
+    }
+
+    void patchRelay(Function& func) {
+        SwPrefetchRelPhase1Accum fl;
+        computeSwPrefetchRelPhase1Accum(func, &m_asmSetSymbols, fl, nullptr, getName(),
+                                        m_usePerBbAnchorPrefetchGrid);
+        const auto start = [&](const BasicBlock* bb) {
+            return fl.layoutStart.at(const_cast<BasicBlock*>(bb));
+        };
+        for (const RelayPf& pf : m_relayPfs) {
+            const int64_t lineStart = start(pf.node) / kICacheLineBytes * kICacheLineBytes;
+            const int64_t from = lineStart + pf.part * kSwPrefetchSpacingBytes;
+            const int64_t nodeEnd = pf.next != nullptr ? start(pf.next) : fl.totalLayoutBytes;
+            const int64_t end = std::min(nodeEnd, lineStart + pf.headBytes);
+            const int64_t nextPc = fl.layoutGlobal.at(pf.inst) + getEffectiveBaseSizeInBytes(*pf.inst);
+            setSwPrefetchInstPcRelOffset(*pf.inst, from - nextPc);
+            setSwPrefetchInstPcRelLines(
+                *pf.inst, std::clamp<int64_t>((end - from + kICacheLineBytes - 1) / kICacheLineBytes,
+                                              1, kSwPrefetchSpacingBytes / kICacheLineBytes));
+        }
     }
 
     /// The hints push the loop back, and an alignment ahead of it can move it further: once they

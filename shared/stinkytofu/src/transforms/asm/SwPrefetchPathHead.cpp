@@ -1571,8 +1571,12 @@ int64_t Planner::lines(int node, int64_t end) const {
 void Planner::collectHeads() {
     std::unordered_map<const BasicBlock*, int64_t> start;
     for (BasicBlock& b : func_) start[&b] = layoutStart(&b);
+    // TEMP experiment (relay, not for PR): STINKYTOFU_SWPF_RELAY=1 -> the tree fetches only the
+    // nodes the main loop (or code before it) jumps to; node entries fetch their successors' heads.
+    const bool relay = swPrefetchRelayMode();
     for (size_t i = 0; i < plan_.nodes.size(); ++i) {
         const SwPrefetchNode& node = plan_.nodes[i];
+        if (relay && !swPrefetchRelayFirstNode(node, plan_.mainLoopEnd, layout_)) continue;
         NodeHeads h;
         h.idx = static_cast<int>(i);
         h.lineStart = node.start / kLineBytes * kLineBytes;
